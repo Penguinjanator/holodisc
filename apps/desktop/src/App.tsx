@@ -1,4 +1,5 @@
 import { canGroup, duplicateMembers, groupEligible, groupFields, normalizeGroups, setGroup, withoutGroup } from "./lib/layerGroups";
+import { isTextEntry } from "./lib/textEntry";
 import { NightlyBadge } from "./components/NightlyBadge";
 import { fitParallax } from "./lib/parallax";
 import { driveForFormat } from "./lib/virtualDrive";
@@ -2568,17 +2569,10 @@ export function App() {
         // Nothing left to dismiss: clear the layer selection (macOS Design-mode Escape parity).
         // Only text entry blocks it (macOS skips only NSTextView / NSTextField). Sliders, checkboxes and
         // selects keep focus after a click in WebView2 and WebKitGTK, so they must not block it.
-        const typing =
-          tag === "TEXTAREA" ||
-          Boolean(target?.isContentEditable) ||
-          (tag === "INPUT" &&
-            !["range", "checkbox", "radio", "button", "submit", "reset", "color", "file", "image"].includes(
-              (target as HTMLInputElement).type,
-            ));
         if (
           !transientUiOpen &&
           !anyModalOpen &&
-          !typing &&
+          !isTextEntry(target) &&
           workspaceMode === "design" &&
           (selectedLayer !== null || selectedLayerIds.length > 0)
         ) {
@@ -2727,15 +2721,11 @@ export function App() {
         selectLayer(null, false);
         return;
       }
-      if (mod && lower === "z") {
-        if (editing) return;
+      if (mod && (lower === "z" || lower === "y")) {
+        if (anyModalOpen || isTextEntry(target)) return;
         e.preventDefault();
-        if (e.shiftKey) handleRedo();
+        if (lower === "y" || e.shiftKey) handleRedo();
         else handleUndo();
-      } else if (mod && lower === "y") {
-        if (editing) return;
-        e.preventDefault();
-        handleRedo();
       } else if (mod && lower === "s") {
         e.preventDefault();
         if (isTauriRuntime()) void handleSaveProject();

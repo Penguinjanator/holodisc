@@ -6,7 +6,7 @@ The Windows workflow builds both installers with Tauri. A release must have a va
 
 1. Use an approved [Microsoft Artifact Signing Public Trust profile](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart). Assign the Artifact Signing Certificate Profile Signer role to a dedicated Microsoft Entra application at the profile scope.
 2. In each repository allowed to sign, protect the GitHub environment `windows-signing` with required reviewers and restrict deployment to trusted release branches and tags. Review the exact commit before approval. Never authorize the `windows-test` environment.
-3. Configure [GitHub OIDC federation](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect) for the application. Use issuer `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange` and subject `repo:OWNER/REPOSITORY:environment:windows-signing` for each authorized repository. Do not store a private key or client secret in GitHub.
+3. Configure [GitHub OIDC federation](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect) for the application. Use issuer `https://token.actions.githubusercontent.com` and audience `api://AzureADTokenExchange`. Match the exact subject from the approved job's Azure login step. With [immutable subjects](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims), the format is `repo:OWNER@OWNER_ID/REPOSITORY@REPOSITORY_ID:environment:windows-signing`. Confirm both IDs against GitHub. Legacy subjects omit the IDs. Use only the subject the repository emits. Do not store a private key or client secret in GitHub.
 4. Set the following GitHub environment variables in `windows-signing`.
 
 | Variable | Value |
@@ -20,6 +20,8 @@ The Windows workflow builds both installers with Tauri. A release must have a va
 | `WINDOWS_SIGNING_PUBLISHER` | Exact certificate subject simple name shown by Windows |
 
 ## Verify before publishing
+
+The Windows runner needs Windows Installer and 7-Zip. After checking each installer, the workflow creates a temporary MSI administrative image or extracts the NSIS archive. It verifies both programs in each payload and logs their SHA-256 hashes. Tauri restores the unsigned main executable in `target/release` after packaging. Compare installed files with the hashes for their own installer. MSI and NSIS can contain different signed copies of Studio.
 
 Run the workflow manually on the reviewed release commit with `sign_windows` enabled and publishing disabled. Download the `holodisc-windows-installers` artifact. Check the publisher and signature on both packages and on the installed executables. Test both installers on clean Windows systems. SmartScreen can still warn about a new download even when the signature is valid.
 
