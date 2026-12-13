@@ -94,7 +94,8 @@ struct OpticalBurnerTests {
         #expect(closes == [0x01, 0x06])
         #expect(opcodes.filter { $0 == 0x35 }.count == 1 && opcodes.filter { $0 == 0x54 }.count == 1)
         // The finalized disc status is read back after FINALIZE.
-        #expect(opcodes.last == 0x51)
+        #expect(Array(opcodes.suffix(4)) == [0x51, 0x28, 0x28, 0x28])
+        #expect(last?.verifiedSectorCount == 3)
         #expect(await burner.lastDryRunBytes == 64 * 65536)
     }
 
@@ -217,6 +218,16 @@ struct EjectAndCoverageTests {
         let probe = try BurnSession(transport: cmcDrive).probe()
         #expect(probe.mediaID == "CMCMAG BA5")
         #expect(probe.detectedMediaPreset == .cmcmagBA5)
+
+        #expect(BluRayMediaPreset.matching(mediaID: "CMC MAG/BA5/0") == .cmcmagBA5)
+        #expect(BluRayMediaPreset.matching(mediaID: "CMCMAG BA3") == nil)
+        #expect(probe.opticalWarning == nil)
+        var pioneer = probe
+        pioneer.product = "BD-RW BDR-UD03"
+        #expect(pioneer.opticalWarning != nil)
+        let buffalo = try BurnSession(transport: VirtualBurnerTransport(mediaID: "VERBAT IMe")).probe()
+        #expect(buffalo.detectedMediaPreset == nil)
+        #expect(buffalo.opticalWarning != nil)
 
         let plainDrive = VirtualBurnerTransport(mediaID: nil)
         let plainProbe = try BurnSession(transport: plainDrive).probe()

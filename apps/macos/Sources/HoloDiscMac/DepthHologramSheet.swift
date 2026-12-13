@@ -10,6 +10,7 @@ struct DepthHologramSheet: View {
     @Bindable var model: StudioModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var photoTargeted = false
     @State private var showOptions = false
     @FocusState private var promptFocused: Bool
@@ -72,7 +73,7 @@ struct DepthHologramSheet: View {
                 .padding(.vertical, 12)
         }
         .frame(width: 580, height: 560)
-        .animation(.easeInOut(duration: 0.18), value: showOptions)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showOptions)
         .onAppear {
             studio.refreshModels()
             studio.checkCredential()
@@ -254,8 +255,12 @@ struct DepthHologramSheet: View {
 
             if studio.source == .prompt {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    if reduceMotion {
                         showOptions.toggle()
+                    } else {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showOptions.toggle()
+                        }
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -267,7 +272,7 @@ struct DepthHologramSheet: View {
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(showOptions ? Theme.accent : .secondary)
                             .rotationEffect(.degrees(showOptions ? 90 : 0))
-                            .animation(.easeInOut(duration: 0.18), value: showOptions)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showOptions)
                     }
                     .foregroundStyle(showOptions ? Theme.accent : .secondary)
                     .padding(.horizontal, 10)
@@ -278,7 +283,7 @@ struct DepthHologramSheet: View {
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePressButtonStyle())
                 .accessibilityValue(showOptions ? "Expanded" : "Collapsed")
             }
         }

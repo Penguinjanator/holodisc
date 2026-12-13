@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.holodisc.studio</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>HoloDisc</name>
+  <summary>Burn real 3D rainbow holograms onto blank BD-R and DVD-R optical discs</summary>
+  <description>
+    <p>
+      HoloDisc Studio turns standard 25 GB BD-R and 4.7 GB DVD-R discs into physical 3D
+      diffraction-grating rainbow holograms using direct Linux SG_IO SCSI transport without
+      external burning binaries.
+    </p>
+    <p>
+      Design layered 3D geometry, curved typography, and 2D artwork, preview angular
+      iridescence on a real-time optical stage, pack optional hybrid ISO-9660/Joliet mixtape
+      files, and burn straight to /dev/srN writers.
+    </p>
+  </description>
+  <launchable type="desktop-id">HoloDisc.desktop</launchable>
+  <url type="homepage">https://www.holodisc.app</url>
+  <url type="bugtracker">https://github.com/blosmo/holodisc/issues</url>
+  <url type="vcs-browser">https://github.com/blosmo/holodisc</url>
+  <developer id="com.cosmoscharf">
+    <name>Cosmo Scharf</name>
+  </developer>
+  <categories>
+    <category>Graphics</category>
+    <category>AudioVideo</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="2.1.0" date="2026-12-11">
+      <description>
+        <p>
+          Added native Linux SCSI SG_IO optical burner support, GNOME HIG / Libadwaita Dark UI
+          integration, udev rules for optical writers, and .deb/.rpm/.AppImage packaging.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

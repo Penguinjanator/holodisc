@@ -78,21 +78,28 @@ for (let i = 0; i < 256; i++) {
 }
 
 const CLUSTER_KEY_BYTES = DATA_FRAME_BYTES * SECTORS_PER_CLUSTER;
-const sectorKeyCache = new Map<number, Uint8Array>();
+// Every sector in a cluster has the same seed. A sequential writer moves
+// to the next seed once and never revisits the preceding 4096 entries.
+const sectorKey = new Uint8Array(DATA_FRAME_BYTES);
+let lastSeed = -1;
 
 function cachedSectorKey(psn: number): Uint8Array {
   const seed = scramblerSeed(psn);
-  const cached = sectorKeyCache.get(seed);
-  if (cached) return cached;
-  const key = new Uint8Array(DATA_FRAME_BYTES);
+  if (lastSeed === seed) return sectorKey;
+  const key = sectorKey;
   let state = seed;
   for (let i = 0; i < DATA_FRAME_BYTES; i++) {
     key[i] = state & 0xff;
     state = STEP8_HI[state >> 8] ^ STEP8_LO[state & 0xff];
   }
-  if (sectorKeyCache.size > 4096) sectorKeyCache.clear();
-  sectorKeyCache.set(seed, key);
+  lastSeed = seed;
   return key;
+}
+
+/** Copy the payload mask into caller-owned scratch space without exposing shared state. */
+export function copySectorMask(psn: number, out: Uint8Array) {
+  if (out.length !== DATA_FRAME_BYTES) throw new RangeError("Invalid BD mask length");
+  out.set(cachedSectorKey(psn));
 }
 
 /**

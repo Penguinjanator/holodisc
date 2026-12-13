@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import simd
 
@@ -842,6 +843,7 @@ private struct ProjectFile: Codable {
     var trimUnusedOuterMargin: Bool
     var stereoViewPreset: StereoViewPreset?
     var stereoProjectionMode: StereoProjectionMode
+    var tileGrid: TileGridConfig?
     var layers: [LayerRecord]
     var animation: AnimationRecord?
     var media: [MediaRecord]
@@ -861,6 +863,7 @@ private struct ProjectFile: Codable {
         trimUnusedOuterMargin = project.trimUnusedOuterMargin
         stereoViewPreset = project.stereoViewPreset
         stereoProjectionMode = project.stereoProjectionMode
+        tileGrid = (project.tileGrid?.enabled == true) ? project.tileGrid?.normalized : nil
         layers = try project.layers.map { try LayerRecord($0, assets: &assets) }
         animation = try AnimationRecord(project.animation, assets: &assets)
         media = project.mediaFiles.map(MediaRecord.init)
@@ -897,6 +900,7 @@ private struct ProjectFile: Codable {
         }
         stereoProjectionMode = (try? c.decodeIfPresent(StereoProjectionMode.self, forKey: .stereoProjectionMode))
             ?? defaults.stereoProjectionMode
+        tileGrid = try? c.decodeIfPresent(TileGridConfig.self, forKey: .tileGrid)
         layers = try c.decode([LayerRecord].self, forKey: .layers)
         animation = try c.decodeIfPresent(AnimationRecord.self, forKey: .animation)
         media = try c.decodeIfPresent([MediaRecord].self, forKey: .media) ?? []
@@ -908,7 +912,7 @@ private struct ProjectFile: Codable {
             built.append(try record.layer(number: index + 1, assets: &assets))
         }
         let validatedMedia = try media.map { try $0.validatedMediaFile() }
-        return DiscProject(title: title, layers: built, mediaFiles: validatedMedia,
+        var result = DiscProject(title: title, layers: built, mediaFiles: validatedMedia,
                            mediaPosition: mediaPosition, views: views, lightElevationDeg: lightElevationDeg,
                            lightAzimuthDeg: lightAzimuthDeg,
                            discSpan: DiscSpan(storageKey: discSpan) ?? DiscProject().discSpan,
@@ -917,8 +921,22 @@ private struct ProjectFile: Codable {
                            spiralShearTrimDeg: spiralShearTrimDeg,
                            trimUnusedOuterMargin: trimUnusedOuterMargin,
                            stereoViewPreset: stereoViewPreset,
-                           stereoProjectionMode: stereoProjectionMode)
+                           stereoProjectionMode: stereoProjectionMode,
+                           tileGrid: tileGrid)
+        result.normalizeGroups()
+        return result
     }
+}
+
+/// Keep IDs from older Desktop and MCP projects stable across repeated imports.
+private func projectLayerID(_ storedID: String) -> UUID {
+    if let id = UUID(uuidString: storedID) { return id }
+
+    let namespacedID = Data("HoloDisc legacy layer ID:\(storedID)".utf8)
+    var bytes = Array(SHA256.hash(data: namespacedID).prefix(16))
+    bytes[6] = (bytes[6] & 0x0F) | 0x80 // Version 8, application-defined UUID.
+    bytes[8] = (bytes[8] & 0x3F) | 0x80 // RFC UUID variant.
+    return NSUUID(uuidBytes: bytes) as UUID
 }
 
 private struct LayerRecord: Codable {
@@ -943,6 +961,9 @@ private struct LayerRecord: Codable {
     var repeatCount: Int
     var symmetryMode: SymmetryMode
     var symmetrySpacing: Double?
+    var groupId: UUID?
+    var groupRepeatCount: Int?
+    var groupSpacing: Double?
     var fillMode: LayerFillMode
     var coverZoom: Double
     var coverOffsetXMm: Double?
@@ -975,6 +996,9 @@ private struct LayerRecord: Codable {
         spectralTint = layer.spectralTint == .neutral ? nil : layer.spectralTint
         stereoViewMask = layer.stereoViewMask == 0xFF ? nil : layer.stereoViewMask
         repeatCount = layer.repeatCount
+        groupId = layer.group?.id
+        groupRepeatCount = layer.group?.repeatCount
+        groupSpacing = layer.group?.spacing
         symmetryMode = layer.symmetryMode
         symmetrySpacing = abs(layer.symmetrySpacing - 1.0) < 1e-6 ? nil : layer.symmetrySpacing
         fillMode = layer.fillMode
@@ -998,7 +1022,11 @@ private struct LayerRecord: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
+        let storedID = try c.decode(String.self, forKey: .id)
+        guard !storedID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "Layer ID is empty.")
+        }
+        id = projectLayerID(storedID)
         name = try c.decode(String.self, forKey: .name)
         kind = try c.decode(String.self, forKey: .kind)
         radiusMm = try c.decode(Double.self, forKey: .radiusMm)
@@ -1019,6 +1047,9 @@ private struct LayerRecord: Codable {
         repeatCount = try c.decode(Int.self, forKey: .repeatCount)
         symmetryMode = try c.decode(SymmetryMode.self, forKey: .symmetryMode)
         symmetrySpacing = try c.decodeIfPresent(Double.self, forKey: .symmetrySpacing)
+        groupId = try c.decodeIfPresent(UUID.self, forKey: .groupId)
+        groupRepeatCount = try c.decodeIfPresent(Int.self, forKey: .groupRepeatCount)
+        groupSpacing = try c.decodeIfPresent(Double.self, forKey: .groupSpacing)
         fillMode = try c.named(.fillMode, default: .ring)
         coverZoom = try c.decodeIfPresent(Double.self, forKey: .coverZoom) ?? 1.0
         coverOffsetXMm = try c.decodeIfPresent(Double.self, forKey: .coverOffsetXMm)
@@ -1067,6 +1098,9 @@ private struct LayerRecord: Codable {
             layer.symmetryMode = .none
             layer.repeatCount = repeatCount
             layer.symmetryMode = symmetryMode
+        }
+        if let groupId, layer.canGroup {
+            layer.group = LayerGroup(id: groupId, repeatCount: groupRepeatCount ?? 1, spacing: groupSpacing ?? 1)
         }
         return layer
     }

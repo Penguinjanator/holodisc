@@ -1,0 +1,74 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "HoloDisc",
+  "version": "2.2.0",
+  "identifier": "org.holodisc.studio",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:4320",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "HoloDisc",
+        "width": 1280,
+        "height": 700,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "center": true,
+        "theme": "Dark",
+        "backgroundColor": "#050507"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; connect-src 'self' blob: data: https://api.meshy.ai https://assets.meshy.ai https://api.openai.com https://api.anthropic.com https://generativelanguage.googleapis.com https://huggingface.co https://*.huggingface.co https://*.hf.co https://cdn.jsdelivr.net; worker-src 'self' blob: https://cdn.jsdelivr.net; script-src 'self' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "category": "Graphics and Design",
+    "shortDescription": "Burn 3D rainbow holograms onto BD-R and DVD-R optical discs",
+    "longDescription": "HoloDisc Studio burns physical diffraction-grating 3D holograms onto standard 25 GB BD-R and 4.7 GB DVD-R discs over native Windows SPTI and Linux SG_IO SCSI transports.",
+    "targets": ["msi", "nsis", "deb", "rpm", "appimage"],
+    "fileAssociations": [
+      {
+        "ext": ["holodisc"],
+        "name": "HoloDisc Project",
+        "description": "HoloDisc 3D Optical Hologram Project",
+        "mimeType": "application/x-holodisc"
+      }
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/lib/udev/rules.d/70-holodisc-optical.rules": "../packaging/linux/70-holodisc-optical.rules",
+          "/usr/share/metainfo/org.holodisc.studio.metainfo.xml": "../packaging/linux/org.holodisc.studio.metainfo.xml"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/lib/udev/rules.d/70-holodisc-optical.rules": "../packaging/linux/70-holodisc-optical.rules",
+          "/usr/share/metainfo/org.holodisc.studio.metainfo.xml": "../packaging/linux/org.holodisc.studio.metainfo.xml"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

@@ -1138,6 +1138,9 @@ public enum AnimationComposer {
     /// Full hologram field for the project's animation mode.
     public static func compose(_ project: DiscProject, placed: [TriangleMesh]? = nil,
                                options: MultiviewProjector.Options = .init()) -> HologramField {
+        if project.discFormat == .cdr700 {
+            return MultiviewProjector.project(project, placed: placed, options: options)
+        }
         switch project.animation.mode {
         case .static3D:
             // Reuse already-placed meshes (from the live 3-D preview) when given.
@@ -1146,15 +1149,74 @@ public enum AnimationComposer {
             let frames = frameProjects(project).map { MultiviewProjector.project($0, options: options) }
             guard var out = frames.first else { return MultiviewProjector.project(project, options: options) }
             let k = frames.count
+            let hasNormalT = !out.normalTangential.isEmpty
+            let hasDepth = !out.depthMm.isEmpty
+
+            // For `.stereoParallax3D`, each wedge frame encodes its multi-view grating weights inside
+            // `animation.patternIndex` / `animation.patternWeights`. Merge & remap pattern tables across
+            // all K wedge frames so frames 1..<K are not silently discarded in favor of Frame 0.
+            var mergedAnim = out.animation
+            var frameRemaps: [[UInt16]] = []
+            if var anim = mergedAnim {
+                var unifiedWeights = anim.patternWeights
+                var weightLookup: [[UInt16]: UInt16] = [:]
+                for (pid, row) in unifiedWeights.enumerated() {
+                    let key = row.map { UInt16(max(0, min(65535, Int(($0 * 10_000.0).rounded())))) }
+                    weightLookup[key] = UInt16(pid)
+                }
+                for f in frames {
+                    guard let fa = f.animation else {
+                        frameRemaps.append([])
+                        continue
+                    }
+                    var map = [UInt16](repeating: 0, count: fa.patternWeights.count)
+                    for (pid, row) in fa.patternWeights.enumerated() {
+                        if pid == 0 {
+                            map[pid] = 0
+                            continue
+                        }
+                        let key = row.map { UInt16(max(0, min(65535, Int(($0 * 10_000.0).rounded())))) }
+                        if let existing = weightLookup[key] {
+                            map[pid] = existing
+                        } else if unifiedWeights.count < Int(UInt16.max) {
+                            let newId = UInt16(unifiedWeights.count)
+                            unifiedWeights.append(row)
+                            weightLookup[key] = newId
+                            map[pid] = newId
+                        } else {
+                            map[pid] = 0
+                        }
+                    }
+                    frameRemaps.append(map)
+                }
+                anim.patternWeights = unifiedWeights
+                mergedAnim = anim
+            }
+
             for ri in 0..<out.radialBins {
                 for ai in 0..<out.angularBins {
                     let view = ai / out.binsPerView
-                    let src = frames[view % k]
+                    let fi = view % k
+                    let src = frames[fi]
                     let c = ri * out.angularBins + ai
                     out.brightness[c] = src.brightness[c]
                     out.layerIndex[c] = src.layerIndex[c]
+                    if hasNormalT && c < src.normalTangential.count {
+                        out.normalTangential[c] = src.normalTangential[c]
+                    }
+                    if hasDepth && c < src.depthMm.count {
+                        out.depthMm[c] = src.depthMm[c]
+                    }
+                    if var anim = mergedAnim, let srcAnim = src.animation,
+                       c < srcAnim.patternIndex.count, fi < frameRemaps.count {
+                        let srcPid = Int(srcAnim.patternIndex[c])
+                        let remap = frameRemaps[fi]
+                        anim.patternIndex[c] = srcPid < remap.count ? remap[srcPid] : 0
+                        mergedAnim = anim
+                    }
                 }
             }
+            out.animation = mergedAnim
             return out
         case .tiltFlipbook:
             return composeTilt(project, options: options)

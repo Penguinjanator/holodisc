@@ -1,0 +1,119 @@
+import { bdGeometry, type BdStock } from "../core/optical/bdStock";
+import { FrameWriter } from "../core/optical/frameWriter";
+import { generateIsoClusters } from "../core/optical/isoWriter";
+import {
+  BYTES_PER_SECTOR,
+  CHANNEL_BITS_PER_FRAME,
+  CHANNEL_BIT_LENGTH_MM,
+  CLUSTER_TRACK_LENGTH_MM,
+  FIRST_LAYER0_PSN,
+  FRAME_DATA_CHANNEL_BITS,
+  FRAME_SYNC_CHANNEL_BITS,
+  PAYLOAD_BYTES_PER_CLUSTER,
+  RUN_IN_CHANNEL_BITS,
+  SECTORS_PER_CLUSTER,
+} from "../core/optical/params";
+
+export const driveTestClusters = 131072; // 8 GiB. Long spokes distinguish small changes in lean.
+export const trims = [-12, -6, -3, 0, 6] as const;
+const rings = [0xaa, 0x44, 0x11, 0x09, 0x9e];
+const frames = 432;
+const frameLength = CHANNEL_BITS_PER_FRAME * CHANNEL_BIT_LENGTH_MM;
+const offsets = Float64Array.from(
+  { length: frames },
+  (_, f) =>
+    (RUN_IN_CHANNEL_BITS +
+      f * CHANNEL_BITS_PER_FRAME +
+      FRAME_SYNC_CHANNEL_BITS +
+      FRAME_DATA_CHANNEL_BITS / 2) *
+    CHANNEL_BIT_LENGTH_MM,
+);
+const tau = 2 * Math.PI;
+
+// Five groups identify themselves by count, independent of drive start angle.
+// Keep the spacing angular so every individual stroke points at the hub.
+export function isSpoke(angle: number, group: number) {
+  const relative = angle - (group * tau) / trims.length;
+  const delta = relative - tau * Math.round(relative / tau);
+  const index = delta / 0.075 + group / 2;
+  const nearest = Math.round(index);
+  return nearest >= 0 && nearest <= group && Math.abs(index - nearest) < 0.185;
+}
+
+export function driveTest(stock: BdStock) {
+  const base = bdGeometry(stock);
+  const candidates = trims.map((trim) => bdGeometry(stock, trim));
+  const writer = new FrameWriter();
+  const pattern = writer.frames;
+  const end = base.radiusAfterClusters(driveTestClusters);
+  const guide = {
+    stock,
+    clusters: driveTestClusters,
+    innerRadiusMm: base.r0,
+    outerRadiusMm: end,
+    ringWidthMm: 0.8,
+    ringsFromHub: rings.map((n) => "0x" + n.toString(16).padStart(2, "0")),
+    brightFramePercent: [25, 50, 75],
+    spokeStartMm: base.r0 + 6.4,
+    groups: trims.map((trim, i) => ({ bars: i + 1, shearDegrees: trim })),
+  };
+  function generate(cluster: number, bytes = new Uint8Array(PAYLOAD_BYTES_PER_CLUSTER)) {
+    if (!Number.isInteger(cluster) || cluster < 0 || cluster >= driveTestClusters)
+      throw new RangeError("Invalid drive test cluster");
+    if (cluster === 0) {
+      const first = generateIsoClusters({
+        mode: "calibration",
+        format: "bdr",
+        bdStock: stock,
+        clusters: driveTestClusters,
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+        volumeId: "HD_DRIVE_TEST",
+      }).next();
+      if (first.done) throw new Error("Missing volume descriptor");
+      // The chooser reads the stock from the fixed-width ISO 9660 system identifier.
+      const id = ("HD_STOCK_" + stock.toUpperCase()).padEnd(32, " ");
+      first.value.bytes.set(new TextEncoder().encode(id), 16 * BYTES_PER_SECTOR + 8);
+      return first.value.bytes;
+    }
+    const arc = cluster * CLUSTER_TRACK_LENGTH_MM;
+    const startRadius = base.radiusAtArc(arc).radiusMm;
+    if (startRadius < guide.spokeStartMm) {
+      for (let f = 0; f < frames; f++) {
+        const radius = Math.sqrt(startRadius ** 2 + 2 * base.b * offsets[f]);
+        const band = Math.floor((radius - base.r0) / guide.ringWidthMm);
+        if (band < rings.length) pattern[f] = rings[band];
+        else if (band < 8) pattern[f] = (f + cluster) % 4 < band - 4 ? 0x44 : 0xaa;
+        else {
+          // Only the single cluster straddling the control/spoke boundary needs both.
+          pattern[f] = candidates.some((g, i) => {
+            const r = g.radiusAtArc(arc).radiusMm;
+            const turn = (2 * offsets[f]) / (r + Math.sqrt(r * r + 2 * g.b * offsets[f]));
+            return isSpoke(-(r - g.r0) / g.b - turn, i);
+          })
+            ? 0x44
+            : 0xaa;
+        }
+      }
+    } else {
+      pattern.fill(0xaa);
+      // Solve each bar's two angular boundaries for arc offsets instead of
+      // evaluating all five geometries at every frame midpoint. A cluster
+      // covers less than half a turn, so only the closest revolution can hit.
+      for (const [i, g] of candidates.entries()) {
+        const r = g.radiusAtArc(arc).radiusMm;
+        const theta = -(r - g.r0) / g.b;
+        const boundary = (turn: number) => ((r + (g.b * turn) / 2) * turn - offsets[0]) / frameLength;
+        for (let j = 0; j <= i; j++) {
+          const delta = theta - ((i * tau) / trims.length + (j - i / 2) * 0.075);
+          const center = delta - tau * Math.round(delta / tau);
+          const first = Math.max(0, Math.floor(boundary(center - 0.075 * 0.185)) + 1);
+          const last = Math.min(frames, Math.ceil(boundary(center + 0.075 * 0.185)));
+          if (last > first) pattern.fill(0x44, first, last);
+        }
+      }
+    }
+    writer.write(bytes, FIRST_LAYER0_PSN + cluster * SECTORS_PER_CLUSTER);
+    return bytes;
+  }
+  return { guide, generate };
+}

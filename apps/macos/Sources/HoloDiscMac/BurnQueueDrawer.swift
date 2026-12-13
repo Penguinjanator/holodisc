@@ -8,6 +8,7 @@ struct BurnQueueDrawer: View {
     @Bindable var model: StudioModel
     @State private var expanded = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isCompleted: Bool { model.isBurnCompleted }
     private var isActive: Bool { model.isBurnActive }
@@ -72,7 +73,7 @@ struct BurnQueueDrawer: View {
                 }
             }
             .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
-            .animation(.snappy(duration: 0.22, extraBounce: 0.04), value: expanded)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.04), value: expanded)
         }
     }
 

@@ -124,9 +124,10 @@ public struct TriangleMesh: Sendable, Hashable {
             let l0 = simd_length(c0), l1 = simd_length(c1), l2 = simd_length(c2)
             if l0 > 1e-8 && l1 > 1e-8 && l2 > 1e-8 {
                 let u0 = c0 / l0, u1 = c1 / l1, u2 = c2 / l2
-                let flip: Float = det < 0 ? -1 : 1
+                // Normalized basis columns already carry the reflection sign for negative-determinant
+                // transforms (orthogonal reflection Q satisfies Q^{-T} = Q, never -Q).
                 out.normals = normals.map { n in
-                    let r = (u0 * n.x + u1 * n.y + u2 * n.z) * flip
+                    let r = u0 * n.x + u1 * n.y + u2 * n.z
                     let l = simd_length(r)
                     return l > 1e-8 ? r / l : SIMD3(0, 0, 1)
                 }

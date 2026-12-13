@@ -49,6 +49,50 @@ struct DesignInspector: View {
         }
     }
 
+    @ViewBuilder
+    private var groupControls: some View {
+        if let group = model.selectedGroup {
+            InspectorSection("Group symmetry") {
+                SegmentedRow(
+                    title: "Group symmetry",
+                    selection: Binding(
+                        get: { group.repeatCount > 1 },
+                        set: { model.editGroup(group.id, count: $0 ? 6 : 1) }
+                    ),
+                    options: [(false, "None"), (true, "Radial")]
+                )
+                if group.repeatCount > 1 {
+                    Stepper(value: Binding(
+                        get: { group.repeatCount },
+                        set: { model.editGroup(group.id, count: $0) }
+                    ), in: 2...16) {
+                        HStack {
+                            Text("Copies").font(Theme.label)
+                            Spacer()
+                            Text("×\(group.repeatCount)").font(Theme.readout).foregroundStyle(.secondary)
+                        }
+                    }
+                    .controlSize(.small)
+                    InstrumentSlider(
+                        label: "Spacing",
+                        value: Binding(
+                            get: { group.spacing },
+                            set: { model.editGroup(group.id, spacing: $0) }
+                        ),
+                        range: 0.15...1.0,
+                        help: "Adjusts how close together or far apart symmetry copies sit.",
+                        defaultValue: 1.0
+                    ) { String(format: "%.0f%%", $0 * 100) }
+                }
+                Button("Ungroup") { model.ungroup(group.id) }
+            }
+        } else if model.canGroupSelection {
+            Button { model.groupSelection() } label: {
+                Label("Group", systemImage: "square.stack.3d.up")
+            }
+        }
+    }
+
     // MARK: Multi-Layer Selection
 
     @ViewBuilder
@@ -94,6 +138,8 @@ struct DesignInspector: View {
                 model.deleteSelection()
             }
         }
+
+        groupControls
 
         let primaryRow = HStack(spacing: 6) {
             InspectorActionButton(
@@ -183,6 +229,8 @@ struct DesignInspector: View {
                             Text(tint.label).tag(Optional(tint))
                         }
                     }
+                    .pickerStyle(.menu)
+                    .tint(Color(nsColor: .systemGray))
                     .labelsHidden()
                     .controlSize(.small)
                     .frame(maxWidth: 136)
@@ -246,6 +294,8 @@ struct DesignInspector: View {
                 model.deleteSelection()
             }
         }
+
+        groupControls
 
         let isCover = layer.wrappedValue.kind != .curvedText3D && layer.wrappedValue.fillMode == .cover
         let actionsRow = HStack(spacing: 6) {
@@ -385,7 +435,7 @@ struct DesignInspector: View {
         }
 
         InspectorSection("Placement") {
-            if layer.wrappedValue.kind != .curvedText3D {
+            if layer.wrappedValue.kind != .curvedText3D && layer.wrappedValue.group == nil {
                 SegmentedRow(
                     title: "Fill Mode",
                     selection: Binding(
@@ -480,6 +530,14 @@ struct DesignInspector: View {
         if model.project.renderStyle == .stereoParallax3D {
             Divider()
             InspectorSection("3D Depth") {
+                if model.project.discFormat == .bdr25 && model.project.animation.mode == .static3D && layer.wrappedValue.kind == .model3D {
+                    Button("Optimize depth for 3D") {
+                        var fitted = model.project.fittingParallax(layer.wrappedValue)
+                        fitted.spectralTint = .neutral
+                        fitted.stereoViewMask = 255
+                        layer.wrappedValue = fitted
+                    }
+                }
                 if layer.wrappedValue.kind != .curvedText3D {
                     InstrumentSlider(
                         label: "Depth Relief",
@@ -516,6 +574,8 @@ struct DesignInspector: View {
                                 Text(tint.label).tag(tint)
                             }
                         }
+                        .pickerStyle(.menu)
+                        .tint(Color(nsColor: .systemGray))
                         .labelsHidden()
                         .controlSize(.small)
                         .frame(maxWidth: 136)
@@ -911,6 +971,138 @@ struct DesignInspector: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .studioGroupSurface(cornerRadius: 8)
+                }
+            }
+
+            Divider()
+
+            InspectorSection("Multi-Disc Wall", help: "Tile one hologram across an N×M grid of 120 mm discs (up to 12×12 = 144 discs) for gallery framing.") {
+                Toggle("Tile Across Multiple Discs", isOn: Binding(
+                    get: { model.project.tileGrid?.enabled == true },
+                    set: { on in
+                        model.updateTileGrid { g in
+                            g.enabled = on
+                            if on && g.cols == 1 && g.rows == 1 { g.cols = 3; g.rows = 3 }
+                        }
+                        if on { model.wallViewMode = .wall }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                if let tg = model.project.tileGrid?.normalized, tg.enabled {
+                    let wm = TileWall.metrics(for: tg)
+                    let tiles = model.wallTiles
+                    let activeCount = tiles.filter(\.hasContent).count
+                    let burnedCount = tiles.filter { $0.status == .burned }.count
+
+                    HStack(spacing: 4) {
+                        ForEach([2, 3, 4, 6, 8, 12], id: \.self) { n in
+                            Button("\(n)×\(n)") {
+                                model.updateTileGrid { g in
+                                    g.cols = n
+                                    g.rows = n
+                                    g.activeCol = min(n - 1, g.activeCol)
+                                    g.activeRow = min(n - 1, g.activeRow)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(tg.cols == n && tg.rows == n ? Theme.accent : .secondary)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    InstrumentSlider(
+                        label: "Columns",
+                        value: Binding(
+                            get: { Double(tg.cols) },
+                            set: { v in model.updateTileGrid { $0.cols = Int(v.rounded()) } }
+                        ),
+                        range: 1...12,
+                        step: 1,
+                        defaultValue: 3
+                    ) { "\(Int($0.rounded()))" }
+
+                    InstrumentSlider(
+                        label: "Rows",
+                        value: Binding(
+                            get: { Double(tg.rows) },
+                            set: { v in model.updateTileGrid { $0.rows = Int(v.rounded()) } }
+                        ),
+                        range: 1...12,
+                        step: 1,
+                        defaultValue: 3
+                    ) { "\(Int($0.rounded()))" }
+
+                    InstrumentSlider(
+                        label: "Disc Gap",
+                        value: Binding(
+                            get: { tg.gapMm },
+                            set: { v in model.updateTileGrid { $0.gapMm = v } }
+                        ),
+                        range: 0...24,
+                        step: 1,
+                        defaultValue: 6
+                    ) { String(format: "%.0f mm", $0) }
+
+                    Picker("Tile Labels", selection: Binding(
+                        get: { tg.registrationMarks },
+                        set: { val in model.updateTileGrid { $0.registrationMarks = val } }
+                    )) {
+                        ForEach(TileRegistrationPlacement.allCases) { p in
+                            Text(p.label).tag(p)
+                        }
+                    }
+                    .controlSize(.small)
+
+                    Toggle("Spotlight Convergence", isOn: Binding(
+                        get: { tg.spotlightConvergence },
+                        set: { val in model.updateTileGrid { $0.spotlightConvergence = val } }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    if tg.spotlightConvergence {
+                        InstrumentSlider(
+                            label: "Spotlight Distance",
+                            value: Binding(
+                                get: { tg.spotlightDistanceMm },
+                                set: { v in model.updateTileGrid { $0.spotlightDistanceMm = v } }
+                            ),
+                            range: 600...4000,
+                            step: 100,
+                            defaultValue: 1800
+                        ) { String(format: "%.1f m", $0 / 1000.0) }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(String(format: "%.1f × %.1f cm (%.1f × %.1f in)",
+                                    wm.wallWidthMm / 10, wm.wallHeightMm / 10,
+                                    wm.wallWidthMm / 25.4, wm.wallHeightMm / 25.4))
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("\(activeCount) active / \(wm.totalTiles) discs (\(burnedCount) burned) · Tile \(TileWall.label(col: tg.activeCol, row: tg.activeRow))")
+                            .font(Theme.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .studioGroupSurface(cornerRadius: 8)
+
+                    HStack(spacing: 6) {
+                        Button(model.wallViewMode == .wall
+                               ? "Inspect Tile \(TileWall.label(col: tg.activeCol, row: tg.activeRow))"
+                               : "Show Full Wall") {
+                            model.wallViewMode = model.wallViewMode == .wall ? .tile : .wall
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Assembly Map") {
+                            model.exportTileWallAssemblyMap()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
 
@@ -1813,7 +2005,7 @@ private enum StereoProjectionChoice: String, CaseIterable, Hashable {
         switch self {
         case .uprightTopArc: "Top Arc"
         case .sectorUpright: "\(max(1, sectorCount))-Sector"
-        case .tangential: "Tangential"
+        case .tangential: "360° Radial"
         }
     }
 }
@@ -1851,7 +2043,7 @@ private struct InspectorActionButton: View {
             ))
             .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .disabled(disabled)
         .opacity(disabled ? 0.55 : 1)
         .onHover { hovered = $0 }
@@ -1892,7 +2084,7 @@ private struct SymmetryModeButton: View {
             ))
             .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .onHover { hovered = $0 }
         .accessibilityLabel(mode.label)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1981,7 +2173,7 @@ private struct CountPresetPill: View {
                 ))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

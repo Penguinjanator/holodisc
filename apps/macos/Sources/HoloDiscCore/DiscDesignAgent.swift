@@ -1488,6 +1488,7 @@ public enum DeferredAssetRequest: Sendable, Equatable, Identifiable {
 
     /// Fully resolved, clamped placement of the asset's layer.
     public struct Placement: Sendable, Equatable {
+        public var fitDepth = false
         public var radiusMm: Double
         public var angleDeg: Double
         public var scale: Double
@@ -1715,6 +1716,7 @@ public enum DiscDesignEngine {
             }
             run.apply(operation)
         }
+        run.project.normalizeGroups()
         let report = run.report(summary: plan.summary, original: project)
         project = run.project
         return report
@@ -1912,11 +1914,25 @@ public enum DiscDesignEngine {
         if let exact = StarterTemplate.allCases.first(where: {
             DiscAgentText.key($0.rawValue) == key || DiscAgentText.key($0.label) == key
         }) { return exact }
-        if key.contains("vinyl") { return .vinylTitleDisc }
-        if key.contains("mandala") || key.contains("celestial") { return .celestialMandala }
-        if key.contains("tilt") || key.contains("emblem") { return .animatedTiltEmblem }
+        if key.contains("cat") || key.contains("kitsune") || key.contains("moonlit") { return .moonlitCat }
+        if key.contains("valkyrie") || key.contains("android") || key.contains("cyber") || key.contains("mech") || key.contains("robot") {
+            return .cyberValkyrie
+        }
+        if key.contains("dragon") || key.contains("wyrm") { return .celestialDragon }
+        if key.contains("koi") || key.contains("fish") || key.contains("yinyang") { return .twinKoi }
+        if key.contains("phoenix") || key.contains("tilt") || key.contains("emblem") || key.contains("wing") {
+            return .animatedTiltEmblem
+        }
+        if key.contains("merkaba") || key.contains("flower") || key.contains("portal") { return .merkabaMandala }
+        if key.contains("metatron") || key.contains("cube") || key.contains("sacred") || key.contains("geometry") {
+            return .metatronCube
+        }
+        if key.contains("lotus") || key.contains("torus") || key.contains("mandala") || key.contains("celestial") {
+            return .celestialMandala
+        }
         if key.contains("rotating") || key.contains("depth") { return .rotating3DDepth }
         if key.contains("stereo") || key.contains("showcase") { return .trueStereoV2 }
+        if key.contains("vinyl") || key.contains("saturn") { return .merkabaMandala }
         return nil
     }
 
@@ -2171,7 +2187,7 @@ public enum DiscDesignEngine {
                 tint = .neutral
             }
             let viewMask = UInt8(clamping: placement.stereoViewMask ?? 0xFF)
-            return DeferredAssetRequest.Placement(
+            var resolved = DeferredAssetRequest.Placement(
                 radiusMm: (placement.radiusMm ?? defaults.radiusMm).clamped(to: DiscDesignBounds.radiusMm),
                 angleDeg: DiscLayer.normalizedAngle(placement.angleDeg ?? defaults.angleDeg ?? scatterAngle),
                 scale: (placement.scale ?? defaults.scale).clamped(to: DiscDesignBounds.scale),
@@ -2189,6 +2205,8 @@ public enum DiscDesignEngine {
                 spectralTint: tint, stereoViewMask: viewMask,
                 fillMode: fill, coverZoom: zoom,
                 coverOffsetXMm: coverX, coverOffsetYMm: coverY)
+            resolved.fitDepth = placement.depthScale == nil
+            return resolved
         }
 
         private func cleanName(_ raw: String?, fallback: String) -> String {
@@ -2326,7 +2344,9 @@ public enum DiscDesignEngine {
             let name = cleanName(op.name, fallback: shape.label)
             guard hasRoom(for: name) else { return }
             let placement = resolve(op.placement, defaults: PlacementDefaults(depthScale: 0.6), label: name)
-            insert(placement.layer(name: name, content: .model3D(shape.mesh)), as: .shape)
+            let layer = placement.layer(name: name, content: .model3D(shape.mesh))
+            let fitted = placement.fitDepth ? project.fittingParallax(layer) : layer
+            insert(fitted, as: .shape)
         }
 
         mutating func addCustomSVG(_ op: DiscDesignOperation.AddCustomSVG) {
@@ -2613,6 +2633,7 @@ public enum DiscDesignEngine {
                 return
             }
             var copy = project.layers[srcIndex]
+            copy.group = nil
             copy.id = UUID()
             let desiredName = DiscAgentText.clean(op.name, limit: DiscDesignBounds.maxNameLength)
             copy.name = desiredName.isEmpty ? "\(copy.name) Copy" : desiredName

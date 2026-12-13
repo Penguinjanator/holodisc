@@ -365,11 +365,15 @@ struct DiscCanvas: View {
                 Theme.studioBackdrop
                 GeometryReader { geo in
                     ZStack {
-                        MetalDiscView(model: model, dropState: dropState)
-                        ReferenceGuideOverlay(model: model, size: geo.size)
-                            .allowsHitTesting(false)
-                        GuidesOverlay(model: model, size: geo.size)
-                            .allowsHitTesting(false)
+                        if model.isTileWallActive && model.wallViewMode == .wall {
+                            TileWallPreviewView(model: model)
+                        } else {
+                            MetalDiscView(model: model, dropState: dropState)
+                            ReferenceGuideOverlay(model: model, size: geo.size)
+                                .allowsHitTesting(false)
+                            GuidesOverlay(model: model, size: geo.size)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
             }
@@ -381,6 +385,25 @@ struct DiscCanvas: View {
                 HStack(alignment: .top) {
                     transientToast
                     Spacer()
+                    if let g = model.project.tileGrid?.normalized, g.isActive {
+                        HStack(spacing: 4) {
+                            Button("Wall \(g.cols)×\(g.rows)") {
+                                model.wallViewMode = .wall
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(model.wallViewMode == .wall ? Theme.accent : Color.white.opacity(0.14))
+                            .controlSize(.small)
+
+                            Button("Tile \(TileWall.label(col: g.activeCol, row: g.activeRow))") {
+                                model.wallViewMode = .tile
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(model.wallViewMode == .tile ? Theme.accent : Color.white.opacity(0.14))
+                            .controlSize(.small)
+                        }
+                        .padding(4)
+                        .glassCapsule()
+                    }
                 }
                 Spacer()
                 bottomStudioBar
@@ -429,7 +452,7 @@ struct DiscCanvas: View {
         }
         .frame(maxWidth: 460, alignment: .leading)
         .allowsHitTesting(false)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.status)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.status)
     }
 
     @ViewBuilder
@@ -741,7 +764,7 @@ private struct StageIconButton: View {
                 .background(background, in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .onHover { hovered = $0 }
         .onDisappear { hovered = false }
         .stageTooltip(help, suppressed: tooltipSuppressed)

@@ -2678,6 +2678,20 @@ struct DepthPro2EngineTests {
         #expect(Self.contents(of: directory).isEmpty)
     }
 
+    @Test func onDeviceDepthNeedsAppleSilicon() {
+        // Depth Anything V2 (Core ML) runs only on Apple silicon with macOS 15+.
+        // Intel Macs (x86_64, including Rosetta 2) use cloud BYOK depth instead.
+        #if arch(x86_64)
+        #expect(!DepthPro2Engine.isSupported)
+        #else
+        if #available(macOS 15.0, *) {
+            #expect(DepthPro2Engine.isSupported)
+        } else {
+            #expect(!DepthPro2Engine.isSupported)
+        }
+        #endif
+    }
+
     // MARK: Inference with a tiny model
 
     @Test(.enabled(if: DepthPro2Engine.isSupported))
@@ -2723,7 +2737,13 @@ struct DepthPro2EngineTests {
         // Exactly the model's output for the letterboxed frame: the mean of its three planes.
         let layout = Self.layout(48, 48, in: 64, 32)
         let planes = try #require(DepthPro2Engine.renderInputPlanes(image, layout: layout))
-        let mean = (0..<(64 * 32)).map { (planes[$0] + planes[2048 + $0] + planes[4096 + $0]) / 3 }
+        let planeSize = 64 * 32
+        let mean: [Float] = (0..<planeSize).map { index in
+            let red = planes[index]
+            let green = planes[planeSize + index]
+            let blue = planes[2 * planeSize + index]
+            return (red + green + blue) / 3
+        }
         let expected = DepthPro2Engine.cropDepth(mean, layout: layout)
         #expect(zip(depth.inverseDepth, expected.inverseDepth).allSatisfy { abs($0 - $1) < 1e-5 })
 

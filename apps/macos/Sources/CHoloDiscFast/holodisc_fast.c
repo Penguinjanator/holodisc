@@ -908,7 +908,8 @@ bd_plan_stats_t hd_trellis_design_cluster(const hd_cluster_plan_t *plan,
                     center_rad = plan->stereo_sector_center_rad;
                 } else {
                     double step = TWO_PI / (double)plan->stereo_sector_count;
-                    center_rad = floor(th / step + 0.5) * step;
+                    double anchor = plan->stereo_sector_center_rad;
+                    center_rad = anchor + floor((th - anchor) / step + 0.5) * step;
                 }
                 double d = wrap_centered_rad(th - center_rad);
                 double cos_d = fabs(cos(d));

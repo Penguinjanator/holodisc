@@ -2,15 +2,16 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-0EA5E9?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/blosmo/holodisc?style=flat-square&color=8B5CF6)](https://github.com/blosmo/holodisc/releases/latest)
-[![macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white)](https://github.com/blosmo/holodisc/releases/latest)
+[![macOS 14+ Universal (Apple Silicon & Intel)](https://img.shields.io/badge/macOS-14%2B%20Universal%20(Apple%20Silicon%20%26%20Intel)-111827?style=flat-square&logo=apple&logoColor=white)](https://github.com/blosmo/holodisc/releases/latest)
+[![Windows 10/11 & Linux](https://img.shields.io/badge/Desktop-Windows%20%26%20Linux-0EA5E9?style=flat-square)](docs/ARCHITECTURE.md)
 [![GitHub Stars](https://img.shields.io/github/stars/blosmo/holodisc?style=flat-square&color=F59E0B)](https://github.com/blosmo/holodisc/stargazers)
 [![Local-First: Zero Telemetry](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10B981?style=flat-square)](https://www.holodisc.app/privacy/)
 
-**Burn real 3D rainbow holograms onto blank 25 GB Blu-ray discs (and 4.7 GB DVD-R discs)** using an off-the-shelf USB optical writer.
+**Burn real 3D rainbow holograms onto blank 25 GB Blu-ray discs (and 4.7 GB DVD-R discs)** on **macOS, Windows, and Linux** using an off-the-shelf USB optical writer.
 
 Every bright pixel on a HoloDisc is a physical diffraction grating etched directly into the disc's spiral data track (`0.32 µm` ISO/IEC 30190 `1-7PP` on BD-R, or `0.74 µm` ECMA-267 `EFMPlus` on DVD-R), splitting white LED light into full-spectrum optical patterns and 3D stereo depth—no lasers or optical tables required.
 
-Website: [holodisc.app](https://www.holodisc.app) · [Recommended Hardware Kit](https://www.holodisc.app/#hardware) · [Architecture](docs/ARCHITECTURE.md)
+Website: [holodisc.app](https://www.holodisc.app) · [Recommended Hardware Kit](https://www.holodisc.app/#hardware) · [Architecture](docs/ARCHITECTURE.md) · [Optical tests](docs/OPTICAL_TESTS.md) · [Linux Guide](docs/LINUX.md) · [Windows Guide](docs/WINDOWS.md)
 
 <p align="center">
   <img src="apps/macos/docs/media/holodisc-studio.png" width="900" alt="HoloDisc macOS Metal Studio showing a real-time 3D Blu-ray hologram preview, layer stack, and optical inspector" />
@@ -24,21 +25,22 @@ Website: [holodisc.app](https://www.holodisc.app) · [Recommended Hardware Kit](
 holodisc/
 ├── core/
 │   ├── optical/          # Shared TypeScript optical physics, spiral geometry, BD-R & DVD-R encoders, ISO-9660/Joliet writer
-│   └── schema/           # Canonical .holodisc project schema shared across macOS, Windows, iOS, CLI, and MCP
+│   └── schema/           # Canonical .holodisc project schema shared across macOS, Windows, Linux, iOS, CLI, and MCP
 ├── cli/                  # Cross-platform Node.js CLI (`holodisc`)
 ├── apps/
 │   ├── macos/            # Native macOS Studio (Swift 6, SwiftUI, Metal, IOKit SCSI, Live Activities, holodisc-mcp)
-│   ├── windows/          # Native Windows Studio (Tauri v2, WebGL2 preview, Rust Win32 SCSI SPTI burner)
+│   ├── desktop/          # Cross-platform Desktop Studio for Windows & Linux (Tauri v2, Rust Win32 SPTI & Linux SG_IO)
 │   └── ios/              # Planned iOS companion sharing HoloDiscCore from apps/macos/
-└── docs/                 # Multi-platform architecture and optical physics docs
+└── docs/                 # Multi-platform architecture, Linux/Windows guides, and optical physics docs
 ```
 
 ---
 
 ## Download
 
-- **macOS (Apple Silicon, macOS 14.0+):** [HoloDisc-macOS.dmg](https://github.com/blosmo/holodisc/releases/latest/download/HoloDisc-macOS.dmg)
-- **All releases:** [GitHub Releases](https://github.com/blosmo/holodisc/releases)
+- **macOS 14 or later:** Check the architecture in [GitHub Releases](https://github.com/blosmo/holodisc/releases). Version 2.1.0 is Apple Silicon only. For Intel, use a build marked Universal or build this source with `--arch x86_64`.
+  - On-device Depth Anything V2 (Core ML) needs Apple Silicon and macOS 15+. On Intel Macs, use cloud BYOK depth instead.
+- **Windows & Linux:** Download `.msi` / `.exe` (Windows) and `.deb` / `.rpm` / `.AppImage` (Linux) builds from [GitHub Releases](https://github.com/blosmo/holodisc/releases).
 
 ---
 
@@ -46,7 +48,7 @@ holodisc/
 
 ### macOS Studio (`apps/macos/`)
 
-Requires macOS 14.0+ and Xcode / Swift 6 toolchain:
+Requires macOS 14.0+ (Apple Silicon or Intel) and Xcode / Swift 6 toolchain. Release builds are Universal (`arm64` + `x86_64`); debug builds use the native architecture:
 
 ```bash
 cd apps/macos
@@ -57,11 +59,33 @@ cd apps/macos
 # Install Release build into /Applications/HoloDisc.app
 ./script/build_and_run.sh --install --release
 
+# Build one architecture only (universal | arm64 | x86_64)
+./script/build_and_run.sh --build-only --release --arch x86_64
+
 # Run full E2E verification (hygiene checks, Swift tests, and GUI smoke test)
 ./script/e2e.sh
 ```
 
 See [apps/macos/README.md](apps/macos/README.md) for architecture details, `.holodisc` project bundles, `holodisc-mcp`, and optional Bring-Your-Own-Key (BYOK) AI configuration.
+
+### Desktop Studio for Windows & Linux (`apps/desktop/`)
+
+Requires Node.js 22+ and Rust stable toolchain (WebKitGTK 4.1 on Linux; WebView2 on Windows):
+
+```bash
+cd apps/desktop
+npm ci
+npm run tauri dev
+```
+
+Build native packages (`deb`, `rpm`, `appimage` on Linux; `msi`, `nsis` on Windows) and run cross-platform Rust MMC-5 + transport tests:
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+npx tauri build
+```
+
+See [docs/LINUX.md](docs/LINUX.md) (including udev optical drive permissions), [docs/WINDOWS.md](docs/WINDOWS.md), [apps/desktop/README.md](apps/desktop/README.md), and [docs/DVD_VS_BLURAY.md](docs/DVD_VS_BLURAY.md).
 
 ### Core Optical Engine & CLI (`core/optical/`, `cli/`)
 
@@ -74,27 +98,57 @@ npm run typecheck
 npm run holodisc -- --help
 ```
 
-### Windows Studio (`apps/windows/`)
-
-Requires Windows 10/11 (x64), Rust stable toolchain, WebView2, and Node.js 22+:
-
-```powershell
-cd apps/windows
-npm ci
-npm run tauri dev
-```
-
-Build `.msi` and `.exe` (NSIS) installers with `npm run tauri build`. See [apps/windows/README.md](apps/windows/README.md) and [docs/DVD_VS_BLURAY.md](docs/DVD_VS_BLURAY.md).
-
 ---
 
 ## Hardware You Need
 
 **Recommended setup:** Browse the full [HoloDisc Hardware Kit](https://www.holodisc.app/#hardware) (USB Blu-ray writer, 25 GB HTL discs, 5000K point LED, acrylic stands, EVA storage binder, slim jewel cases, desk LED spotlight, and USB-C display turntable).
 
-1. **USB Blu-ray or DVD writer** (e.g., Buffalo `BRXL-PUS6U3-BK/N`, LG `BU40N` / `BP71N`)
+1. **USB Blu-ray or DVD writer.** We have seen a visible image with an LG `BP71N` and `CMCMAG BA5`. Drive model alone does not establish optical compatibility.
 2. **25 GB single-layer BD-R HTL discs** for sharpest jet-black dark field and full 3D stereo depth (never LTH organic-dye, dual-layer BD-R DL, or BD-RE), or **4.7 GB DVD-R / DVD+R** for lower-cost contrast-modulated optical patterns
 3. **Single-LED point light** (white penlight or phone LED — **never use lasers**)
+
+### If a BD-R looks like a plain data disc
+
+A completed write confirms that the drive accepted data. Even a matching
+readback cannot confirm a visible image. Before you spend another blank,
+check the image size and compare an existing ISO with a saved readback if
+you have one. Use the original ISO where possible.
+
+```sh
+npm run holodisc -- diagnose --input image.iso --media-id "VERBAT IMe"
+npm run holodisc -- diagnose --input image.iso --readback saved-disc.iso --media-id "CMCMAG/BA5/0"
+```
+
+The check reads regular files only. It samples up to 160 clusters of 64 KiB,
+including the first and last. It reports the starting sector of each sampled
+cluster that differs. The first cluster includes timestamps that can change
+on re-export. Check any other differences before changing optical settings.
+A 1,024-cluster BD-R image covers only about 0.15 mm near the hub.
+
+- [Pioneer BDR-UD03 with CMCMAG BA5](https://github.com/blosmo/holodisc/issues/2)
+  has a report of no visible image. The stock matches the BA5 preset. That
+  does not verify the drive's optical response. See the [Linux guide](docs/LINUX.md).
+- [Buffalo USB writer with VERBAT IMe](https://github.com/blosmo/holodisc/issues/3)
+  has the same symptom. The enclosure name does not identify the internal
+  drive or establish the cause. We have no measured preset for IMe. Do not
+  assume the IMf or MKM settings apply.
+- If the data checks pass and you want to test contrast, the following
+  command creates a 2 GiB ISO with five broad rings. It does not write to a
+  drive. The normal 64-cluster calibration image is too narrow for this test.
+
+```sh
+npm run holodisc -- calibrate --rings --out rings.iso
+```
+
+A physical test consumes one blank BD-R. Look for changes in brightness
+between the five bands at radii of about 24–29 mm under a single LED.
+The rings need no angular alignment. If they all look alike, stop before
+another full burn. Shear adjusts the angle of visible features. It cannot
+establish contrast. If the rings differ, check a spoke pattern for lean.
+Record the app version, drive inquiry name, firmware, USB enclosure, media
+ID, speed, preset, trim, readback result and a photo under the LED. Omit
+serial numbers and personal files.
 
 ### Viewing & Lighting Guide
 

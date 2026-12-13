@@ -118,6 +118,8 @@ final class StudioModel {
         p.discSpan = .full
         p.renderStyle = .stereoParallax3D
         p.stereoViewPreset = .continuousFullBand8
+        p.views = 8
+        p.layers = p.layers.map { p.fittingParallax($0) }
         p.spiralShearTrimDeg = SpiralCalibrationStore.shearTrimDeg(for: p.mediaPreset)
         return p
     }
@@ -225,6 +227,8 @@ final class StudioModel {
     var drives: [OpticalDrive] = [.virtualDryRun]
     var selectedDrive: OpticalDrive = .virtualDryRun
     var driveProbe: DiscProbe?
+    private(set) var burnedCalibration: DriveCalibration?
+    private(set) var burnedDriveTest: DriveTestImage?
     var driveProbeError: String?
     var isProbingDrive = false
     var isEjecting = false
@@ -233,6 +237,14 @@ final class StudioModel {
     // MARK: Persistent Burn Session (survives closing BurnSheetView for background queue)
 
     var burnSpeed: BurnSpeed = .x2
+    /// Write speed the user last picked in the Burn sheet. `burnSpeed` follows it, or `.max` while the probed drive max hides it.
+    var requestedBurnSpeed: BurnSpeed = .x2
+    var autoEjectAfterBurn: Bool = true {
+        didSet {
+            defaults?.set(autoEjectAfterBurn, forKey: Self.autoEjectAfterBurnKey)
+        }
+    }
+    private static let autoEjectAfterBurnKey = "HoloDisc.autoEjectAfterBurn.v1"
     private(set) var burnProgress: BurnProgress?
     private(set) var burnProgressReceivedAt = Date()
     private(set) var burnCancelling = false
@@ -241,6 +253,8 @@ final class StudioModel {
     private(set) var burnedMap: DiscRadialMap?
     private(set) var burnedViewingInstruction: String?
     private(set) var burnProjectTitle: String = ""
+    /// Disc format of the project being burned (snapshot at burn start) for the chamber laser color, readout and VoiceOver.
+    private(set) var burnedDiscFormat: DiscFormat?
     private(set) var burnField: HologramField?
     private(set) var burnFieldVersion = 0
     @ObservationIgnored private nonisolated(unsafe) var burnTask: Task<Void, Never>?
@@ -248,6 +262,49 @@ final class StudioModel {
     var isBurnActive: Bool { isBurning || burnTask != nil }
     var isBurnCompleted: Bool { burnProgress?.stage == .completed }
     var hasBurnSession: Bool { isBurnActive || burnProgress != nil }
+
+    // MARK: - Multi-Disc Hologram Wall (up to 12×12 = 144 discs)
+
+    var wallViewMode: WallViewMode = .wall
+
+    var isTileWallActive: Bool { project.tileGrid?.isActive == true }
+
+    var wallTiles: [TileWallTileInfo] {
+        guard let grid = project.tileGrid?.normalized, grid.isActive else { return [] }
+        return TileWall.analyzeCoverage(placed: MultiviewProjector.placedMeshes(project), grid: grid)
+    }
+
+    func updateTileGrid(_ mutate: (inout TileGridConfig) -> Void) {
+        mutateProject { proj in
+            var next = (proj.tileGrid ?? TileGridConfig()).normalized
+            mutate(&next)
+            proj.tileGrid = next.normalized
+        }
+    }
+
+    func selectWallTile(col: Int, row: Int, inspect: Bool = false) {
+        updateTileGrid { g in
+            g.activeCol = col
+            g.activeRow = row
+        }
+        if inspect { wallViewMode = .tile }
+    }
+
+    func toggleTileBurnStatus(label: String) {
+        updateTileGrid { g in
+            if g.tileStatus[label] == .burned {
+                g.tileStatus.removeValue(forKey: label)
+            } else {
+                g.tileStatus[label] = .burned
+            }
+        }
+    }
+
+    func exportTileWallAssemblyMap() {
+        if let url = TileWallAssemblyMapExporter.exportPNG(project: project, tiles: wallTiles) {
+            status = "Exported assembly map to \(url.lastPathComponent)"
+        }
+    }
     /// The physical drive the toolbar and Disc menu show and act on: the
     /// selected drive when it is a real one that is still attached, else the
     /// first attached drive. Nil when only the virtual burner exists.
@@ -355,6 +412,9 @@ final class StudioModel {
          restoresSession: Bool = true) {
         session = ProjectSession(store: store)
         self.defaults = defaults
+        if let defaults, defaults.object(forKey: Self.autoEjectAfterBurnKey) != nil {
+            autoEjectAfterBurn = defaults.bool(forKey: Self.autoEjectAfterBurnKey)
+        }
         if restoresSession { restoreSession() }
         applyLaunchArgumentsIfPresent()
         recentProjects = store.recentProjects()
@@ -393,8 +453,13 @@ final class StudioModel {
         lastChange = now
     }
 
+    @ObservationIgnored private var lastSpacingGroup: UUID?
+
     /// Start a fresh undo step for the next change (discrete actions).
-    func checkpoint() { lastChange = .distantPast }
+    func checkpoint() {
+        lastChange = .distantPast
+        lastSpacingGroup = nil
+    }
 
     func undo() {
         guard let previous = history.undo(current: project) else { return }
@@ -677,6 +742,22 @@ final class StudioModel {
         status = "New project" + departure.note
     }
 
+    func openTemplate(_ template: StarterTemplate) {
+        guard documentActionsAllowed(), let departure = leaveCurrentDocument() else { return }
+        openRequestID &+= 1
+        var next = template.project()
+        let defaults = Self.makeFreshProject()
+        next.mediaPreset = defaults.mediaPreset
+        next.spiralShearTrimDeg = defaults.spiralShearTrimDeg
+        session.adoptNew()
+        show(next)
+        selection = project.layers.first(where: { $0.kind == .model3D })?.id ?? project.layers.last?.id
+        stereoEyePreview = .center
+        mode = next.animation.mode == .tiltFlipbook ? .animate : .design
+        showHome = false
+        status = "Opened \(template.label)" + departure.note
+    }
+
     /// File › Open…
     func openProject() {
         guard documentActionsAllowed() else { return }
@@ -954,6 +1035,50 @@ final class StudioModel {
         layerSelection.click(id, orderedIDs: displayLayers.map(\.id), modifiers: modifiers)
     }
 
+    var canGroupSelection: Bool {
+        selectedLayerIDs.count > 1 && selectedLayers.allSatisfy(\.canGroup)
+    }
+
+    var selectedGroup: LayerGroup? {
+        let members = selectedLayers
+        guard let group = members.first?.group,
+              members.allSatisfy({ $0.group?.id == group.id }) else { return nil }
+        return group
+    }
+
+    func selectGroup(_ id: UUID) {
+        let members = project.layers.filter { $0.group?.id == id }
+        layerSelection.set(Set(members.map(\.id)), orderedIDs: displayLayers.map(\.id))
+        mode = .design
+    }
+
+    func groupSelection() {
+        guard canGroupSelection else { return }
+        let ids = selectedLayerIDs
+        checkpoint()
+        mutateProject { $0.groupLayers(ids) }
+    }
+
+    func ungroup(_ id: UUID) {
+        checkpoint()
+        mutateProject { $0.ungroup(id) }
+    }
+
+    func editGroup(_ id: UUID, count: Int? = nil, spacing: Double? = nil) {
+        guard let group = project.layers.first(where: { $0.group?.id == id })?.group else { return }
+        let copies = count ?? group.repeatCount
+        let interval = spacing ?? group.spacing
+        guard copies != group.repeatCount || interval != group.spacing else { return }
+        if count != nil || lastSpacingGroup != id { checkpoint() }
+        lastSpacingGroup = spacing == nil ? nil : id
+        mutateProject(debounce: spacing != nil) {
+            $0.updateGroup(id, repeatCount: copies, spacing: interval)
+            if count != nil, copies >= 3, $0.stereoProjectionMode == .uprightTopArc {
+                $0.stereoProjectionMode = .tangential
+            }
+        }
+    }
+
     func selectAllLayers() {
         layerSelection.selectAll(displayLayers.map(\.id))
     }
@@ -989,7 +1114,8 @@ final class StudioModel {
 
     func add(_ layer: DiscLayer) {
         checkpoint()
-        project.layers.append(layer)
+        let fitted = project.fittingParallax(layer)
+        project.layers.append(fitted)
         selection = layer.id
         mode = .design
     }
@@ -1100,6 +1226,13 @@ final class StudioModel {
         guard project.mediaPreset != preset else { return }
         checkpoint()
         let trim = SpiralCalibrationStore.shearTrimDeg(for: preset)
+        if preset == .cdR700 || project.mediaPreset == .cdR700 {
+            var next = project
+            next.mediaPreset = preset
+            next.spiralShearTrimDeg = trim
+            project = next
+            return
+        }
         suppressNextEqualityCheck = true
         suppressNextRecompute = true
         var next = project
@@ -1135,7 +1268,7 @@ final class StudioModel {
         )
         selection = nil
         mode = .design
-        status = "Loaded 30s Calibration Spokes (⌘Z restores your design)"
+        status = project.discFormat == .cdr700 ? DiscProject.cdRWCalibrationSpokeTitle : "Loaded 30s Calibration Spokes (⌘Z restores your design)"
     }
 
     /// Load the `HOLODISC_3D_DEPTH_V1` rotating 3D parallax showcase onto the canvas (undoable via ⌘Z).
@@ -1212,12 +1345,22 @@ final class StudioModel {
         var nextLayers: [DiscLayer] = []
         nextLayers.reserveCapacity(project.layers.count + ids.count)
         var createdIDs: [UUID] = []
+        // A duplicated whole group must have independent controls.
+        let partial = Set(project.layers.filter { !ids.contains($0.id) }.compactMap { $0.group?.id })
+        var copiedGroups: [UUID: LayerGroup] = [:]
         for layer in project.layers {
             nextLayers.append(layer)
             if ids.contains(layer.id) {
                 var copy = layer
                 copy.id = UUID()
                 copy.name += " Copy"
+                if let group = copy.group, !partial.contains(group.id) {
+                    let clone = copiedGroups[group.id] ?? LayerGroup(repeatCount: group.repeatCount, spacing: group.spacing)
+                    copiedGroups[group.id] = clone
+                    copy.group = clone
+                } else {
+                    copy.group = nil
+                }
                 copy.angleDeg = DiscLayer.normalizedAngle(copy.angleDeg + 30)
                 nextLayers.append(copy)
                 createdIDs.append(copy.id)
@@ -1233,6 +1376,7 @@ final class StudioModel {
         guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
         checkpoint()
         var copy = project.layers[i]
+        copy.group = nil
         copy.id = UUID()
         copy.name += " Copy"
         copy.angleDeg = DiscLayer.normalizedAngle(copy.angleDeg + 30)
@@ -1370,14 +1514,22 @@ final class StudioModel {
         showOnboardingSheet = false
     }
 
+    private static func runMotion(_ animation: Animation, _ updates: () -> Void) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            updates()
+        } else {
+            withAnimation(animation, updates)
+        }
+    }
+
     func toggleSidebar() {
-        withAnimation(.easeInOut(duration: 0.18)) {
+        Self.runMotion(.easeOut(duration: 0.18)) {
             columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
         }
     }
 
     func toggleInspector() {
-        withAnimation(.easeInOut(duration: 0.18)) {
+        Self.runMotion(.easeOut(duration: 0.18)) {
             showInspector.toggle()
         }
     }
@@ -1438,6 +1590,7 @@ final class StudioModel {
     private func mutateProject(debounce: Bool = false, deferAutosave: Bool = false, _ edit: (inout DiscProject) -> Void) {
         var next = project
         edit(&next)
+        if next.layers.count < project.layers.count { next.normalizeGroups() }
         let previousAdopting = adoptingDocument
         suppressNextEqualityCheck = true
         suppressNextRecompute = true
@@ -1464,7 +1617,17 @@ final class StudioModel {
         guard let i = project.layers.firstIndex(where: { $0.id == id }),
               project.layers[i].symmetryMode != mode else { return }
         checkpoint()
-        mutateProject(debounce: false) { $0.layers[i].setSymmetryMode(mode, nudgeOffAxis: true) }
+        mutateProject(debounce: false) {
+            $0.layers[i].setSymmetryMode(mode, nudgeOffAxis: true)
+            // Radial / kaleidoscope arrays rotate each copy around the hub; switch from global
+            // Top-Arc projection to 360° Radial so side copies tilt left↔right instead of nodding.
+            if $0.stereoProjectionMode == .uprightTopArc,
+               $0.layers[i].fillMode == .ring,
+               (mode == .radial || mode == .kaleidoscope),
+               $0.layers[i].repeatCount >= 3 {
+                $0.stereoProjectionMode = .tangential
+            }
+        }
     }
 
     func setSymmetryCount(_ id: UUID, _ count: Int) {
@@ -1473,12 +1636,21 @@ final class StudioModel {
         let clamped = min(range.upperBound, max(range.lowerBound, count))
         guard clamped != project.layers[i].repeatCount else { return }
         checkpoint()
-        mutateProject(debounce: false) { $0.layers[i].repeatCount = clamped }
+        mutateProject(debounce: false) {
+            $0.layers[i].repeatCount = clamped
+            if $0.stereoProjectionMode == .uprightTopArc,
+               $0.layers[i].fillMode == .ring,
+               ($0.layers[i].symmetryMode == .radial || $0.layers[i].symmetryMode == .kaleidoscope),
+               clamped >= 3 {
+                $0.stereoProjectionMode = .tangential
+            }
+        }
     }
 
     func setFillMode(_ id: UUID, _ mode: LayerFillMode) {
         guard let i = project.layers.firstIndex(where: { $0.id == id }),
               project.layers[i].kind != .curvedText3D,
+              project.layers[i].group == nil,
               project.layers[i].fillMode != mode else { return }
         checkpoint()
         mutateProject(debounce: false) { $0.layers[i].fillMode = mode }
@@ -1764,14 +1936,38 @@ final class StudioModel {
     func importDesign(_ url: URL) {
         let name = url.deletingPathExtension().lastPathComponent
         let token = documentToken
-        status = "Rasterising \(url.lastPathComponent)…"
+        status = "Cutting out & extruding \(url.lastPathComponent)…"
         Task {
             do {
-                let bitmap = try await Task.detached { try DesignReliefImporter.loadBitmap(url) }.value
+                let (cutout, extrudedMesh): (SubjectCutoutResult, TriangleMesh?) = try await Task.detached {
+                    let c = try SubjectCutoutEngine.cutOut(url: url, maxDimension: 768)
+                    let m: TriangleMesh? = (c.recommendedMode == .extrude3D)
+                        ? try SubjectCutoutEngine.extrudeSilhouetteMesh(c, thickness: 0.30, bevel: 0, resolution: 128)
+                        : nil
+                    return (c, m)
+                }.value
                 guard documentToken == token else { return }
-                add(DiscLayer(name: name, content: .design2D(bitmap, ReliefSettings()), radiusMm: 41,
-                              angleDeg: nextAngle, scale: 10, depthScale: 1))
-                status = "Embossed \(url.lastPathComponent) · \(bitmap.width)×\(bitmap.height) px"
+                if let extrudedMesh {
+                    var layer = DiscLayer(
+                        name: name,
+                        content: .model3D(extrudedMesh),
+                        radiusMm: 41,
+                        angleDeg: 90,
+                        scale: 14,
+                        yaw3DDeg: -18,
+                        pitch3DDeg: 12,
+                        depthScale: 1.0,
+                        zOffsetMm: 0.0
+                    )
+                    layer.fillMode = .cover
+                    layer.coverZoom = 0.72
+                    add(layer)
+                    status = "Cut out (\(cutout.backend.rawValue)) & extruded \(url.lastPathComponent) · \(extrudedMesh.triangleCount) tris"
+                } else {
+                    add(DiscLayer(name: name, content: .design2D(cutout.designBitmap, ReliefSettings()), radiusMm: 41,
+                                  angleDeg: nextAngle, scale: 12, depthScale: 1))
+                    status = "Cut out (\(cutout.backend.rawValue)) & embossed \(url.lastPathComponent) · \(cutout.width)×\(cutout.height) px"
+                }
             } catch {
                 guard documentToken == token else { return }
                 fail(error)
@@ -2187,7 +2383,7 @@ final class StudioModel {
 
     func openDesignAgent() {
         if !showInspector {
-            withAnimation(.easeInOut(duration: 0.18)) { showInspector = true }
+            Self.runMotion(.easeOut(duration: 0.18)) { showInspector = true }
         }
         inspectorTab = .agent
         focusAgentInputToken &+= 1
@@ -2195,7 +2391,7 @@ final class StudioModel {
 
     func openReviewPanel() {
         if !showInspector {
-            withAnimation(.easeInOut(duration: 0.18)) { showInspector = true }
+            Self.runMotion(.easeOut(duration: 0.18)) { showInspector = true }
         }
         inspectorTab = .agent
         showReviewCouncilPopover = true
@@ -2245,10 +2441,15 @@ final class StudioModel {
         if let placeholderID = request.placeholderLayerID,
            let index = next.layers.firstIndex(where: { $0.id == placeholderID }) {
             next.layers[index].content = content
+            if request.placement.fitDepth {
+                let fitted = next.fittingParallax(next.layers[index])
+                next.layers[index] = fitted
+            }
             selection = placeholderID
         } else {
             let layer = request.placement.layer(name: request.name, content: content)
-            next.layers.append(layer)
+            let fitted = request.placement.fitDepth ? next.fittingParallax(layer) : layer
+            next.layers.append(fitted)
             selection = layer.id
         }
         project = next
@@ -2392,6 +2593,10 @@ final class StudioModel {
         let drive = selectedDrive
         let speed = burnSpeed
         let snapshot = overrideProject ?? project
+        let key = DriveCalibrationKey(probe: driveProbe, isVirtual: drive.isVirtual, speed: speed)
+        let candidate = key.flatMap { DriveCalibration(key: $0, project: snapshot) }
+        burnedCalibration = candidate
+        burnedDriveTest = nil
         burnProgress = nil
         burnProgressReceivedAt = Date()
         burnCancelling = false
@@ -2399,6 +2604,7 @@ final class StudioModel {
         burnedDrive = drive
         burnedViewingInstruction = snapshot.viewingInstruction
         burnProjectTitle = snapshot.title.isEmpty ? "Untitled Disc" : snapshot.title
+        burnedDiscFormat = snapshot.discFormat
         burnField = field
         burnFieldVersion &+= 1
         let plannedMap = snapshot.radialMap(
@@ -2440,9 +2646,10 @@ final class StudioModel {
             self.burnField = masterField
             self.burnFieldVersion &+= 1
 
-            let writer: HybridISOWriter
+            var writer: HybridISOWriter
             do {
                 writer = try HybridISOWriter(project: snapshot, field: masterField)
+                writer.calibrationKey = candidate?.key
             } catch {
                 self.fail(error)
                 BurnLiveActivityController.shared.clearSession()
@@ -2459,28 +2666,93 @@ final class StudioModel {
                 simulated = drive.isVirtual && writer.plan.totalClusters <= 4096
                     ? Double(targetKBs) / 1000 * 4 : nil
             }
-            let stream = await self.burner.burn(.writer(writer), drive: drive, speed: speed, simulatedMBs: simulated)
-            if Task.isCancelled { await self.burner.cancel() }
-            for await p in stream {
-                self.burnProgress = p
-                self.burnProgressReceivedAt = Date()
-                BurnLiveActivityController.shared.updateBurn(
-                    progress: p,
-                    projectTitle: self.burnProjectTitle,
-                    driveName: drive.displayName,
-                    isVirtual: drive.isVirtual,
-                    speedLabel: speedText,
-                    isBurnSheetVisible: self.showBurnSheet
-                )
+            await self.runBurn(.writer(writer), drive: drive, speed: speed, simulated: simulated, markTile: true)
+        }
+    }
+
+    func startDriveTest(_ image: DriveTestImage) {
+        guard !isBurnActive, image.driveID == selectedDrive.id,
+              image.key == DriveCalibrationKey(probe: driveProbe, isVirtual: selectedDrive.isVirtual, speed: burnSpeed)
+        else {
+            fail(BurnError.notReady("Drive or media changed. Check the calibration before burning."))
+            return
+        }
+        do { try image.validate() } catch { fail(error); return }
+        let drive = selectedDrive
+        let speed = burnSpeed
+        burnedDriveTest = image
+        burnedCalibration = nil
+        burnProgress = nil
+        burnProgressReceivedAt = Date()
+        burnCancelling = false
+        burnPreparing = false
+        burnedDrive = drive
+        burnedDiscFormat = .bdr25
+        burnProjectTitle = image.url.lastPathComponent
+        burnedViewingInstruction = image.kind == .calibration
+            ? "Compare the five solid rings and three brightness steps under one small white light. Tilt and rotate the disc."
+            : "Tilt the disc under one small white light to check the result."
+        burnField = nil
+        burnedMap = image.map
+        BurnLiveActivityController.shared.beginBurn(
+            projectTitle: burnProjectTitle, driveName: drive.displayName, isVirtual: false,
+            speedLabel: speed.label, initialEstimatedSeconds: image.map.estimatedBurnSeconds(speed: speed, probe: driveProbe))
+        isBurning = true
+        burnTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isBurning = false
+                self.burnTask = nil
+                self.burnCancelling = false
             }
-            if self.burnProgress?.stage == .completed {
-                HapticManager.shared.confirmation()
-                if !drive.isVirtual {
-                    self.status = "Burn completed on \(drive.displayName)"
+            await self.runBurn(.driveTest(image), drive: drive, speed: speed, simulated: nil, markTile: false)
+        }
+    }
+
+    private func runBurn(_ source: BurnSource, drive: OpticalDrive, speed: BurnSpeed, simulated: Double?, markTile: Bool) async {
+        let speedText = speed.label
+        let stream = await self.burner.burn(source, drive: drive, speed: speed, simulatedMBs: simulated)
+        if Task.isCancelled { await self.burner.cancel() }
+        for await p in stream {
+            self.burnProgress = p
+            self.burnProgressReceivedAt = Date()
+            BurnLiveActivityController.shared.updateBurn(
+                progress: p,
+                projectTitle: self.burnProjectTitle,
+                driveName: drive.displayName,
+                isVirtual: drive.isVirtual,
+                speedLabel: speedText,
+                isBurnSheetVisible: self.showBurnSheet
+            )
+        }
+        var didAutoEject = false
+        if self.burnProgress?.stage == .completed {
+            HapticManager.shared.confirmation()
+            if markTile, let g = self.project.tileGrid?.normalized, g.isActive {
+                let lbl = TileWall.label(col: g.activeCol, row: g.activeRow)
+                self.updateTileGrid { cfg in
+                    cfg.tileStatus[lbl] = .burned
                 }
             }
             if !drive.isVirtual {
-                self.isBurning = false
+                if self.autoEjectAfterBurn {
+                    do {
+                        try await self.burner.eject(drive)
+                        didAutoEject = true
+                        self.driveProbe = nil
+                        self.driveProbeError = "Tray open · insert a blank BD-R"
+                        self.status = "Burn completed and disc ejected from \(drive.displayName)"
+                    } catch {
+                        self.status = "Burn completed on \(drive.displayName)"
+                    }
+                } else {
+                    self.status = "Burn completed on \(drive.displayName)"
+                }
+            }
+        }
+        if !drive.isVirtual {
+            self.isBurning = false
+            if !didAutoEject {
                 self.probeSelectedDrive()
             }
         }
@@ -2499,9 +2771,12 @@ final class StudioModel {
         burnPreparing = false
         burnCancelling = false
         burnedDrive = nil
+        burnedCalibration = nil
+        burnedDriveTest = nil
         burnedMap = nil
         burnedViewingInstruction = nil
         burnProjectTitle = ""
+        burnedDiscFormat = nil
         burnField = nil
         BurnLiveActivityController.shared.clearSession()
     }

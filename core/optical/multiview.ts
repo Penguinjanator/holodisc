@@ -161,8 +161,9 @@ export function isWatertight(mesh: Mesh): boolean {
 }
 
 /** Parse Wavefront OBJ `v` / `f` records (triangles, quads, n-gons, v/vt/vn, negative indices). */
-export function parseObjMesh(objText: string, name = "obj"): Mesh {
+export function parseObjMesh(objText: string, name = "obj"): Mesh & { normals?: Float32Array } {
   const verts: number[] = [];
+  const norms: number[] = [];
   const idx: number[] = [];
   for (const raw of objText.split(/\r?\n/)) {
     const line = raw.replace(/#.*/, "").trim();
@@ -172,6 +173,9 @@ export function parseObjMesh(objText: string, name = "obj"): Mesh {
       const [x, y, z] = parts.slice(1, 4).map(Number);
       if (![x, y, z].every(Number.isFinite)) throw new Error(`invalid vertex: ${raw}`);
       verts.push(x, y, z);
+    } else if (parts[0] === "vn") {
+      const [nx, ny, nz] = parts.slice(1, 4).map(Number);
+      if ([nx, ny, nz].every(Number.isFinite)) norms.push(nx, ny, nz);
     } else if (parts[0] === "f") {
       const count = verts.length / 3;
       const face = parts.slice(1).map((token) => {
@@ -185,7 +189,8 @@ export function parseObjMesh(objText: string, name = "obj"): Mesh {
     }
   }
   if (!verts.length || !idx.length) throw new Error("OBJ has no faces");
-  return normalizeMesh({ name, positions: Float32Array.from(verts), indices: Uint32Array.from(idx) });
+  const base = normalizeMesh({ name, positions: Float32Array.from(verts), indices: Uint32Array.from(idx) });
+  return norms.length === verts.length ? { ...base, normals: Float32Array.from(norms) } : base;
 }
 
 /* ------------------------------------------------------- Rasterizer ---- */

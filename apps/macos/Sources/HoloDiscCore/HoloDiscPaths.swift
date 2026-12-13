@@ -28,7 +28,11 @@ public enum HoloDiscPaths {
         if let override = overrideDirectory(environment: environment) { return override }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        #if HOLODISC_NIGHTLY
+        return base.appending(path: "HoloDisc Nightly", directoryHint: .isDirectory)
+        #else
         return base.appending(path: "HoloDisc", directoryHint: .isDirectory)
+        #endif
     }
 
     /// Models downloaded from Meshy (`.obj` / `.usdz`).

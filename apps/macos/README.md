@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B%20(Apple%20Silicon)-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" />
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Universal%20(Apple%20Silicon%20%26%20Intel)-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Universal (Apple Silicon &amp; Intel)" />
   <img src="https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6" />
   <img src="https://img.shields.io/badge/License-Apache%202.0-0EA5E9?style=flat-square" alt="Apache 2.0 License" />
   <img src="https://img.shields.io/badge/Local--First-Zero%20Telemetry-10B981?style=flat-square" alt="Local-First" />
@@ -35,7 +35,9 @@
 
 ## Quick Start
 
-Requirements: **macOS 14.0+** (Apple silicon recommended; macOS 15+ for on-device Depth Anything V2 Core ML) and **Xcode / Swift 6**.
+Requirements: **Universal (Apple Silicon & Intel, macOS 14.0+)** and **Xcode / Swift 6**. On-device Depth Anything V2 (Core ML) needs Apple Silicon and macOS 15+; on Intel Macs, cloud BYOK depth works instead.
+
+Release builds are Universal (`arm64` + `x86_64`). Debug builds use the native architecture (`uname -m`). Use `--arch universal|arm64|x86_64` or `HOLODISC_ARCHS="arm64 x86_64"` to choose.
 
 ```bash
 # 1. Build, ad-hoc sign, and launch HoloDisc.app
@@ -43,6 +45,9 @@ Requirements: **macOS 14.0+** (Apple silicon recommended; macOS 15+ for on-devic
 
 # 2. Install Release build into /Applications/HoloDisc.app
 ./script/build_and_run.sh --install --release
+
+# Build one architecture only, e.g. Intel
+./script/build_and_run.sh --build-only --release --arch x86_64
 
 # 3. Run the full E2E suite (hygiene gate + unit/E2E tests + live GUI launch check)
 ./script/e2e.sh

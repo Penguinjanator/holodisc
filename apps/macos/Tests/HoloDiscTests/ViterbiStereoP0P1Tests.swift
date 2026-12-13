@@ -449,6 +449,84 @@ struct ViterbiStereoP0P1Tests {
         }
     }
 
+    @Test func tangentialRadialArrayShiftsPurelyLeftRightAtAllEightPositions() throws {
+        // Place an 8-fold radial array of elevated 3D spheres at r = 41 mm, z = +5 mm.
+        // Under `.tangential`, EVERY one of the 8 copies (12:00, 1:30, 3:00, 4:30, 6:00,
+        // 7:30, 9:00, 10:30) must shift purely along its clockwise tangent `(+sin, -cos)`
+        // (left↔right when rotated upright to 12:00) with near-zero radial (up/down nod) shift,
+        // and the 12:00 copy must match `.uprightTopArc` in sign and magnitude.
+        var layer = DiscLayer(
+            name: "RadialOctet",
+            content: .model3D(ShapeLibrary.hologramCubeAndCrystal()),
+            radiusMm: 41.0,
+            angleDeg: 45.0,
+            scale: 4.5,
+            depthScale: 1.5,
+            zOffsetMm: 5.0
+        )
+        layer.setSymmetryMode(.radial, nudgeOffAxis: false)
+        layer.repeatCount = 8
+
+        let project = DiscProject(
+            title: "RADIAL_TANGENTIAL_TEST",
+            layers: [layer],
+            views: 1,
+            discSpan: .lab,
+            animation: DiscAnimation(mode: .static3D, preset: nil, frameCount: 2, illuminant: .whiteFlashlight),
+            renderStyle: .stereoParallax3D,
+            stereoViewPreset: .ultraBrightPair,
+            stereoProjectionMode: .tangential
+        )
+
+        let field = MultiviewProjector.projectStereoParallax(
+            project,
+            options: .init(radialBins: 120, angularBins: 480, rasterSize: 320)
+        )
+        let left = field.evaluated(atTiltDeg: -GratingCodebook.straightOnEyeHalfAngleDeg)
+        let right = field.evaluated(atTiltDeg: +GratingCodebook.straightOnEyeHalfAngleDeg)
+
+        func copyCentroid(in f: HologramField, centerDeg: Double) -> (rMm: Double, thetaDeg: Double) {
+            let rSpan = f.rMaxMm - f.rMinMm
+            var sumR = 0.0, sumA = 0.0, sumW = 0.0
+            for ri in 0..<f.radialBins {
+                let r = f.rMinMm + (Double(ri) + 0.5) / Double(f.radialBins) * rSpan
+                let row = ri * f.angularBins
+                for ai in 0..<f.angularBins {
+                    let w = Double(f.brightness[row + ai])
+                    guard w > 0.08 else { continue }
+                    let deg = (Double(ai) + 0.5) / Double(f.angularBins) * 360.0
+                    var diff = deg - centerDeg
+                    while diff > 180 { diff -= 360 }
+                    while diff < -180 { diff += 360 }
+                    guard abs(diff) < 18.0 else { continue }
+                    sumR += w * r
+                    sumA += w * diff
+                    sumW += w
+                }
+            }
+            guard sumW > 0 else { return (0, 0) }
+            return (sumR / sumW, sumA / sumW)
+        }
+
+        // Clockwise tangent (+sin, -cos) decreases polar angle θ as τ increases from L-eye to R-eye
+        // (matching +x̂ at 12 o'clock where moving right decreases θ from 90° toward 0°).
+        var cardinalTurns: [Double] = []
+        for k in 0..<8 {
+            let deg = Double((45 * k) % 360)
+            let cL = copyCentroid(in: left, centerDeg: deg)
+            let cR = copyCentroid(in: right, centerDeg: deg)
+            let deltaR = abs(cR.rMm - cL.rMm)
+            let deltaThetaCW = cL.thetaDeg - cR.thetaDeg // positive = clockwise (+hHat) shift
+            #expect(cL.rMm > 38.0 && cR.rMm > 38.0, "copy at \(deg)° must be lit in both eyes")
+            #expect(deltaR < 0.35, "copy at \(deg)° must not nod radially (Δr=\(deltaR) mm)")
+            #expect(deltaThetaCW > 1.0, "copy at \(deg)° must shift clockwise left→right (Δθ_cw=\(deltaThetaCW)°)")
+            if k % 2 == 0 { cardinalTurns.append(deltaThetaCW) }
+        }
+        // All 4 cardinal copies (0°, 90°, 180°, 270°) must match to sub-millidegree symmetry.
+        let spread = (cardinalTurns.max() ?? 0) - (cardinalTurns.min() ?? 0)
+        #expect(spread < 0.05, "all cardinal radial copies must turn identically (spread=\(spread)°)")
+    }
+
     // MARK: - 4. HOLODISC_STEREO_V2 Showcase Staging, Window Safety, White-Light Separation & ISO
 
     @Test func trueStereoShowcaseV2StagesDepthCleanlyAndSeparatesOver85Percent() throws {

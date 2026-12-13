@@ -150,6 +150,19 @@ public enum LayerSpectralTint: String, Codable, Sendable, CaseIterable, Hashable
     }
 }
 
+/// A shared radial transform, stored independently of each member's local symmetry.
+public struct LayerGroup: Sendable, Hashable, Identifiable {
+    public let id: UUID
+    public let repeatCount: Int
+    public let spacing: Double
+
+    public init(id: UUID = UUID(), repeatCount: Int = 1, spacing: Double = 1) {
+        self.id = id
+        self.repeatCount = max(1, min(16, repeatCount))
+        self.spacing = spacing.isFinite ? min(1, max(0.15, spacing)) : 1
+    }
+}
+
 public struct DiscLayer: Sendable, Hashable, Identifiable {
     public var id: UUID
     public var name: String
@@ -197,6 +210,12 @@ public struct DiscLayer: Sendable, Hashable, Identifiable {
         }
     }
     public var symmetryMode: SymmetryMode
+    public var group: LayerGroup?
+    public var canGroup: Bool { group == nil && (fillMode == .ring || kind == .curvedText3D) }
+    public var radialArrayCount: Int {
+        let local = symmetryMode == .radial || symmetryMode == .kaleidoscope ? repeatCount : 1
+        return max(local, group?.repeatCount ?? 1)
+    }
     /// Angular spacing multiplier for symmetry copies (`1.0` = natural / full-circle spacing;
     /// `< 1.0` pulls copies closer together, `> 1.0` spreads mirror/quad/kaleidoscope pairs further apart).
     public var symmetrySpacing: Double {
@@ -459,9 +478,22 @@ public struct DiscLayer: Sendable, Hashable, Identifiable {
                 raw.append(LayerSymmetryInstance(angleDeg: n(Double(k) * step - aEff), mirrorLocalX: true, rotationDeg: -r))
             }
         }
+        // Apply the same rigid rotation to every member, including its mirrored copies.
+        // Keep local rotation intact. placedSingle already orients the mesh along the ring.
         var out: [LayerSymmetryInstance] = []
         for inst in raw where !out.contains(where: { DiscHitTester.angularDistance($0.angleDeg, inst.angleDeg) < 0.5 }) {
             out.append(inst)
+        }
+        guard let group, group.repeatCount > 1 else { return out }
+        let base = out
+        let step = 360.0 / Double(group.repeatCount) * group.spacing
+        for index in 1..<group.repeatCount {
+            for var inst in base {
+                inst.angleDeg = n(inst.angleDeg + Double(index) * step)
+                if !out.contains(where: { DiscHitTester.angularDistance($0.angleDeg, inst.angleDeg) < 0.5 }) {
+                    out.append(inst)
+                }
+            }
         }
         return out
     }
@@ -840,6 +872,47 @@ public struct CalibrationVernierSector: Sendable, Hashable {
 }
 
 public struct DiscProject: Sendable, Hashable {
+    @discardableResult
+    public mutating func groupLayers(_ ids: Set<UUID>) -> Bool {
+        let members = layers.indices.filter { ids.contains(layers[$0].id) }
+        guard members.count >= 2, members.count == ids.count,
+              members.allSatisfy({ layers[$0].canGroup }) else { return false }
+        let group = LayerGroup()
+        for index in members { layers[index].group = group }
+        return true
+    }
+
+    public mutating func updateGroup(_ id: UUID, repeatCount: Int, spacing: Double) {
+        let group = LayerGroup(id: id, repeatCount: repeatCount, spacing: spacing)
+        for index in layers.indices where layers[index].group?.id == id {
+            layers[index].group = group
+        }
+    }
+
+    /// Match the portable editor when a member is deleted or a project is imported.
+    /// The first eligible member supplies the group's shared settings.
+    public mutating func normalizeGroups() {
+        var groups: [UUID: LayerGroup] = [:]
+        var multiple = Set<UUID>()
+        for layer in layers where layer.fillMode == .ring || layer.kind == .curvedText3D {
+            guard let group = layer.group else { continue }
+            if groups[group.id] == nil { groups[group.id] = group }
+            else { multiple.insert(group.id) }
+        }
+        for index in layers.indices {
+            guard let id = layers[index].group?.id else { continue }
+            let eligible = layers[index].fillMode == .ring || layers[index].kind == .curvedText3D
+            layers[index].group = eligible && multiple.contains(id) ? groups[id] : nil
+        }
+    }
+
+    public mutating func ungroup(_ id: UUID) {
+        for index in layers.indices where layers[index].group?.id == id {
+            layers[index].group = nil
+        }
+    }
+
+
     public var title: String
     public var layers: [DiscLayer]
     public var mediaFiles: [MediaFile]
@@ -866,15 +939,30 @@ public struct DiscProject: Sendable, Hashable {
     public var stereoViewPreset: StereoViewPreset? = nil
     /// Projection geometry for `.stereoParallax3D` (defaults to global upright `+x̂`).
     public var stereoProjectionMode: StereoProjectionMode = .uprightTopArc
-    /// Resolved optical disc format (`bdr25` or `dvdr47`) implied by `mediaPreset`.
+    /// Optional multi-disc holographic wall grid (`cols × rows`, up to 12×12 = 144 discs).
+    public var tileGrid: TileGridConfig? = nil
+    /// Resolved optical disc format implied by `mediaPreset`.
     public var discFormat: DiscFormat { mediaPreset.discFormat }
 
     /// Resolved cluster count for the ISO / burn.
     public var discClusters: Int {
+        if discFormat == .cdr700 {
+            return cdDiscClusters(calibration: CD.nominalCalibration)
+        }
         if let fixed = discSpan.fixedClusters {
             return min(discFormat.clustersPerLayer, max(fixed, minimumClusters))
         }
         return autoFitClusters
+    }
+
+    private func cdDiscClusters(calibration: CD.Calibration) -> Int {
+        let count = switch discSpan {
+        case .quickRing: calibration.clusters(toRadius: 32)
+        case .halfDisc: calibration.clusters(toRadius: 45)
+        case .full: CD.clustersPerLayer
+        default: discSpan.fixedClusters ?? CD.clustersPerLayer
+        }
+        return min(CD.clustersPerLayer, max(minimumClusters, count))
     }
 
     public init(title: String = "HOLODISC", layers: [DiscLayer] = [], mediaFiles: [MediaFile] = [],
@@ -883,7 +971,8 @@ public struct DiscProject: Sendable, Hashable {
                 renderStyle: HologramRenderStyle = .sculpted3D, mediaPreset: BluRayMediaPreset = .verbatimHTL,
                 spiralShearTrimDeg: Double = 0, trimUnusedOuterMargin: Bool = false,
                 stereoViewPreset: StereoViewPreset? = nil,
-                stereoProjectionMode: StereoProjectionMode = .uprightTopArc) {
+                stereoProjectionMode: StereoProjectionMode = .uprightTopArc,
+                tileGrid: TileGridConfig? = nil) {
         self.animation = animation
         self.renderStyle = renderStyle
         self.mediaPreset = mediaPreset
@@ -891,6 +980,7 @@ public struct DiscProject: Sendable, Hashable {
         self.trimUnusedOuterMargin = trimUnusedOuterMargin
         self.stereoViewPreset = stereoViewPreset
         self.stereoProjectionMode = stereoProjectionMode
+        self.tileGrid = tileGrid
         self.title = title
         self.layers = layers
         self.mediaFiles = mediaFiles
@@ -1302,6 +1392,7 @@ public struct DiscProject: Sendable, Hashable {
     /// can be calibrated to < 1° straightness in one quick test ring.
     public static func calibrationSpokes(preset: BluRayMediaPreset = .verbatimHTL,
                                          shearTrimDeg: Double = 0) -> DiscProject {
+        if preset == .cdR700 { return cdRWCalibrationSpoke(shearTrimDeg: shearTrimDeg) }
         let spokeMesh = ShapeLibrary.calibrationBar(halfWidth: 0.045, halfHeight: 1.0, halfDepth: 0.04)
         let hashMesh = ShapeLibrary.calibrationBar(halfWidth: 0.14, halfHeight: 1.0, halfDepth: 0.04)
         let innerArcMesh = ShapeLibrary.calibrationArcSegment(halfWidth: 1.0, halfHeight: 0.08, halfDepth: 0.04)
@@ -1327,6 +1418,20 @@ public struct DiscProject: Sendable, Hashable {
             renderStyle: .crispHologram,
             mediaPreset: preset,
             spiralShearTrimDeg: shearTrimDeg
+        )
+    }
+
+    public static let cdRWCalibrationSpokeTitle = "CD-RW Calibration Spoke"
+
+    public static func cdRWCalibrationSpoke(shearTrimDeg: Double = 0) -> DiscProject {
+        let spoke = ShapeLibrary.calibrationBar(halfWidth: 0.06, halfHeight: 1, halfDepth: 0.04)
+        return DiscProject(
+            title: cdRWCalibrationSpokeTitle,
+            layers: [DiscLayer(name: cdRWCalibrationSpokeTitle, content: .model3D(spoke),
+                               radiusMm: 40, angleDeg: 90, scale: 5, curveAroundDisc: false,
+                               repeatCount: 12, symmetryMode: .radial)],
+            views: 1, discSpan: .halfDisc, renderStyle: .crispHologram,
+            mediaPreset: .cdR700, spiralShearTrimDeg: shearTrimDeg
         )
     }
 
@@ -1359,24 +1464,28 @@ public struct DiscProject: Sendable, Hashable {
 
     /// Resolved cluster count, applying Smart Outer-Ring Trim when enabled on
     /// `.full` discs while preserving exact 1:1 physical coordinates.
-    public func discClusters(activeOuterRadiusMm: Double?) -> Int {
+    public func discClusters(activeOuterRadiusMm: Double?, cdCalibration: CD.Calibration = CD.nominalCalibration) -> Int {
         guard trimUnusedOuterMargin, discSpan == .full, let active = activeOuterRadiusMm else {
-            return discClusters
+            return discFormat == .cdr700 ? cdDiscClusters(calibration: cdCalibration) : discClusters
         }
         let clamped = min(BD.outerRadiusMm, max(BD.innerRadiusMm, active))
         let mediaTail = mediaPosition == .outer ? mediaClusters : 0
-        let clustersToOuter = discFormat == .dvdr47
-            ? DVD.geometry.clustersToRadius(clamped)
-            : BD.geometry.clustersToRadius(clamped)
+        let clustersToOuter: Int
+        switch discFormat {
+        case .cdr700: clustersToOuter = cdCalibration.clusters(toRadius: clamped)
+        case .dvdr47: clustersToOuter = DVD.geometry.clustersToRadius(clamped)
+        case .bdr25: clustersToOuter = BD.geometry.clustersToRadius(clamped)
+        }
         let trimmed = clustersToOuter + mediaTail
         return min(discFormat.clustersPerLayer, max(minimumClusters, trimmed))
     }
 
     public func radialMap(metadataClusters overrideMeta: Int? = nil,
-                          activeOuterRadiusMm: Double? = nil) -> DiscRadialMap {
-        let isDVD = discFormat == .dvdr47
+                          activeOuterRadiusMm: Double? = nil,
+                          cdCalibration: CD.Calibration = CD.nominalCalibration) -> DiscRadialMap {
+        let inner = discFormat == .cdr700 ? CD.innerRadiusMm : BD.innerRadiusMm
         let maxClusters = discFormat.clustersPerLayer
-        let total = discClusters(activeOuterRadiusMm: activeOuterRadiusMm)
+        let total = discClusters(activeOuterRadiusMm: activeOuterRadiusMm, cdCalibration: cdCalibration)
         let isTrimmed = trimUnusedOuterMargin && discSpan == .full && activeOuterRadiusMm != nil && total < maxClusters
         let meta = min(total, max(0, overrideMeta ?? HybridISOLayout.estimatedMetadataClusters(self)))
         let media = mediaClusters
@@ -1395,13 +1504,17 @@ public struct DiscProject: Sendable, Hashable {
             holoRange = meta..<start
         }
         func r(_ c: Int) -> Double {
-            isDVD ? DVD.geometry.radiusAfterClusters(c) : BD.geometry.radiusAfterClusters(c)
+            switch discFormat {
+            case .cdr700: cdCalibration.radius(afterClusters: c)
+            case .dvdr47: DVD.geometry.radiusAfterClusters(c)
+            case .bdr25: BD.geometry.radiusAfterClusters(c)
+            }
         }
         return DiscRadialMap(
             totalClusters: total, metadataClusters: meta, mediaClusters: media, hologramClusters: holoRange.count,
             metadataRange: metaRange, mediaRange: mediaRange, hologramRange: holoRange,
-            coveredRadiusMm: BD.innerRadiusMm...r(total),
-            metadataRadiusMm: BD.innerRadiusMm...r(meta),
+            coveredRadiusMm: inner...r(total),
+            metadataRadiusMm: inner...r(meta),
             mediaRadiusMm: mediaRange.isEmpty ? nil : r(mediaRange.lowerBound)...r(mediaRange.upperBound),
             hologramRadiusMm: r(holoRange.lowerBound)...max(r(holoRange.lowerBound), r(holoRange.upperBound)),
             isTrimmed1to1: isTrimmed
@@ -1420,6 +1533,7 @@ public struct DiscProject: Sendable, Hashable {
 
     /// Accurate viewing instructions for a burned disc of this project.
     public var viewingInstruction: String {
+        if discFormat == .cdr700 { return CD.effectDescription }
         if renderStyle == .stereoParallax3D && animation.mode == .static3D {
             switch stereoViewPreset {
             case .continuousFullBand8:
@@ -1439,6 +1553,7 @@ public struct DiscProject: Sendable, Hashable {
 
     /// Concise 1-line summary of the active hologram style for pre-flight displays.
     public var hologramStyleSummary: String {
+        if discFormat == .cdr700 { return CD.effectLabel }
         switch animation.mode {
         case .tiltFlipbook:
             return "\(renderStyle.label) · \(animation.resolvedFrameCount)-frame tilt flipbook"

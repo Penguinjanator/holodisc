@@ -18,10 +18,12 @@ struct HomeView: View {
     @Bindable var model: StudioModel
     @State private var thumbnails = ProjectThumbnailStore.shared
     @State private var hoveredID: String?
+    @State private var hoveredTemplateID: String?
     @State private var confirmingRemoveID: String?
     @State private var isDropTargeted = false
     @AppStorage("HoloDisc.homeViewMode.v1") private var viewMode: HomeViewMode = .grid
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openSettings) private var openSettings
     @Namespace private var headerGlassNamespace
 
@@ -33,6 +35,10 @@ struct HomeView: View {
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 200, maximum: 240), spacing: 16)
+    ]
+
+    private let templateGridColumns = [
+        GridItem(.adaptive(minimum: 250, maximum: 320), spacing: 16)
     ]
 
     var body: some View {
@@ -61,6 +67,7 @@ struct HomeView: View {
         .onAppear {
             model.refreshSavedProjects()
             thumbnails.prefetch(model.savedProjects)
+            thumbnails.prefetchTemplates()
         }
         .onChange(of: model.savedProjects) { _, entries in
             thumbnails.prefetch(entries)
@@ -80,6 +87,9 @@ struct HomeView: View {
             Text("HoloDisc")
                 .font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(.primary)
+            #if HOLODISC_NIGHTLY
+            NightlyBadge()
+            #endif
 
             Spacer()
 
@@ -147,8 +157,12 @@ struct HomeView: View {
             ForEach(HomeViewMode.allCases) { mode in
                 let active = viewMode == mode
                 Button {
-                    withAnimation(.spring(duration: 0.24, bounce: 0.14)) {
+                    if reduceMotion {
                         viewMode = mode
+                    } else {
+                        withAnimation(.spring(duration: 0.24, bounce: 0.14)) {
+                            viewMode = mode
+                        }
                     }
                     HapticManager.shared.detent()
                 } label: {
@@ -189,52 +203,136 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Saved Files Thumbnail Grid
+    // MARK: - Saved Files & Starter Templates Gallery
 
     @ViewBuilder
     private var projectGridSection: some View {
-        if model.savedProjects.isEmpty {
-            VStack(spacing: 12) {
-                Image(systemName: "opticaldisc")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(.secondary)
-                Text("No saved discs yet")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
-                Text("Start a new disc, open a .holodisc file, or drop one here.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                HomeGlassActionButton(
-                    title: "New Disc",
-                    systemImage: "plus",
-                    prominent: true,
-                    reduceTransparency: reduceTransparency
-                ) {
-                    model.newProject()
-                }
-                .padding(.top, 4)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.bottom, 64)
-        } else {
-            ScrollView {
-                if viewMode == .grid {
-                    LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 16) {
-                        ForEach(model.savedProjects) { entry in
-                            savedCard(entry)
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                if model.savedProjects.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "opticaldisc")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("No saved discs yet")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("Pick a 3D starter template below, start a new disc, or drop a .holodisc file here.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                    .padding(.horizontal, 20)
+                    .background(Theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+                    )
                 } else {
-                    LazyVStack(spacing: 6) {
-                        ForEach(model.savedProjects) { entry in
-                            savedListRow(entry)
+                    if viewMode == .grid {
+                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 16) {
+                            ForEach(model.savedProjects) { entry in
+                                savedCard(entry)
+                            }
                         }
+                        .padding(.vertical, 2)
+                    } else {
+                        LazyVStack(spacing: 6) {
+                            ForEach(model.savedProjects) { entry in
+                                savedListRow(entry)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
+                }
+
+                starterTemplatesSection
+            }
+            .padding(.bottom, 16)
+        }
+        .scrollIndicators(.automatic)
+    }
+
+    private var starterTemplatesSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Starter Templates")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(StarterTemplate.galleryCases.count) templates")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: templateGridColumns, alignment: .leading, spacing: 16) {
+                ForEach(StarterTemplate.galleryCases) { template in
+                    starterTemplateCard(template)
                 }
             }
-            .scrollIndicators(.automatic)
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func starterTemplateCard(_ template: StarterTemplate) -> some View {
+        let isHovered = hoveredTemplateID == template.id
+        let thumb = thumbnails.thumbnail(for: template)
+
+        return Button {
+            HapticManager.shared.detent()
+            model.openTemplate(template)
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack {
+                    Color.black.opacity(0.86)
+                    if let thumb {
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .padding(8)
+                            .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                    } else {
+                        Image(systemName: template.symbol)
+                            .font(.system(size: 30, weight: .light))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(1.18, contentMode: .fit)
+                .clipped()
+
+                Divider()
+                    .opacity(0.45)
+
+                Text(template.label)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(
+                isHovered ? Theme.surfaceHover : Theme.surfaceSubtle,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isHovered ? Theme.lineStrong : Theme.hairlineSubtle,
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+        .onHover { on in
+            if on { hoveredTemplateID = template.id }
+            else if hoveredTemplateID == template.id { hoveredTemplateID = nil }
         }
     }
 
@@ -299,7 +397,7 @@ struct HomeView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.danger)
                     Button("Cancel") {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                             confirmingRemoveID = nil
                         }
                     }
@@ -331,7 +429,7 @@ struct HomeView: View {
                     }
                     Divider()
                     Button(role: .destructive) {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                             confirmingRemoveID = entry.id
                         }
                     } label: {
@@ -380,7 +478,7 @@ struct HomeView: View {
             }
             Divider()
             Button(role: .destructive) {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                     confirmingRemoveID = entry.id
                 }
             } label: {
@@ -475,7 +573,7 @@ struct HomeView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Button("Cancel") {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                             confirmingRemoveID = nil
                         }
                     }
@@ -545,7 +643,7 @@ struct HomeView: View {
             }
             Divider()
             Button(role: .destructive) {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                     confirmingRemoveID = entry.id
                 }
             } label: {
@@ -591,7 +689,7 @@ private struct HomeGlassActionButton: View {
         } label: {
             glassBody
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .accessibilityLabel(accessibilityLabel ?? title ?? "")
         .onHover { hovered = $0 }
     }

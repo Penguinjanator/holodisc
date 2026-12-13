@@ -28,12 +28,15 @@ struct HoloDiscMCPTests {
         let initResp = try decode(await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#))
         let initResult = try #require(initResp["result"] as? [String: Any])
         #expect(initResult["protocolVersion"] as? String == "2025-06-18")
+        let initCaps = try #require(initResult["capabilities"] as? [String: Any])
+        let resCaps = try #require(initCaps["resources"] as? [String: Any])
+        #expect(resCaps["subscribe"] as? Bool == true)
 
         // Notifications must produce no output line.
         let notifResp = await server.handleLine(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         #expect(notifResp == nil)
 
-        // Full mode exposes all 8 tools including mutating ones, with MCP App metadata on render_preview.
+        // Full mode exposes all tools including mutating ones, with MCP App metadata on render_preview.
         let toolsResp = try decode(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         let toolsResult = try #require(toolsResp["result"] as? [String: Any])
         let tools = try #require(toolsResult["tools"] as? [[String: Any]])
@@ -41,6 +44,8 @@ struct HoloDiscMCPTests {
         #expect(names.contains("list_projects"))
         #expect(names.contains("edit_project"))
         #expect(names.contains("render_preview"))
+        #expect(names.contains("drive_readiness"))
+        #expect(names.contains("export_wishbox_gift"))
         #expect(names.contains("burn_disc"))
 
         let previewTool = try #require(tools.first { $0["name"] as? String == "render_preview" })
@@ -60,6 +65,7 @@ struct HoloDiscMCPTests {
         let roToolsResp = try decode(await roServer.handleLine(#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#))
         let roTools = try #require((roToolsResp["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let roNames = Set(roTools.compactMap { $0["name"] as? String })
+        #expect(roNames.contains("export_wishbox_gift"))
         #expect(!roNames.contains("burn_disc"))
         #expect(!roNames.contains("edit_project"))
 
@@ -153,6 +159,44 @@ struct HoloDiscMCPTests {
         let burnResp = try decode(await server.handleLine(burnLine))
         let burnResult = try #require(burnResp["result"] as? [String: Any])
         #expect(burnResult["isError"] as? Bool == true)
+
+        // 5. Export Wishbox HoloDisc gift manifest + preview PNG
+        let giftDir = root.appending(path: "wishbox-export", directoryHint: .isDirectory)
+        let exportPayload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": [
+                "name": "export_wishbox_gift",
+                "arguments": [
+                    "project_path": projectPath,
+                    "author_name": "Cosmo",
+                    "author_kind": "human",
+                    "note": "Burned in optical polycarbonate.",
+                    "preset": "prismFoil",
+                    "theme": "aurora",
+                    "panel_size": 256,
+                    "save_dir": giftDir.path,
+                ],
+            ],
+        ]
+        let exportLine = String(decoding: try JSONSerialization.data(withJSONObject: exportPayload), as: UTF8.self)
+        let exportResp = try decode(await server.handleLine(exportLine))
+        let exportResult = try #require(exportResp["result"] as? [String: Any])
+        #expect(exportResult["isError"] as? Bool == false)
+        let exportContent = try #require(exportResult["content"] as? [[String: Any]])
+        #expect(exportContent.contains { $0["type"] as? String == "image" && $0["mimeType"] as? String == "image/png" })
+        let exportStructured = try #require(exportResult["structuredContent"] as? [String: Any])
+        let manifest = try #require(exportStructured["manifest"] as? [String: Any])
+        #expect(manifest["format"] as? String == "hologift/0.2")
+        #expect(manifest["kind"] as? String == "image")
+        #expect(manifest["theme"] as? String == "aurora")
+        #expect(manifest["note"] as? String == "Burned in optical polycarbonate.")
+        let wrap = try #require(manifest["wrappingMaterial"] as? [String: Any])
+        #expect(wrap["preset"] as? String == "prismFoil")
+        #expect(wrap["package"] as? String == "holoDisc")
+        #expect(FileManager.default.fileExists(atPath: giftDir.appending(path: "wishbox-gift.png").path))
+        #expect(FileManager.default.fileExists(atPath: giftDir.appending(path: "wishbox-manifest.json").path))
     }
 
     @Test("1-Click MCP Installer merges JSON/TOML without disturbing existing servers and exports .mcpb")
@@ -253,6 +297,25 @@ struct HoloDiscMCPTests {
         #expect((roPreviewResp["result"] as? [String: Any])?["isError"] as? Bool == true)
         #expect(!FileManager.default.fileExists(atPath: roSaveDir))
 
+        // export_wishbox_gift works without save_dir in --read-only, and blocks save_dir writes
+        let roExportReadPayload: [String: Any] = [
+            "jsonrpc": "2.0", "id": 220, "method": "tools/call",
+            "params": ["name": "export_wishbox_gift", "arguments": ["project_path": projectPath, "panel_size": 256]],
+        ]
+        let roExportReadLine = String(decoding: try JSONSerialization.data(withJSONObject: roExportReadPayload), as: UTF8.self)
+        let roExportReadResp = try decode(await roServer.handleLine(roExportReadLine))
+        #expect((roExportReadResp["result"] as? [String: Any])?["isError"] as? Bool == false)
+
+        let roGiftSaveDir = root.appending(path: "ro-gift-export", directoryHint: .isDirectory).path
+        let roExportWritePayload: [String: Any] = [
+            "jsonrpc": "2.0", "id": 221, "method": "tools/call",
+            "params": ["name": "export_wishbox_gift", "arguments": ["project_path": projectPath, "panel_size": 256, "save_dir": roGiftSaveDir]],
+        ]
+        let roExportWriteLine = String(decoding: try JSONSerialization.data(withJSONObject: roExportWritePayload), as: UTF8.self)
+        let roExportWriteResp = try decode(await roServer.handleLine(roExportWriteLine))
+        #expect((roExportWriteResp["result"] as? [String: Any])?["isError"] as? Bool == true)
+        #expect(!FileManager.default.fileExists(atPath: roGiftSaveDir))
+
         // 3. export_iso rejects non-.iso paths and sensitive paths
         let badExtPayload: [String: Any] = [
             "jsonrpc": "2.0", "id": 23, "method": "tools/call",
@@ -335,5 +398,96 @@ struct HoloDiscMCPTests {
             let mode = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
             #expect(mode == 0o600)
         }
+    }
+
+    @Test("MCP resources/subscribe emits notifications/resources/updated when drive or spool status changes")
+    func resourceSubscriptionsAndEvents() async throws {
+        let (root, store) = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            var lines: [String] = []
+            func append(_ line: String) {
+                lock.lock(); defer { lock.unlock() }
+                lines.append(line)
+            }
+            func all() -> [String] {
+                lock.lock(); defer { lock.unlock() }
+                return lines
+            }
+        }
+
+        struct StubDriveProvider: WishboxOpticalDriveProvider {
+            let readiness: WishboxPrintSpooler.DriveReadiness
+            func currentReadiness() async -> WishboxPrintSpooler.DriveReadiness { readiness }
+            func physicalDriveForBurn() async -> OpticalDrive? { nil }
+            func burn(writer: HybridISOWriter, drive: OpticalDrive, speed: BurnSpeed, simulatedMBs: Double?, onProgress: @escaping @Sendable (BurnProgress) async -> Void) async -> BurnProgress? { nil }
+            func eject(drive: OpticalDrive) async {}
+        }
+
+        let collector = Collector()
+        let stubProvider = StubDriveProvider(readiness: .init(
+            driveAttached: true,
+            driveName: "PIONEER BD-RW",
+            mediaReady: true,
+            mediaKind: "bdr25",
+            mediaProfile: "BD-R SRM",
+            mediaId: "CMCMAG BA5",
+            freeBlocks: 12_219_392,
+            notReadyReason: nil
+        ))
+        let server = HoloDiscMCPServer(configuration: .init(
+            readOnly: true,
+            store: store,
+            driveProvider: stubProvider,
+            onNotification: { collector.append($0) }
+        ))
+
+        // Subscribe to both live resources.
+        _ = await server.handleLine(#"{"jsonrpc":"2.0","id":101,"method":"resources/subscribe","params":{"uri":"holodisc://drive/status"}}"#)
+        _ = await server.handleLine(#"{"jsonrpc":"2.0","id":102,"method":"resources/subscribe","params":{"uri":"holodisc://spool/status"}}"#)
+
+        // Calling drive_readiness populates state & fires notification.
+        let readyResp = try decode(await server.handleLine(#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"drive_readiness","arguments":{}}}"#))
+        let readyStruct = try #require((readyResp["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        #expect(readyStruct["mediaReady"] as? Bool == true)
+        #expect(readyStruct["mediaKind"] as? String == "bdr25")
+
+        // Updating spool snapshot emits spool notification.
+        await server.updateSpoolSnapshot(.init(
+            online: true,
+            printerName: "Studio Mini",
+            driveAttached: true,
+            driveName: "PIONEER BD-RW",
+            mediaReady: false,
+            mediaKind: "none",
+            mediaProfile: nil,
+            freeBlocks: nil,
+            busy: true,
+            scheduleEnabled: true,
+            scheduleMinuteUTC: 420,
+            pendingJobs: 1,
+            activeJobId: "job-1",
+            activeJobTitle: "Morning Star",
+            activeStage: "Writing RUB clusters",
+            activeProgress: 0.4,
+            lastError: nil,
+            updatedAt: Date()
+        ))
+
+        let notifiedURIs: [String] = try collector.all().compactMap { line in
+            let obj = try decode(line)
+            guard obj["method"] as? String == "notifications/resources/updated" else { return nil }
+            return (obj["params"] as? [String: Any])?["uri"] as? String
+        }
+        #expect(notifiedURIs.contains("holodisc://drive/status"))
+        #expect(notifiedURIs.contains("holodisc://spool/status"))
+
+        // Unsubscribing stops further notifications for that URI.
+        let beforeCount = collector.all().count
+        _ = await server.handleLine(#"{"jsonrpc":"2.0","id":104,"method":"resources/unsubscribe","params":{"uri":"holodisc://spool/status"}}"#)
+        await server.publishResourceUpdated(uri: "holodisc://spool/status")
+        #expect(collector.all().count == beforeCount)
     }
 }

@@ -1,0 +1,16 @@
+# Allow non-root logged-in desktop users and `cdrom` group members to access
+# optical BD-R / DVD-R writers (`/dev/sr*` and SCSI generic `/dev/sg*` type 5)
+# for HoloDisc direct `SG_IO` burning without sudo.
+#
+# This file is numbered below 71 on purpose. systemd's 71-seat.rules and
+# 73-seat-late.rules only grant the logged-in seat user an ACL for devices that
+# already carry TAG "uaccess" when those rules run. A rule numbered 73 or higher
+# (such as the old 99-holodisc-optical.rules) adds the tag too late, so
+# hot-plugged USB writers never get the ACL.
+#
+# .deb / .rpm packages install this file to /usr/lib/udev/rules.d/.
+# For AppImage or source builds, run packaging/linux/install-udev-rules.sh,
+# which copies it to /etc/udev/rules.d/.
+SUBSYSTEM=="block", KERNEL=="sr[0-9]*", TAG+="uaccess", GROUP="cdrom", MODE="0660"
+SUBSYSTEM=="block", ENV{ID_CDROM}=="1", TAG+="uaccess", GROUP="cdrom", MODE="0660"
+SUBSYSTEM=="scsi_generic", ATTRS{type}=="5", TAG+="uaccess", GROUP="cdrom", MODE="0660"

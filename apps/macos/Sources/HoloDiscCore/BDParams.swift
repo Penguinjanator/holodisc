@@ -216,11 +216,16 @@ public enum BluRayMediaPreset: String, Sendable, Hashable, Codable, CaseIterable
     case verbatimMKM
     case ritekHTL
     case dvdR47
+    case cdR700
 
     public var id: String { rawValue }
 
     public var discFormat: DiscFormat {
-        self == .dvdR47 ? .dvdr47 : .bdr25
+        switch self {
+        case .dvdR47: .dvdr47
+        case .cdR700: .cdr700
+        default: .bdr25
+        }
     }
 
     public var isDVD: Bool { discFormat == .dvdr47 }
@@ -233,6 +238,7 @@ public enum BluRayMediaPreset: String, Sendable, Hashable, Codable, CaseIterable
         case .verbatimMKM: "Verbatim MKM"
         case .ritekHTL: "Ritek HTL"
         case .dvdR47: "DVD-R / DVD+R (4.7 GB)"
+        case .cdR700: DiscFormat.cdr700.label
         }
     }
 
@@ -244,6 +250,7 @@ public enum BluRayMediaPreset: String, Sendable, Hashable, Codable, CaseIterable
         case .verbatimMKM: 23.962489434873689
         case .ritekHTL: 23.988051132988176
         case .dvdR47: DVD.innerRadiusMm
+        case .cdR700: CD.innerRadiusMm
         }
     }
 
@@ -255,22 +262,23 @@ public enum BluRayMediaPreset: String, Sendable, Hashable, Codable, CaseIterable
         case .verbatimMKM: 57.932193309676293
         case .ritekHTL: 58.02240348485193
         case .dvdR47: DVD.outerRadiusMm
+        case .cdR700: CD.outerRadiusMm
         }
     }
 
     /// Maps an optical BD-R Media ID string (from MMC READ DISC STRUCTURE / `drutil status`,
     /// e.g. `"CMCMAG BA5"`, `"VERBAT IMf"`, `"RITEK BR3"`) to its calibrated spiral stock preset.
     public static func matching(mediaID: String) -> BluRayMediaPreset? {
-        let norm = mediaID.uppercased()
-            .replacingOccurrences(of: "-", with: " ")
-            .replacingOccurrences(of: "_", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !norm.isEmpty else { return nil }
-        if norm.contains("CMCMAG") || norm.contains("CMC MAG") { return .cmcmagBA5 }
-        if norm.contains("MKM") { return .verbatimMKM }
-        if norm.contains("VERBAT") { return .verbatimHTL }
-        if norm.contains("RITEK") { return .ritekHTL }
-        return nil
+        var parts = mediaID.uppercased().split { $0.isWhitespace || "-_/".contains($0) }.map(String.init)
+        if parts.starts(with: ["CMC", "MAG"]) { parts.replaceSubrange(0..<2, with: ["CMCMAG"]) }
+        if parts.count == 3, parts[2].allSatisfy({ $0.isASCII && $0.isNumber }) { parts.removeLast() }
+        switch parts.joined(separator: " ") {
+        case "CMCMAG BA5": return .cmcmagBA5
+        case "MKM 003": return .verbatimMKM
+        case "VERBAT IMF": return .verbatimHTL
+        case "RITEK BR3": return .ritekHTL
+        default: return nil
+        }
     }
 }
 

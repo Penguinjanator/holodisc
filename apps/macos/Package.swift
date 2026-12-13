@@ -15,6 +15,7 @@ var packageDependencies: [Package.Dependency] = []
 var macTargetDependencies: [Target.Dependency] = ["HoloDiscCore", "HoloDiscLiveActivityModel"]
 var macSwiftSettings: [SwiftSetting] = []
 var testTargetDependencies: [Target.Dependency] = ["HoloDiscCore", "HoloDiscLiveActivityModel", "CHoloDiscFast"]
+var testTargetSwiftSettings: [SwiftSetting] = []
 
 if hasMonorepoFeedback {
     packageDependencies.append(.package(path: "../../../packages/feedback-swift"))
@@ -22,6 +23,18 @@ if hasMonorepoFeedback {
     macTargetDependencies.append(.product(name: "CosmoFeedbackUI", package: "feedback-swift"))
     macSwiftSettings.append(.define("HOLODISC_MONOREPO_FEEDBACK"))
     testTargetDependencies.append(.product(name: "CosmoFeedbackCore", package: "feedback-swift"))
+}
+
+// In the monorepo, link `packages/holodisc-format-swift` into tests so wire compatibility
+// with Wishbox is verified continuously while keeping standalone OSS builds zero-dependency.
+let monorepoFormatPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("../../../packages/holodisc-format-swift/Package.swift")
+    .standardizedFileURL.path
+if FileManager.default.fileExists(atPath: monorepoFormatPath) {
+    packageDependencies.append(.package(path: "../../../packages/holodisc-format-swift"))
+    testTargetDependencies.append(.product(name: "HoloDiscFormat", package: "holodisc-format-swift"))
+    testTargetSwiftSettings.append(.define("HOLODISC_MONOREPO_FORMAT"))
 }
 
 let package = Package(
@@ -57,11 +70,16 @@ let package = Package(
         .target(
             name: "HoloDiscCore",
             dependencies: ["CSCSIBurner", "CHoloDiscFast", "HoloDiscLiveActivityModel"],
+            resources: [
+                .copy("Resources/StarterMeshes"),
+                .copy("Resources/DrivePhoto.js"),
+            ],
             linkerSettings: [
                 .linkedFramework("CoreText"),
                 .linkedFramework("ModelIO"),
                 .linkedFramework("Metal"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("JavaScriptCore"),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreML"),
             ]
@@ -111,7 +129,8 @@ let package = Package(
         ),
         .testTarget(
             name: "HoloDiscTests",
-            dependencies: testTargetDependencies
+            dependencies: testTargetDependencies,
+            swiftSettings: testTargetSwiftSettings
         ),
     ],
     swiftLanguageModes: [.v6]

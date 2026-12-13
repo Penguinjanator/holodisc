@@ -1,0 +1,191 @@
+import Foundation
+
+/// A media preset alone cannot identify a burner, its firmware or its write strategy.
+/// Speed is the fixed speed the user requested. It is not a measured transfer rate.
+public struct DriveCalibrationKey: Codable, Hashable, Sendable {
+    public let vendor: String
+    public let product: String
+    public let revision: String
+    public let mediaID: String
+    public let speedX: Int
+
+    public init?(probe: DiscProbe?, isVirtual: Bool, speed: BurnSpeed) {
+        guard !isVirtual, speed != .max, let probe, probe.ready, probe.isBDRSRM,
+              let media = probe.mediaID, probe.offersFixedSpeed(speed) else { return nil }
+        func clean(_ string: String) -> String {
+            string.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        }
+        vendor = clean(probe.vendor)
+        product = clean(probe.product)
+        revision = clean(probe.revision)
+        mediaID = clean(media)
+        speedX = speed.rawValue
+        guard [vendor, product, revision, mediaID].allSatisfy({ value in
+            !value.isEmpty && value.utf8.count <= 64 && value.utf8.allSatisfy { (32...126).contains($0) }
+                && !["UNKNOWN", "N/A", "-"].contains(value)
+        }) else { return nil }
+    }
+}
+
+public struct DriveCalibration: Codable, Equatable, Sendable {
+    public let key: DriveCalibrationKey
+    public let preset: BluRayMediaPreset
+    public let trim: Double
+
+    public init?(key: DriveCalibrationKey, project: DiscProject) {
+        self.key = key
+        preset = project.mediaPreset
+        trim = project.spiralShearTrimDeg
+        guard isValid else { return nil }
+    }
+
+    /// Camera fit from the 2× solid-pane reference. A saved profile takes precedence.
+    public static func edgeCorrection(_ key: DriveCalibrationKey, project: DiscProject) -> Self? {
+        let model = key.product.split(separator: " ").joined(separator: " ")
+        guard key.vendor == "HL-DT-ST", ["BD-RE BP71N", "BP71N"].contains(model),
+              key.revision == "1.03", key.mediaID == "CMCMAG BA5", key.speedX == 2,
+              project.discSpan == .full, project.renderStyle == .stereoParallax3D,
+              project.mediaPreset == .cmcmagBA5, project.spiralShearTrimDeg == 0 else { return nil }
+        var copy = project
+        copy.spiralShearTrimDeg = -10
+        return Self(key: key, project: copy)
+    }
+
+    public static let groupTrims = [-12, -6, -3, 0, 6]
+
+    public init?(key: DriveCalibrationKey, stock: BluRayMediaPreset, bars: Int, photo: DrivePhoto? = nil) {
+        guard stock.discFormat == .bdr25, (1...5).contains(bars) else { return nil }
+        self.key = key
+        preset = stock
+        trim = Double(photo?.fittedTrimDegrees ?? Self.groupTrims[bars - 1])
+    }
+
+    private var isValid: Bool { preset.discFormat == .bdr25 && (-45...45).contains(trim) }
+
+    public func applying(to project: DiscProject) -> DiscProject {
+        guard project.discFormat == .bdr25, isValid else { return project }
+        var copy = project
+        copy.mediaPreset = preset
+        copy.spiralShearTrimDeg = trim
+        return copy
+    }
+
+    // Only the explicit visible-result confirmation writes a record. Retain at most
+    // 128 recent combinations. Unknown versions and malformed records never match.
+    private static func records(in data: Data) -> [Self] {
+        guard data.count <= 131_072,
+              let entries = try? JSONDecoder().decode([Self].self, from: data),
+              entries.count <= 128 else { return [] }
+        return entries.filter { $0.isValid }
+    }
+
+    public static func lookup(_ key: DriveCalibrationKey?, in data: Data) -> Self? {
+        guard let key else { return nil }
+        return records(in: data).last { $0.key == key }
+    }
+
+    public func updating(_ data: Data, confirmedVisible: Bool) -> Data {
+        var entries = Self.records(in: data).filter { $0.key != key }
+        if confirmedVisible && isValid { entries.append(self) }
+        return (try? JSONEncoder().encode(Array(entries.suffix(128)))) ?? data
+    }
+}
+
+/// A fixed-size offline optical image. Check the descriptor before confirmation, again
+/// before opening the drive, and on the same handle that streams the data.
+public struct DriveTestImage: Sendable {
+    public enum Kind: String, Sendable {
+        case calibration = "HD_DRIVE_TEST"
+        case registration = "HD_FP_CAL"
+        case parallax = "HD_FP_EXPERIMENT"
+
+        var clusters: Int {
+            switch self {
+            case .calibration: 131_072
+            case .registration: 8_192
+            case .parallax: BD.clustersPerLayer
+            }
+        }
+    }
+    public let kind: Kind
+    public var clusters: Int { kind.clusters }
+    public let url: URL
+    public let key: DriveCalibrationKey
+    public let driveID: UInt64
+    public let stock: BluRayMediaPreset
+
+    public init(url: URL, key: DriveCalibrationKey, driveID: UInt64, fullParallax: Bool = false) throws {
+        self.url = url
+        self.key = key
+        self.driveID = driveID
+        let descriptor = try Self.readDescriptor(url)
+        guard fullParallax == (descriptor.kind != .calibration) else { throw Self.invalidImage }
+        if fullParallax && key.mediaID != "CMCMAG BA5" {
+            throw BurnError.notReady("Full parallax needs a CMCMAG BA5 disc.")
+        }
+        kind = descriptor.kind
+        stock = descriptor.stock
+    }
+
+    public func validate() throws {
+        guard try Self.readDescriptor(url) == (kind, stock) else { throw Self.invalidImage }
+    }
+
+    private static func readDescriptor(_ url: URL) throws -> (kind: Kind, stock: BluRayMediaPreset) {
+        guard url.isFileURL, try BurnSource.isoFile(url).validatedClusterCount() > 0 else {
+            throw Self.invalidImage
+        }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        return try readDescriptor(file)
+    }
+
+    private static let invalidImage = BurnError.sourceUnreadable("Choose a matching HoloDisc optical ISO.")
+
+    func validate(_ file: FileHandle) throws {
+        guard try Self.readDescriptor(file) == (kind, stock) else { throw Self.invalidImage }
+    }
+
+    private static func readDescriptor(_ file: FileHandle) throws -> (kind: Kind, stock: BluRayMediaPreset) {
+        let bytes = try file.seekToEnd()
+        try file.seek(toOffset: 16 * 2048)
+        guard let pvd = try file.read(upToCount: 2048), pvd.count == 2048 else { throw Self.invalidImage }
+        func identifier(_ offset: Int) -> String {
+            var end = offset + 32
+            while end > offset && pvd[end - 1] == 32 { end -= 1 }
+            return String(decoding: pvd[offset..<end], as: UTF8.self)
+        }
+        guard pvd[0] == 1, pvd[1..<6].elementsEqual("CD001".utf8), pvd[6] == 1,
+              let kind = Kind(rawValue: identifier(40)),
+              bytes == UInt64(kind.clusters * BD.payloadBytesPerCluster),
+              MMCCDB.be32(Array(pvd[80..<84].reversed()), 0) == UInt32(kind.clusters * BD.sectorsPerCluster),
+              MMCCDB.be32(Array(pvd[84..<88]), 0) == UInt32(kind.clusters * BD.sectorsPerCluster),
+              pvd[128..<132].elementsEqual([0, 8, 8, 0]) else { throw Self.invalidImage }
+        try file.seek(toOffset: 0)
+        let systemID = identifier(8)
+        if kind != .calibration {
+            guard systemID == "MACOS" else { throw Self.invalidImage }
+            return (kind, .cmcmagBA5)
+        }
+        guard let stock = BluRayMediaPreset.allCases.first(where: {
+            $0.discFormat == .bdr25 && systemID == "HD_STOCK_" + $0.rawValue.uppercased()
+        }) else { throw Self.invalidImage }
+        return (kind, stock)
+    }
+
+    /// Ejection clears the live probe. A result always belongs to the confirmed image.
+    public func result(after stage: BurnStage, bars: Int, photo: DrivePhoto? = nil) -> DriveCalibration? {
+        guard kind == .calibration, stage == .completed else { return nil }
+        return DriveCalibration(key: key, stock: stock, bars: bars, photo: photo)
+    }
+
+    public var map: DiscRadialMap {
+        let start = BD.innerRadiusMm
+        let image = BD.geometry.radiusAfterClusters(1)
+        let end = BD.geometry.radiusAfterClusters(clusters)
+        return DiscRadialMap(totalClusters: clusters, metadataClusters: 1, mediaClusters: 0,
+            hologramClusters: clusters - 1, metadataRange: 0..<1, mediaRange: 1..<1, hologramRange: 1..<clusters,
+            coveredRadiusMm: start...end, metadataRadiusMm: start...image,
+            mediaRadiusMm: nil, hologramRadiusMm: image...end)
+    }
+}

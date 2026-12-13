@@ -5,8 +5,8 @@ import SwiftUI
 
 // MARK: - Real-Time Metal 405 nm Laser-Scan Burn Visualizer
 
-/// Dedicated 60 FPS Metal optical renderer that visualizes the BD-R hologram being
-/// written in real time by a 405 nm Blu-ray laser optical pickup head.
+/// Dedicated 60 FPS Metal optical renderer that visualizes the hologram being written in real
+/// time by a 405 nm Blu-ray (BD-R) or 650 nm DVD-R laser optical pickup head.
 struct LaserBurnMetalView: NSViewRepresentable {
     var field: HologramField
     var fieldVersion: Int
@@ -14,8 +14,16 @@ struct LaserBurnMetalView: NSViewRepresentable {
     var radialMap: DiscRadialMap
     var isPreparing: Bool
     var isVirtual: Bool
+    /// DVD-R burn: 650 nm ruby-red laser and DVD dye instead of the 405 nm BD-R look.
+    var isDVD: Bool = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
+
+    private static func voiceOverLabel(isDVD: Bool) -> String {
+        isDVD
+            ? "Real-time 650 nm DVD-R laser burn visualizer"
+            : "Real-time 405 nm Blu-ray laser burn visualizer"
+    }
 
     func makeNSView(context: Context) -> MTKView {
         let view = LaserOrbitMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
@@ -25,7 +33,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.layer?.isOpaque = true
-        view.setAccessibilityLabel("Real-time 405 nm Blu-ray laser burn visualizer")
+        view.setAccessibilityLabel(Self.voiceOverLabel(isDVD: isDVD))
         if let device = view.device {
             context.coordinator.setup(device: device, pixelFormat: view.colorPixelFormat)
         }
@@ -41,6 +49,10 @@ struct LaserBurnMetalView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
+        let label = Self.voiceOverLabel(isDVD: isDVD)
+        if nsView.accessibilityLabel() != label {
+            nsView.setAccessibilityLabel(label)
+        }
         sync(coordinator: context.coordinator)
     }
 
@@ -51,7 +63,8 @@ struct LaserBurnMetalView: NSViewRepresentable {
             progress: progress,
             radialMap: radialMap,
             isPreparing: isPreparing,
-            isVirtual: isVirtual
+            isVirtual: isVirtual,
+            isDVD: isDVD
         )
     }
 
@@ -71,6 +84,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
         var headAngleRad: Float
         var stageCode: Int32      // 0 = preparing/calibrating, 1 = writing, 2 = finalizing, 3 = completed, 4 = stopped
         var reduceMotion: Int32
+        var isDvd: Int32          // 1 = 650 nm DVD-R laser & dye, 0 = 405 nm BD-R (MSL: int isDvd at the same offset)
         var cameraYaw: Float      // azimuth orbit around +Z (radians)
         var cameraPitch: Float    // tilt away from top-down +Z, strictly clamped [0, 68°] (no underside)
     }
@@ -159,18 +173,21 @@ struct LaserBurnMetalView: NSViewRepresentable {
         private var innerRadiusMm: Float = Float(BD.innerRadiusMm)
         private var outerRadiusMm: Float = Float(BD.outerRadiusMm)
         private var stageCode: Int32 = 0
+        private var isDvd: Int32 = 0
         private var spinAngle: Double = 0
         private var completionTime: Double = 0
         private var elapsed: Double = 0
         private var lastFrameTime = CACurrentMediaTime()
         private var targetYaw: Float = 0
-        private var targetPitch: Float = 0
+        private var targetPitch: Float = Coordinator.defaultPitchRad
         private var currentYaw: Float = 0
-        private var currentPitch: Float = 0
+        private var currentPitch: Float = Coordinator.defaultPitchRad
         private var cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
         /// Cache compiled Metal pipeline per device+pixelFormat so reopening the Burn sheet never recompiles MSL.
         private static var cachedPipelines: [String: MTLRenderPipelineState] = [:]
+        /// Natural 26° studio pitch so interior recessed hologram parallax is immediately visible on open.
+        private static let defaultPitchRad: Float = 26.0 * .pi / 180.0
         /// Maximum oblique tilt (68° from overhead) so the camera never crosses the disc plane to show the underside.
         private static let maxPitchRad: Float = 68.0 * .pi / 180.0
 
@@ -200,7 +217,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
 
         func resetCamera() {
             targetYaw = 0
-            targetPitch = 0
+            targetPitch = Self.defaultPitchRad
         }
 
         func setup(device: MTLDevice, pixelFormat: MTLPixelFormat) {
@@ -239,11 +256,13 @@ struct LaserBurnMetalView: NSViewRepresentable {
             progress: BurnProgress?,
             radialMap: DiscRadialMap,
             isPreparing: Bool,
-            isVirtual: Bool
+            isVirtual: Bool,
+            isDVD: Bool
         ) {
             if fieldVersion != uploadedFieldVersion {
                 uploadField(field, version: fieldVersion)
             }
+            isDvd = isDVD ? 1 : 0
             innerRadiusMm = Float(radialMap.coveredRadiusMm.lowerBound)
             outerRadiusMm = Float(max(radialMap.coveredRadiusMm.upperBound, radialMap.coveredRadiusMm.lowerBound + 0.1))
 
@@ -291,8 +310,19 @@ struct LaserBurnMetalView: NSViewRepresentable {
             guard let device else { return }
             let w = max(1, field.angularBins)
             let h = max(1, field.radialBins)
-            let bytes = field.textureRGBA()
-            guard bytes.count >= w * h * 4 else { return }
+            var bytes = field.textureRGBA()
+            let pixelCount = w * h
+            guard bytes.count >= pixelCount * 4 else { return }
+
+            // Pack per-cell 3D elevation (depthMm in [-10, +10] mm) into Alpha so the interior
+            // raymarch shader places each sculpted motif at its real recessed depth inside the disc.
+            let hasDepth = field.depthMm.count >= pixelCount
+            for k in 0..<pixelCount {
+                let dNorm: Float = hasDepth
+                    ? min(1.0, max(0.0, (field.depthMm[k] + 10.0) / 20.0))
+                    : 0.5
+                bytes[k * 4 + 3] = UInt8(dNorm * 255.0)
+            }
 
             let tex: MTLTexture
             if let existing = fieldTexture, existing.width == w, existing.height == h {
@@ -354,7 +384,8 @@ struct LaserBurnMetalView: NSViewRepresentable {
             // Realistic CLV angular speed modulation: inner tracks spin faster than outer tracks.
             let radialRatio = Double(max(24.0, smoothWrittenRadiusMm)) / 36.0
             let spinVel: Double = {
-                if reduceMotion { return stageCode == 1 ? 0.35 : 0.08 }
+                // Reduced motion: slow steady spin while writing, near-still otherwise; a stopped/failed disc (stage 4) stays still (Desktop BurnChamberWebGL parity).
+                if reduceMotion { return stageCode == 1 ? 0.35 : (stageCode == 4 ? 0.0 : 0.08) }
                 switch stageCode {
                 case 0: return 1.15
                 case 1: return min(4.8, max(1.9, 3.2 / radialRatio))
@@ -404,6 +435,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
                 headAngleRad: -0.52, // Lower-right precision optical sled axis (-30°)
                 stageCode: stageCode,
                 reduceMotion: reduceMotion ? 1 : 0,
+                isDvd: isDvd,
                 cameraYaw: currentYaw,
                 cameraPitch: currentPitch
             )
@@ -443,6 +475,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
             float headAngleRad;
             int stageCode;
             int reduceMotion;
+            int isDvd;
             float cameraYaw;
             float cameraPitch;
         };
@@ -456,11 +489,32 @@ struct LaserBurnMetalView: NSViewRepresentable {
             return out;
         }
 
-        // Smooth physical rainbow spectrum from phase t in [0, 1]
+        // Smooth physical rainbow spectrum from phase t in [0, 1] (matches portfolio specCol)
         static inline float3 spectralColor(float t) {
-            float3 c = 0.5 + 0.5 * cos(6.2831853 * (t + float3(0.00, 0.33, 0.67)));
-            // Emphasize vibrant optical cyan/violet/emerald/gold diffraction peaks
-            return pow(clamp(c, 0.0, 1.0), float3(0.85));
+            return float3(0.54, 0.52, 0.56) + float3(0.46, 0.46, 0.44) * cos(6.2831853 * (t + float3(0.00, 0.30, 0.64)));
+        }
+
+        // Polar texture lookup for an interior disc point pXY at current spindle spin
+        static inline float4 sampleDiscField(
+            float2 pXY,
+            float spinAngle,
+            float fieldMinMm,
+            float fieldMaxMm,
+            texture2d<float> fieldTex,
+            sampler fieldSamp
+        ) {
+            float rq = length(pXY);
+            float thetaQ = atan2(pXY.y, pXY.x) - spinAngle;
+            float uTex = fract(thetaQ / 6.2831853 + 1.0);
+            float vTex = clamp((rq - fieldMinMm) / max(fieldMaxMm - fieldMinMm, 0.1), 0.0, 1.0);
+            return fieldTex.sample(fieldSamp, float2(uTex, vTex));
+        }
+
+        // Compute recessed interior front-surface Z (mm, strictly < 0 inside the polycarbonate cavity)
+        static inline float interiorFrontZ(float brightness, float depthNorm) {
+            float relief = pow(clamp(brightness, 0.0, 1.0), 0.72);
+            float depthLift = (depthNorm - 0.5) * 3.4; // +/- 1.7 mm from per-cell 3D elevation
+            return clamp(-mix(6.4, 1.85, relief) + depthLift, -9.2, -1.05);
         }
 
         // Signed distance to a rounded box
@@ -543,13 +597,16 @@ struct LaserBurnMetalView: NSViewRepresentable {
             float tickMask = smoothstep(0.08, 0.0, abs(tickPhase - 0.5)) * smoothstep(66.5, 65.8, r) * smoothstep(63.2, 63.8, r);
             col += float3(0.26, 0.34, 0.58) * (chamberRing + tickMask * 0.12);
 
-            // Ambient 405 nm chamber bounce from active laser
+            // Laser color: 405 nm blue-violet (BD-R) or 650 nm ruby-red (DVD-R), matching Desktop BurnChamberWebGL
+            float dvdMix = u.isDvd != 0 ? 1.0 : 0.0;
+            float3 laserGlow = mix(float3(0.38, 0.44, 1.0), float3(1.0, 0.22, 0.30), dvdMix);
+            float3 laserCore = mix(float3(0.76, 0.84, 1.0), float3(1.0, 0.72, 0.78), dvdMix);
+
+            // Ambient laser chamber bounce from the active pickup
             float2 headDir = float2(cos(u.headAngleRad), sin(u.headAngleRad));
             float2 laserSpot = headDir * u.writtenRadiusMm;
             float distToLaser = length(p - laserSpot);
-            float3 blueViolet405 = float3(0.38, 0.44, 1.0);
-            float3 laserCore405  = float3(0.76, 0.84, 1.0);
-            col += blueViolet405 * exp(-distToLaser * 0.042) * 0.24 * u.laserIntensity;
+            col += laserGlow * exp(-distToLaser * 0.042) * 0.24 * u.laserIntensity;
 
             // Soft drop shadow beneath the 120 mm polycarbonate disc
             float shadow = smoothstep(66.5, 58.0, r) * 0.55;
@@ -565,8 +622,6 @@ struct LaserBurnMetalView: NSViewRepresentable {
                 float uTex = fract(spunTheta / 6.2831853 + 1.0);
                 float vTex = clamp((r - u.fieldMinMm) / max(u.fieldMaxMm - u.fieldMinMm, 0.1), 0.0, 1.0);
                 float4 sampleVal = fieldTex.sample(fieldSamp, float2(uTex, vTex));
-                float brightness = sampleVal.r;
-                float normPeriod = sampleVal.g;
                 float isMedia = sampleVal.b;
 
                 // Subtle anisotropic brushed-radial specular highlight (studio overhead light)
@@ -597,53 +652,174 @@ struct LaserBurnMetalView: NSViewRepresentable {
                     discCol += float3(0.22, 0.26, 0.38) * exp(-abs(r - 22.7) * 4.0) * 0.35;
                 } else if (r < 58.2) {
                     // Active BD-R Recording Zone (22.8..58.2 mm)
-                    // Blank unburned organic BD-R violet-indigo dye
-                    float3 blankDye = float3(0.068, 0.062, 0.135)
-                        + float3(0.055, 0.050, 0.125) * sheen
-                        + float3(0.014, 0.016, 0.032) * grooves;
+                    // Disc-local view & studio overhead LED vectors (disc top surface is z = 0, normal = +Z)
+                    float3 vLocal = normalize(-rd);
+                    float3 lLocal = normalize(float3(-0.56, 0.32, 0.76));
+                    float ndvSurf = clamp(vLocal.z, 0.0, 1.0);
+                    float fresSurf = pow(1.0 - ndvSurf, 4.0);
+                    float3 halfSurf = normalize(lLocal + vLocal);
+                    float specSurf = pow(max(halfSurf.z, 0.0), 170.0);
+
+                    // Top z = 0 polycarbonate clearcoat gloss & view/LED-locked spectral bowtie sheen
+                    float2 rHat = p / max(r, 1e-4);
+                    float2 tHat = float2(-rHat.y, rHat.x);
+                    float2 du = vLocal.xy + lLocal.xy;
+                    float drBow = dot(du, rHat);
+                    float dtBow = dot(du, tHat);
+                    float bowRadial = exp(-32.0 * drBow * drBow);
+                    float dtP1 = abs(dtBow) - 0.54;
+                    float bowTang = exp(-12.0 * dtP1 * dtP1) + 0.34 * exp(-10.0 * dtBow * dtBow);
+                    float bowtieMask = bowRadial * bowTang * smoothstep(23.2, 26.5, r) * (1.0 - smoothstep(55.5, 58.1, r));
+                    float3 bowSpec = spectralColor(abs(dtBow) * 0.95 + (r - 24.0) * 0.015 + u.cameraYaw * 0.14);
+                    float3 glassCoat = float3(0.14, 0.20, 0.34) * (fresSurf * 0.32)
+                        + float3(0.96, 0.97, 1.00) * (specSurf * 0.42)
+                        + float3(0.06, 0.10, 0.18) * (grooves * 0.18);
+
+                    // Blank unburned organic dye beneath the glass coat (BD-R obsidian violet-indigo, DVD-R plum)
+                    float3 blankDye = mix(float3(0.022, 0.024, 0.056), float3(0.044, 0.018, 0.062), dvdMix)
+                        + mix(float3(0.036, 0.034, 0.088), float3(0.062, 0.024, 0.095), dvdMix) * sheen
+                        + float3(0.010, 0.012, 0.028) * grooves
+                        + glassCoat * 0.72;
 
                     // Target burn band boundary subtle guide ring
-                    float targetEdge = exp(-abs(r - u.outerRadiusMm) * 5.5) * 0.18;
-                    blankDye += float3(0.24, 0.34, 0.62) * targetEdge;
+                    float targetEdge = exp(-abs(r - u.outerRadiusMm) * 5.5) * 0.20;
+                    blankDye += float3(0.24, 0.36, 0.68) * targetEdge;
 
                     // Written hologram diffraction zone (r inside inner..writtenRadiusMm)
-                    float inWrittenSpan = smoothstep(u.innerRadiusMm - 0.18, u.innerRadiusMm + 0.12, r)
-                        * smoothstep(u.writtenRadiusMm + 0.14, u.writtenRadiusMm - 0.18, r);
+                    float inWrittenSpan = smoothstep(u.innerRadiusMm - 0.22, u.innerRadiusMm + 0.16, r)
+                        * smoothstep(u.writtenRadiusMm + 0.18, u.writtenRadiusMm - 0.22, r);
 
-                    // Spectral dispersion driven by physical grating period + view angle + camera orbit + gentle spin
-                    float specPhase = normPeriod * 1.15 + (theta / 6.2831853) * 0.85 + u.spinAngle * 0.16 + u.cameraYaw * 0.18 + u.cameraPitch * 0.32 + r * 0.008;
-                    float3 diffColor = spectralColor(specPhase);
-                    float3 diffAccent = spectralColor(specPhase + 0.19);
+                    // 1. Snell-refracted interior view ray entering the n ~ 1.58 polycarbonate cavity (z < 0)
+                    float3 roInt = float3(p, 0.0);
+                    float3 rdInt = normalize(float3(-vLocal.xy * 0.76, -max(vLocal.z, 0.28)));
 
-                    // Written base substrate (slightly deeper metallic blue-violet than blank dye)
-                    float3 writtenBase = float3(0.048, 0.064, 0.132)
-                        + float3(0.09, 0.13, 0.24) * sheen
-                        + float3(0.02, 0.028, 0.055) * grooves;
+                    // 2. Deep recessed optical cavity back-plane reticle (z = -12.8 mm) shifting with true parallax
+                    float tBack = 12.8 / max(-rdInt.z, 0.25);
+                    float2 pBack = roInt.xy + rdInt.xy * tBack;
+                    float rBack = length(pBack);
+                    float backZone = smoothstep(u.innerRadiusMm - 0.5, u.innerRadiusMm + 1.5, rBack)
+                        * (1.0 - smoothstep(u.writtenRadiusMm - 1.2, u.writtenRadiusMm + 0.5, rBack));
+                    float backRings = smoothstep(0.968, 0.996, abs(sin(rBack * 0.95)));
+                    float angBack = atan2(pBack.y, pBack.x) - u.spinAngle;
+                    float backRays = smoothstep(0.990, 0.999, abs(cos(angBack * 6.0)));
+                    float backPattern = max(backRings * 0.65, backRays * 0.38) * backZone;
+                    float3 backCol = float3(0.005, 0.008, 0.022) + float3(0.022, 0.082, 0.235) * backPattern;
 
-                    // Holographic diffraction relief illumination
-                    float holoLuma = pow(clamp(brightness, 0.0, 1.0), 0.78);
-                    float viewBoost = 0.68 + 0.48 * (0.5 + 0.5 * cos(theta * 2.0 - 0.6));
-                    float3 holoGlow = mix(diffColor, diffAccent, 0.35) * holoLuma * (0.95 + 0.55 * viewBoost);
-                    // Crisp specular ridge highlight on bright hologram details
-                    holoGlow += float3(0.88, 0.94, 1.0) * pow(holoLuma, 3.0) * 0.36;
+                    // 3. 28-step interior volumetric/relief raymarch through the user's etched 3D hologram inside the disc
+                    float3 writtenCol = backCol;
+                    if (inWrittenSpan > 0.002) {
+                        float tStart = 0.85 / max(-rdInt.z, 0.25);
+                        float tEnd = 10.6 / max(-rdInt.z, 0.25);
+                        const int STEPS = 28;
+                        float dtStep = (tEnd - tStart) / float(STEPS);
 
-                    // Real Mixtape data band (distinct crystalline sapphire satin finish)
-                    float3 mediaBandCol = float3(0.10, 0.19, 0.36)
-                        + float3(0.18, 0.32, 0.58) * sheen
-                        + float3(0.08, 0.16, 0.30) * grooves;
+                        float hit = 0.0;
+                        float tHitInt = tStart;
+                        float4 hitSample = float4(0.0);
+                        float glowAcc = 0.0;
+                        float prevT = tStart;
 
-                    float3 writtenCol = mix(writtenBase + holoGlow, mediaBandCol, smoothstep(0.3, 0.7, isMedia));
+                        for (int i = 0; i < STEPS; i++) {
+                            float t = tStart + (float(i) + 0.5) * dtStep;
+                            float3 q = roInt + rdInt * t;
+                            float rq = length(q.xy);
+                            if (rq >= u.innerRadiusMm - 0.2 && rq <= u.writtenRadiusMm + 0.2) {
+                                float4 sv = sampleDiscField(q.xy, u.spinAngle, u.fieldMinMm, u.fieldMaxMm, fieldTex, fieldSamp);
+                                float bVal = sv.r * (1.0 - smoothstep(0.3, 0.7, sv.b));
+                                float zFront = interiorFrontZ(bVal, sv.a);
+                                float zBackSlab = zFront - (1.8 + bVal * 2.2);
+
+                                // Volumetric suspended light aura inside the glass cavity
+                                glowAcc += bVal * exp(-abs(q.z - zFront) * 0.54) * 0.052;
+
+                                if (bVal > 0.045 && q.z <= zFront && q.z >= zBackSlab) {
+                                    // 5-step binary refinement for silky, zero-aliasing 3D beveled interior sidewalls
+                                    float lo = prevT;
+                                    float hi = t;
+                                    for (int rStep = 0; rStep < 5; rStep++) {
+                                        float mid = 0.5 * (lo + hi);
+                                        float3 qm = roInt + rdInt * mid;
+                                        float4 svm = sampleDiscField(qm.xy, u.spinAngle, u.fieldMinMm, u.fieldMaxMm, fieldTex, fieldSamp);
+                                        float bm = svm.r * (1.0 - smoothstep(0.3, 0.7, svm.b));
+                                        float zfm = interiorFrontZ(bm, svm.a);
+                                        if (bm > 0.045 && qm.z <= zfm) {
+                                            hi = mid;
+                                            hitSample = svm;
+                                        } else {
+                                            lo = mid;
+                                        }
+                                    }
+                                    tHitInt = hi;
+                                    if (hitSample.r < 0.01) hitSample = sv;
+                                    hit = 1.0;
+                                    break;
+                                }
+                            }
+                            prevT = t;
+                        }
+
+                        if (hit > 0.5) {
+                            float3 hitPos = roInt + rdInt * tHitInt;
+                            // Estimate 3D interior surface normal via finite-difference depth gradient
+                            const float eps = 0.55;
+                            float4 sxP = sampleDiscField(hitPos.xy + float2(eps, 0.0), u.spinAngle, u.fieldMinMm, u.fieldMaxMm, fieldTex, fieldSamp);
+                            float4 sxN = sampleDiscField(hitPos.xy - float2(eps, 0.0), u.spinAngle, u.fieldMinMm, u.fieldMaxMm, fieldTex, fieldSamp);
+                            float4 syP = sampleDiscField(hitPos.xy + float2(0.0, eps), u.spinAngle, u.fieldMinMm, u.fieldMaxMm, fieldTex, fieldSamp);
+                            float4 syN = sampleDiscField(hitPos.xy - float2(0.0, eps), u.spinAngle, u.fieldMinMm, u.fieldMaxMm, fieldTex, fieldSamp);
+                            float dzdx = (interiorFrontZ(sxP.r, sxP.a) - interiorFrontZ(sxN.r, sxN.a)) / (2.0 * eps);
+                            float dzdy = (interiorFrontZ(syP.r, syP.a) - interiorFrontZ(syN.r, syN.a)) / (2.0 * eps);
+                            float3 nInt = normalize(float3(-dzdx * 0.85, -dzdy * 0.85, 1.0));
+
+                            float wrapDiff = clamp(dot(nInt, lLocal) * 0.58 + 0.42, 0.0, 1.0);
+                            float ndvObj = clamp(dot(nInt, -rdInt), 0.0, 1.0);
+                            float fresObj = pow(1.0 - ndvObj, 2.15);
+                            float depthFade = exp(hitPos.z * 0.048);
+                            float grooveScan = 0.85 + 0.15 * sin(hitPos.y * 2.1 + hitPos.z * 1.9 + length(hitPos.xy) * 1.1);
+
+                            float holoLuma = pow(clamp(hitSample.r, 0.0, 1.0), 0.76);
+                            float specPhase = hitSample.g * 0.95 + dot(nInt, lLocal) * 0.34 + ndvObj * 0.26
+                                + (-hitPos.z) * 0.065 + length(hitPos.xy) * 0.015 + u.spinAngle * 0.14 + u.cameraYaw * 0.16;
+                            float3 prism = spectralColor(specPhase);
+                            float3 hObj = normalize(lLocal - rdInt);
+                            float specObj = pow(max(dot(nInt, hObj), 0.0), 38.0);
+
+                            float3 surfLit = prism * (0.24 + wrapDiff * 0.56 + fresObj * 1.05) * holoLuma * depthFade * grooveScan
+                                + mix(prism, float3(0.95, 0.98, 1.0), 0.60) * (specObj * 0.42 * depthFade);
+                            writtenCol = surfLit + backCol * 0.18;
+                        }
+
+                        // Volumetric holographic aura glowing inside the obsidian aperture
+                        float3 auraTint = spectralColor(length(p) * 0.022 + u.time * 0.08 + u.cameraYaw * 0.12);
+                        writtenCol += auraTint * clamp(glowAcc, 0.0, 1.0) * (hit > 0.5 ? 0.07 : 0.22);
+
+                        // Real Mixtape data band (crystalline sapphire satin finish)
+                        float3 mediaBandCol = float3(0.10, 0.19, 0.36)
+                            + float3(0.18, 0.32, 0.58) * sheen
+                            + float3(0.08, 0.16, 0.30) * grooves;
+                        writtenCol = mix(writtenCol, mediaBandCol, smoothstep(0.3, 0.7, isMedia));
+
+                        // Composite z = 0 clearcoat glass & spectral bowtie physically ABOVE the recessed hologram
+                        writtenCol += bowSpec * (bowtieMask * 0.44) + glassCoat;
+                    }
 
                     // Celebratory full-disc prismatic shimmer wave upon completion
                     if (u.stageCode == 3 && u.completionPulse > 0.001) {
                         float waveR = mix(u.innerRadiusMm, u.outerRadiusMm + 6.0, u.completionPulse);
                         float wave = exp(-abs(r - waveR) * 0.42) * (1.0 - u.completionPulse * 0.7);
-                        writtenCol += spectralColor(specPhase + u.time * 0.4) * wave * 0.75;
+                        writtenCol += spectralColor(r * 0.02 + u.time * 0.4) * wave * 0.78;
+                    }
+
+                    // Subtle recessed calibration cavity glow even while preparing / calibrating (stageCode == 0)
+                    if (u.stageCode == 0) {
+                        float prepZone = smoothstep(u.innerRadiusMm - 0.5, u.innerRadiusMm + 1.5, rBack)
+                            * (1.0 - smoothstep(u.outerRadiusMm - 1.5, u.outerRadiusMm + 0.5, rBack));
+                        float prepRings = smoothstep(0.972, 0.996, abs(sin(rBack * 0.95 - u.time * 1.4))) * prepZone;
+                        blankDye += float3(0.04, 0.11, 0.30) * prepRings + bowSpec * (bowtieMask * 0.24);
                     }
 
                     discCol = mix(blankDye, writtenCol, inWrittenSpan);
 
-                    // Active 405 nm write frontier & angular thermal fade trail behind the laser spot
+                    // Active write frontier & angular thermal fade trail behind the laser spot
                     if (u.laserIntensity > 0.01 && (u.stageCode == 1 || u.stageCode == 2 || u.stageCode == 0)) {
                         float dr = abs(r - u.writtenRadiusMm);
                         float ringBand = exp(-dr * dr * 1.45);
@@ -651,8 +827,8 @@ struct LaserBurnMetalView: NSViewRepresentable {
                         float dTheta = fract((theta - u.headAngleRad) / 6.2831853 + 1.0);
                         float trail = exp(-dTheta * 4.2) * ringBand;
                         float fineTrack = exp(-dr * 9.0) * 0.55;
-                        discCol += (blueViolet405 * (trail * 1.15 + fineTrack * 0.55)
-                                  + laserCore405 * exp(-dTheta * 18.0) * exp(-dr * 5.0) * 1.3) * u.laserIntensity;
+                        discCol += (laserGlow * (trail * 1.15 + fineTrack * 0.55)
+                                  + laserCore * exp(-dTheta * 18.0) * exp(-dr * 5.0) * 1.3) * u.laserIntensity;
                     }
                 } else {
                     // Outer translucent polycarbonate bevel (58.2..60 mm)
@@ -678,7 +854,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
                 if (railMask > 0.001) {
                     float railSpec = 0.35 + 0.65 * exp(-pow((abs(sledP.y) - 4.2) * 2.6, 2.0));
                     float3 railCol = float3(0.16, 0.18, 0.24) + float3(0.28, 0.32, 0.42) * railSpec;
-                    railCol += blueViolet405 * exp(-abs(sledP.x - u.writtenRadiusMm) * 0.14) * 0.25 * u.laserIntensity;
+                    railCol += laserGlow * exp(-abs(sledP.x - u.writtenRadiusMm) * 0.14) * 0.25 * u.laserIntensity;
                     col = mix(col, railCol, railMask * 0.82);
                 }
             }
@@ -695,12 +871,12 @@ struct LaserBurnMetalView: NSViewRepresentable {
                 // Subtle laser status LED bar on the outer end of the carriage
                 float ledSDF = sdRoundBox(carriageP - float2(3.4, 0.0), float2(0.55, 2.4), 0.25);
                 float ledMask = smoothstep(0.2, -0.1, ledSDF);
-                float3 ledCol = u.stageCode == 3 ? float3(0.20, 0.88, 0.56) : float3(0.42, 0.55, 1.0);
+                float3 ledCol = u.stageCode == 3 ? float3(0.20, 0.88, 0.56) : mix(float3(0.42, 0.55, 1.0), laserGlow, dvdMix);
                 chassis = mix(chassis, ledCol * (0.7 + 0.5 * u.laserIntensity), ledMask);
                 col = mix(col, chassis, carriageMask * 0.94);
             }
 
-            // Objective lens barrel & glowing blue-violet aperture right over the active track
+            // Objective lens barrel & glowing laser-colored aperture right over the active track
             float lensR = length(carriageP);
             float lensRim = smoothstep(2.9, 2.5, lensR) * smoothstep(1.5, 1.9, lensR);
             float lensGlass = smoothstep(1.85, 1.45, lensR);
@@ -708,32 +884,32 @@ struct LaserBurnMetalView: NSViewRepresentable {
                 col = mix(col, float3(0.32, 0.36, 0.46), lensRim * 0.92);
             }
             if (lensGlass > 0.001) {
-                float3 glassCol = float3(0.08, 0.14, 0.34) + blueViolet405 * (0.45 + 0.95 * u.laserIntensity);
+                float3 glassCol = float3(0.08, 0.14, 0.34) + laserGlow * (0.45 + 0.95 * u.laserIntensity);
                 col = mix(col, glassCol, lensGlass * 0.95);
             }
 
-            // 4. Additive 405 nm Laser Beam, Plasma Focal Point & Optical Caustic Flare
+            // 4. Additive Laser Beam (405 nm BD-R / 650 nm DVD-R), Plasma Focal Point & Optical Caustic Flare
             if (u.laserIntensity > 0.01) {
                 // Tight radial feed beam from outer laser diode housing into the objective lens
                 float2 diodeOrigin = headDir * 66.0;
                 float dBeam = sdSegment(p, diodeOrigin, laserSpot);
                 float beamCore = exp(-dBeam * 3.8) * 0.32;
                 float beamHalo = exp(-dBeam * 0.95) * 0.12;
-                col += (laserCore405 * beamCore + blueViolet405 * beamHalo) * u.laserIntensity;
+                col += (laserCore * beamCore + laserGlow * beamHalo) * u.laserIntensity;
 
                 // Intense plasma focal point right on the disc track
                 float coreDot = exp(-distToLaser * distToLaser * 1.15);
                 float innerHalo = exp(-distToLaser * 0.52);
                 float wideBloom = exp(-distToLaser * 0.13);
 
-                // Delicate cross-diffraction micro-star flare on the 405 nm spot
+                // Delicate cross-diffraction micro-star flare on the laser spot
                 float flareA = exp(-abs(carriageP.x) * 1.6) * exp(-abs(carriageP.y) * 0.18);
                 float flareB = exp(-abs(carriageP.y) * 1.6) * exp(-abs(carriageP.x) * 0.18);
                 float microFlare = (flareA + flareB) * 0.42;
 
                 col += (float3(1.0, 0.99, 1.0) * coreDot * 1.45
-                      + laserCore405 * (innerHalo * 0.72 + microFlare)
-                      + blueViolet405 * wideBloom * 0.42) * u.laserIntensity;
+                      + laserCore * (innerHalo * 0.72 + microFlare)
+                      + laserGlow * wideBloom * 0.42) * u.laserIntensity;
             }
 
             // Subtle vignette to frame the chamber cleanly

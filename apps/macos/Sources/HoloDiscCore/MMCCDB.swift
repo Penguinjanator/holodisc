@@ -2,6 +2,13 @@ import Foundation
 
 /// Pure-Swift MMC-5 command descriptor block builders and response parsers.
 public enum MMCCDB {
+    public static let cdRProfile: UInt16 = 0x0009
+    public static let cdRWProfile: UInt16 = 0x000A
+
+    public static func isCDProfile(_ profile: UInt16) -> Bool {
+        profile == cdRProfile || profile == cdRWProfile
+    }
+
     public enum Opcode: UInt8, Sendable {
         case testUnitReady = 0x00
         case requestSense = 0x03
@@ -9,17 +16,22 @@ public enum MMCCDB {
         case startStopUnit = 0x1B
         case preventAllowMediumRemoval = 0x1E
         case readFormatCapacities = 0x23
+        case read10 = 0x28
         case write10 = 0x2A
         case synchronizeCache = 0x35
+        case readTOC = 0x43
         case getConfiguration = 0x46
         case readDiscInformation = 0x51
         case readTrackInformation = 0x52
         case sendOpcInformation = 0x54
+        case modeSelect10 = 0x55
+        case modeSense10 = 0x5A
         case closeTrackSession = 0x5B
         case write12 = 0xAA
         case getPerformance = 0xAC
         case readDiscStructure = 0xAD
         case setStreaming = 0xB6
+        case setCDSpeed = 0xBB
     }
 
     /// CLOSE TRACK/SESSION close functions used for BD-R SRM.
@@ -65,6 +77,57 @@ public enum MMCCDB {
         return c
     }
 
+    /// READ TOC/PMA/ATIP format 4. Binary MSF lead-out starts at byte 12.
+    public static func readATIP(allocation: UInt16 = 32) -> [UInt8] {
+        var c: [UInt8] = [Opcode.readTOC.rawValue, 0x02, 4, 0, 0, 0, 0, 0, 0, 0]
+        put16(&c, 7, allocation)
+        return c
+    }
+
+    public static func parseATIP(_ response: [UInt8]) -> (profile: UInt16, sectors: UInt32)? {
+        guard response.count >= 16, be16(response, 0) >= 14, response[6] & 0x80 != 0,
+              response[12] <= 79, response[13] < 60, response[14] < 75 else { return nil }
+        let frames = (UInt32(response[12]) * 60 + UInt32(response[13])) * 75 + UInt32(response[14])
+        guard frames > 150 else { return nil }
+        return (response[6] & 0x40 != 0 ? cdRWProfile : cdRProfile, frames - 150)
+    }
+
+    public static func setCDSpeed(writeKBs: UInt32) -> [UInt8] {
+        var c = [UInt8](repeating: 0, count: 12)
+        c[0] = Opcode.setCDSpeed.rawValue
+        put16(&c, 2, UInt16.max)
+        put16(&c, 4, UInt16(clamping: writeKBs))
+        return c
+    }
+
+    public static func modeSenseWriteParameters(allocation: UInt16 = 64) -> [UInt8] {
+        var c: [UInt8] = [Opcode.modeSense10.rawValue, 0x08, 0x05, 0, 0, 0, 0, 0, 0, 0]
+        put16(&c, 7, allocation)
+        return c
+    }
+
+    public static func modeSelectWriteParameters(length: UInt16) -> [UInt8] {
+        var c: [UInt8] = [Opcode.modeSelect10.rawValue, 0x10, 0, 0, 0, 0, 0, 0, 0, 0]
+        put16(&c, 7, length)
+        return c
+    }
+
+    /// Prepare Write Parameters mode page 05h for a closed, single-session Mode 1 TAO CD.
+    public static func cdMode1Parameters(_ response: [UInt8]) -> [UInt8]? {
+        let start = 8 + Int(be16(response, 6))
+        guard start + 2 <= response.count, response[start] & 0x7F == 0x05 else { return nil }
+        let end = start + Int(response[start + 1]) + 2
+        guard end >= start + 10, end <= response.count, end <= 2 + Int(be16(response, 0)) else { return nil }
+        var parameters = [UInt8](repeating: 0, count: 8)
+        parameters += response[start..<end]
+        parameters[8] = 0x05
+        parameters[10] = (parameters[10] & 0x40) | 0x01 // Preserve BUFE and select TAO.
+        parameters[11] = 0x04 // Data track, close session and disc.
+        parameters[12] = 0x08 // Mode 1, 2048-byte host blocks.
+        parameters[16] = 0x00 // CD-ROM session format.
+        return parameters
+    }
+
     public static func readDiscInformation(allocation: UInt16 = 34) -> [UInt8] {
         var c = [UInt8](repeating: 0, count: 10)
         c[0] = Opcode.readDiscInformation.rawValue
@@ -108,6 +171,24 @@ public enum MMCCDB {
         c[1] = 0x00
         put16(&c, 8, maxDescriptors)
         c[10] = 0x03
+        return c
+    }
+
+    /// Nominal write performance across all zones, after the drive finishes OPC.
+    static let nominalWritePerformance: [UInt8] = [0xAC, 0x14, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0]
+
+    static func nominalWriteRates(_ data: [UInt8]) -> (start: UInt32, end: UInt32)? {
+        guard data.count >= 24, data[4] & 3 == 2 else { return nil }
+        let length = Int(be32(data, 0)) + 4
+        guard length >= 24, length <= data.count, (length - 8) % 16 == 0 else { return nil }
+        let start = be32(data, 12), end = be32(data, length - 4)
+        guard start > 0, end > 0, start != .max, end != .max else { return nil }
+        return (start, end)
+    }
+
+    static func readSector(_ lba: UInt32) -> [UInt8] {
+        var c: [UInt8] = [Opcode.read10.rawValue, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        put32(&c, 2, lba)
         return c
     }
 

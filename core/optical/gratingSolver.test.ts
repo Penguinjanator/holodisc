@@ -1,3 +1,4 @@
+import { computeCarrierLibrary } from "./carrierReference";
 import { describe, expect, it } from "vitest";
 import { brightCarrier, carrierLibrary, darkFieldCarrier, generateCarrierStream, presetCarrierProfiles, solveGratingCell } from "./gratingSolver";
 
@@ -41,5 +42,18 @@ describe("grating solver", () => {
     const mid = Array.from(stream.subarray(512));
     expect(mid.some((b) => half.carrier.bytes.includes(b))).toBe(true);
     expect(mid.some((b) => half.filler.bytes.includes(b))).toBe(true);
+  });
+});
+
+it("keeps all cached colours, waveforms and carrier choices in sync with the physical model", () => {
+  const actual = carrierLibrary();
+  const expected = computeCarrierLibrary();
+  expect(actual).toHaveLength(expected.length);
+  expected.forEach(({ escapingFraction, tirFraction, ...rest }, index) => {
+    expect(actual[index]).toEqual({
+      ...rest,
+      escapingFraction: expect.closeTo(escapingFraction, 11),
+      tirFraction: expect.closeTo(tirFraction, 11),
+    });
   });
 });

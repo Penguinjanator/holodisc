@@ -1,0 +1,35 @@
+{
+  "name": "holodisc-desktop",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "description": "HoloDisc Desktop Studio (Windows & Linux) — Tauri v2 + native Win32 SPTI & Linux SG_IO optical hologram burner",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 4320 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4320 --strictPort",
+    "tauri": "tauri",
+    "nightly": "node packaging/nightly.mjs"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.2.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "ajv": "^8.20.0",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^4.1.12"
+  }
+}

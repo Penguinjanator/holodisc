@@ -21,23 +21,77 @@ public actor HoloDiscMCPServer {
         public var readOnly: Bool
         public var allowPhysicalBurn: Bool
         public var store: ProjectStore
+        public var driveProvider: any WishboxOpticalDriveProvider
+        public var onNotification: (@Sendable (String) -> Void)?
 
         public init(
             readOnly: Bool = false,
             allowPhysicalBurn: Bool = false,
-            store: ProjectStore = .standard
+            store: ProjectStore = .standard,
+            driveProvider: any WishboxOpticalDriveProvider = DefaultWishboxDriveProvider(),
+            onNotification: (@Sendable (String) -> Void)? = nil
         ) {
             self.readOnly = readOnly
             self.allowPhysicalBurn = allowPhysicalBurn
             self.store = store
+            self.driveProvider = driveProvider
+            self.onNotification = onNotification
         }
     }
 
     private let config: Configuration
     private let burner = OpticalBurner()
+    private var subscribedResourceURIs: Set<String> = []
+    private var latestSpoolSnapshot: WishboxPrintSpooler.SpoolSnapshot?
+    private var latestDriveReadiness: WishboxPrintSpooler.DriveReadiness?
 
     public init(configuration: Configuration = .init()) {
         self.config = configuration
+    }
+
+    /// Updates the live Wishbox spooler state and pushes MCP `notifications/resources/updated`
+    /// events to any subscribed client when drive readiness or spooler job state changes.
+    public func updateSpoolSnapshot(_ snapshot: WishboxPrintSpooler.SpoolSnapshot) {
+        let driveChanged = latestSpoolSnapshot?.mediaReady != snapshot.mediaReady
+            || latestSpoolSnapshot?.mediaKind != snapshot.mediaKind
+            || latestSpoolSnapshot?.driveName != snapshot.driveName
+        let spoolChanged = latestSpoolSnapshot?.online != snapshot.online
+            || latestSpoolSnapshot?.busy != snapshot.busy
+            || latestSpoolSnapshot?.activeJobId != snapshot.activeJobId
+            || latestSpoolSnapshot?.activeStage != snapshot.activeStage
+            || latestSpoolSnapshot?.pendingJobs != snapshot.pendingJobs
+            || latestSpoolSnapshot?.hasMore != snapshot.hasMore
+            || latestSpoolSnapshot?.lastError != snapshot.lastError
+            || abs((latestSpoolSnapshot?.activeProgress ?? -1) - (snapshot.activeProgress ?? -1)) >= 0.05
+
+        latestSpoolSnapshot = snapshot
+        latestDriveReadiness = WishboxPrintSpooler.DriveReadiness(
+            driveAttached: snapshot.driveAttached,
+            driveName: snapshot.driveName,
+            mediaReady: snapshot.mediaReady,
+            mediaKind: snapshot.mediaKind,
+            mediaProfile: snapshot.mediaProfile,
+            mediaId: nil,
+            freeBlocks: snapshot.freeBlocks,
+            notReadyReason: nil
+        )
+        if driveChanged {
+            publishResourceUpdated(uri: "holodisc://drive/status")
+        }
+        if driveChanged || spoolChanged {
+            publishResourceUpdated(uri: "holodisc://spool/status")
+        }
+    }
+
+    /// Emits `notifications/resources/updated` over the configured notifier when `uri` is subscribed.
+    public func publishResourceUpdated(uri: String) {
+        guard subscribedResourceURIs.contains(uri), let notify = config.onNotification else { return }
+        let line = encodeJSON([
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": ["uri": uri],
+        ])
+        notify(line)
     }
 
     /// Process a single newline-delimited JSON-RPC 2.0 line and return an
@@ -75,7 +129,7 @@ public actor HoloDiscMCPServer {
                 "protocolVersion": negotiated,
                 "capabilities": [
                     "tools": ["listChanged": false],
-                    "resources": ["subscribe": false, "listChanged": false],
+                    "resources": ["subscribe": true, "listChanged": false],
                     "prompts": ["listChanged": false],
                 ],
                 "serverInfo": [
@@ -114,6 +168,20 @@ public actor HoloDiscMCPServer {
             } catch {
                 return encodeJSON(errorResponse(id: id, code: -32002, message: error.localizedDescription))
             }
+
+        case "resources/subscribe":
+            guard let uri = params["uri"] as? String, !uri.isEmpty else {
+                return encodeJSON(errorResponse(id: id, code: -32602, message: "Missing required parameter: uri"))
+            }
+            subscribedResourceURIs.insert(uri)
+            return encodeJSON(successResponse(id: id, result: [String: Any]()))
+
+        case "resources/unsubscribe":
+            guard let uri = params["uri"] as? String, !uri.isEmpty else {
+                return encodeJSON(errorResponse(id: id, code: -32602, message: "Missing required parameter: uri"))
+            }
+            subscribedResourceURIs.remove(uri)
+            return encodeJSON(successResponse(id: id, result: [String: Any]()))
 
         case "prompts/list":
             return encodeJSON(successResponse(id: id, result: ["prompts": promptDefinitions()]))
@@ -231,6 +299,78 @@ public actor HoloDiscMCPServer {
                     "openWorldHint": false,
                 ],
             ],
+            [
+                "name": "drive_readiness",
+                "title": "Check Blank Disc Readiness",
+                "description": "Probe the attached physical optical drive non-destructively and return whether a blank writable BD-R, DVD-R, CD-R or CD-RW disc is loaded and ready to burn.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [String: Any](),
+                    "additionalProperties": false,
+                ],
+                "annotations": [
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false,
+                ],
+            ],
+            [
+                "name": "export_wishbox_gift",
+                "title": "Export Wishbox HoloDisc Gift",
+                "description": "Render an optical diffraction PNG preview from a .holodisc project and return a validated hologift/0.2 manifest with wrappingMaterial.package = holoDisc for Wishbox delivery.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "project_path": [
+                            "type": "string",
+                            "description": "Absolute path to a .holodisc package, or a project name from list_projects.",
+                        ],
+                        "author_name": [
+                            "type": "string",
+                            "description": "Display sender name (default: HoloDisc Studio).",
+                        ],
+                        "author_kind": [
+                            "type": "string",
+                            "enum": ["human", "agent", "collaboration"],
+                            "description": "Wishbox manifest author.kind (default: agent).",
+                        ],
+                        "note": [
+                            "type": "string",
+                            "description": "Optional personal gift note displayed below the opened HoloDisc in Wishbox.",
+                        ],
+                        "preset": [
+                            "type": "string",
+                            "enum": [
+                                "goldFoil", "silverFoil", "prismFoil", "indigoPaper", "ivoryPaper",
+                                "rosePaper", "pearlSatin", "emeraldSatin", "cosmicVelvet", "holoChrome",
+                            ],
+                            "description": "Wishbox wrap preset (default: holoChrome).",
+                        ],
+                        "theme": [
+                            "type": "string",
+                            "enum": ["midnight", "aurora", "paper"],
+                            "description": "Wishbox theme (default: midnight).",
+                        ],
+                        "panel_size": [
+                            "type": "integer",
+                            "description": "Rendered preview pixel dimension (256–640, default 480).",
+                        ],
+                        "save_dir": [
+                            "type": "string",
+                            "description": "Optional directory path to save wishbox-gift.png and wishbox-manifest.json.",
+                        ],
+                    ],
+                    "required": ["project_path"],
+                    "additionalProperties": false,
+                ],
+                "annotations": [
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false,
+                ],
+            ],
         ]
 
         if !config.readOnly {
@@ -238,7 +378,7 @@ public actor HoloDiscMCPServer {
                 [
                     "name": "create_project",
                     "title": "Create HoloDisc Project",
-                    "description": "Create and save a new .holodisc project package from a template (starter, blank, rotating_3d, stereo_showcase, calibration).",
+                    "description": "Create and save a new .holodisc project package from a template (starter, blank, rotating_3d, stereo_showcase, calibration, cdrw_calibration_spoke).",
                     "inputSchema": [
                         "type": "object",
                         "properties": [
@@ -248,7 +388,7 @@ public actor HoloDiscMCPServer {
                             ],
                             "template": [
                                 "type": "string",
-                                "enum": ["starter", "blank", "rotating_3d", "stereo_showcase", "calibration"],
+                                "enum": ["starter", "blank", "rotating_3d", "stereo_showcase", "calibration", "cdrw_calibration_spoke"],
                                 "description": "Starting template (default: starter).",
                             ],
                             "output_path": [
@@ -299,7 +439,7 @@ public actor HoloDiscMCPServer {
                 [
                     "name": "export_iso",
                     "title": "Export Hybrid Blu-ray ISO",
-                    "description": "Compose the burn-master hologram field and stream a hybrid ISO-9660 + Joliet + BD-R optical disc image (.iso) to disk.",
+                    "description": "Stream a hybrid ISO-9660 + Joliet image to disk. CD-R/RW uses 2D Reflective Etching.",
                     "inputSchema": [
                         "type": "object",
                         "properties": [
@@ -389,6 +529,10 @@ public actor HoloDiscMCPServer {
                 return try await handleRenderPreview(arguments)
             case "list_drives":
                 return await handleListDrives(arguments)
+            case "drive_readiness":
+                return await handleDriveReadiness()
+            case "export_wishbox_gift":
+                return try await handleExportWishboxGift(arguments)
             case "create_project":
                 return try handleCreateProject(arguments)
             case "edit_project":
@@ -435,7 +579,11 @@ public actor HoloDiscMCPServer {
         let project = doc.project
         let snapshot = DiscProjectSnapshot(project)
         let radialMap = project.radialMap()
-        let eta2x = radialMap.estimatedBurnSeconds(speed: .x2, probe: nil)
+        let isCD = project.discFormat == .cdr700
+        let eta2x = isCD
+            ? Double(radialMap.totalClusters * BD.payloadBytesPerCluster) / 307_200
+            : radialMap.estimatedBurnSeconds(speed: .x2, probe: nil)
+        let effect = isCD ? CD.effectLabel : project.renderStyle.rawValue
 
         let snapData = try JSONEncoder().encode(snapshot)
         let snapObj = (try? JSONSerialization.jsonObject(with: snapData) as? [String: Any]) ?? [:]
@@ -444,6 +592,9 @@ public actor HoloDiscMCPServer {
             "path": url.path,
             "title": project.title,
             "renderStyle": project.renderStyle.rawValue,
+            "discFormat": project.discFormat.rawValue,
+            "opticalEffect": effect,
+            "opticalEffectDescription": isCD ? CD.effectDescription : "",
             "discSpan": project.discSpan.label,
             "mediaPreset": project.mediaPreset.rawValue,
             "layerCount": project.layers.count,
@@ -454,7 +605,7 @@ public actor HoloDiscMCPServer {
             "estimatedBurnSeconds2x": eta2x,
             "snapshot": snapObj,
         ]
-        let summary = "\(project.title) (\(project.renderStyle.rawValue), \(project.layers.count) layers, \(radialMap.totalClusters) clusters, ~\(Int((eta2x / 60).rounded()))m at 2x)"
+        let summary = "\(project.title) (\(effect), \(project.layers.count) layers, \(radialMap.totalClusters) clusters, ~\(Int((eta2x / 60).rounded()))m at 2x)"
         return toolSuccess(text: summary, structured: structured)
     }
 
@@ -536,6 +687,126 @@ public actor HoloDiscMCPServer {
         ]
     }
 
+    private func handleExportWishboxGift(_ args: [String: Any]) async throws -> [String: Any] {
+        let url = try resolveProjectURL(from: args)
+        let doc = try ProjectStore.load(from: url)
+        let project = doc.project
+        let panelSize = min(640, max(256, (args["panel_size"] as? Int) ?? 480))
+
+        let saveDir: URL?
+        if let rawSaveDir = args["save_dir"] as? String, !rawSaveDir.isEmpty {
+            if config.readOnly {
+                return toolError("save_dir is disabled because holodisc-mcp was started with --read-only.")
+            }
+            let dirURL = URL(fileURLWithPath: (rawSaveDir as NSString).expandingTildeInPath, isDirectory: true)
+            try validateWriteDestination(dirURL)
+            saveDir = dirURL
+        } else {
+            saveDir = nil
+        }
+
+        let pack = try await Task.detached(priority: .userInitiated) { () -> HologramReviewPack in
+            let field = AnimationComposer.compose(project, options: MultiviewProjector.Options(radialBins: 160, angularBins: 768, rasterSize: 384))
+            return try HologramReviewRenderer.renderReviewPack(project: project, field: field, panelSize: panelSize)
+        }.value
+        defer { try? FileManager.default.removeItem(at: pack.directoryURL) }
+
+        let giftTitle = Self.sanitizedWishboxText(project.title, fallback: "HoloDisc Gift", maxLength: 100)
+        let authorName = Self.sanitizedWishboxText(args["author_name"] as? String ?? "", fallback: "HoloDisc Studio", maxLength: 100)
+        let allowedAuthorKinds: Set<String> = ["human", "agent", "collaboration"]
+        let rawAuthorKind = (args["author_kind"] as? String ?? "agent").trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorKind = allowedAuthorKinds.contains(rawAuthorKind) ? rawAuthorKind : "agent"
+
+        let allowedPresets: Set<String> = [
+            "goldFoil", "silverFoil", "prismFoil", "indigoPaper", "ivoryPaper",
+            "rosePaper", "pearlSatin", "emeraldSatin", "cosmicVelvet", "holoChrome",
+        ]
+        let rawPreset = (args["preset"] as? String ?? "holoChrome").trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = allowedPresets.contains(rawPreset) ? rawPreset : "holoChrome"
+
+        let allowedThemes: Set<String> = ["midnight", "aurora", "paper"]
+        let rawTheme = (args["theme"] as? String ?? "midnight").trimmingCharacters(in: .whitespacesAndNewlines)
+        let theme = allowedThemes.contains(rawTheme) ? rawTheme : "midnight"
+
+        let slug = Self.wishboxManifestSlug(giftTitle)
+        let giftId = slug.hasPrefix("holodisc-") ? String(slug.prefix(64)) : String("holodisc-\(slug)".prefix(64))
+        let altText = String("Optical BD-R hologram diffraction preview for \(giftTitle).".prefix(400))
+        let captionText = String("Exported from \(giftTitle).holodisc.".prefix(200))
+
+        var manifest: [String: Any] = [
+            "format": "hologift/0.2",
+            "id": giftId,
+            "title": giftTitle,
+            "kind": "image",
+            "theme": theme,
+            "author": [
+                "name": authorName,
+                "kind": authorKind,
+            ],
+            "wrappingMaterial": [
+                "version": 1,
+                "preset": preset,
+                "package": "holoDisc",
+            ],
+            "payload": [
+                "assetId": "replacewithreturnedassetid",
+                "mimeType": "image/png",
+                "alt": altText,
+                "caption": captionText,
+            ],
+        ]
+
+        if let rawNote = args["note"] as? String {
+            let trimmedNote = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedNote.isEmpty {
+                manifest["note"] = String(trimmedNote.prefix(4_000))
+            }
+        }
+
+        var savedPngPath: String?
+        var savedManifestPath: String?
+        if let saveDir {
+            try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+            let pngURL = saveDir.appending(path: "wishbox-gift.png")
+            let manifestURL = saveDir.appending(path: "wishbox-manifest.json")
+            try validateWriteDestination(pngURL)
+            try validateWriteDestination(manifestURL)
+            try pack.opticalMultiAnglePNG.write(to: pngURL, options: .atomic)
+            let manifestData = try JSONSerialization.data(
+                withJSONObject: manifest,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+            try manifestData.write(to: manifestURL, options: .atomic)
+            savedPngPath = pngURL.path
+            savedManifestPath = manifestURL.path
+        }
+
+        let pngB64 = pack.opticalMultiAnglePNG.base64EncodedString()
+        var structured: [String: Any] = [
+            "projectPath": url.path,
+            "title": giftTitle,
+            "manifest": manifest,
+            "previewPngBytes": pack.opticalMultiAnglePNG.count,
+            "deliverySteps": [
+                "POST wishbox-gift.png to /v1/assets (Content-Type: image/png) with Authorization: Bearer $WISHBOX_TOKEN to obtain assetId.",
+                "Set manifest.payload.assetId to the returned assetId.",
+                "Optionally dry-run with POST /v1/gifts/check, then deliver via POST /v1/gifts.",
+            ],
+        ]
+        if let savedPngPath { structured["savedPngPath"] = savedPngPath }
+        if let savedManifestPath { structured["savedManifestPath"] = savedManifestPath }
+
+        let summary = "Prepared Wishbox HoloDisc gift manifest for \(giftTitle) (\(pack.opticalMultiAnglePNG.count) bytes PNG, preset \(preset))."
+        return [
+            "content": [
+                ["type": "text", "text": summary],
+                ["type": "image", "data": pngB64, "mimeType": "image/png"],
+            ],
+            "structuredContent": structured,
+            "isError": false,
+        ]
+    }
+
     private func handleListDrives(_ args: [String: Any]) async -> [String: Any] {
         let shouldProbe = (args["probe"] as? Bool) ?? false
         let drives = OpticalBurner.availableDrives(includeVirtual: true)
@@ -555,6 +826,9 @@ public actor HoloDiscMCPServer {
                     item["probe"] = [
                         "isBlank": probe.isBlank,
                         "profile": probe.profile,
+                        "profileName": probe.profileName,
+                        "discFormat": probe.detectedDiscFormat?.rawValue ?? "",
+                        "opticalEffect": probe.isCD ? CD.effectLabel : "",
                         "freeBlocks": probe.freeBlocks,
                         "isSingleLayerCapacity": probe.isSingleLayerCapacity,
                     ]
@@ -572,6 +846,30 @@ public actor HoloDiscMCPServer {
             "physicalCount": physicalCount,
             "drives": list,
         ])
+    }
+
+    private func handleDriveReadiness() async -> [String: Any] {
+        let readiness = await config.driveProvider.currentReadiness()
+        let changed = latestDriveReadiness != readiness
+        latestDriveReadiness = readiness
+        if changed {
+            publishResourceUpdated(uri: "holodisc://drive/status")
+        }
+        var structured: [String: Any] = [
+            "driveAttached": readiness.driveAttached,
+            "mediaReady": readiness.mediaReady,
+            "mediaKind": readiness.mediaKind,
+            "canBurnPhysical": config.allowPhysicalBurn && readiness.mediaReady,
+        ]
+        if let driveName = readiness.driveName { structured["driveName"] = driveName }
+        if let mediaProfile = readiness.mediaProfile { structured["mediaProfile"] = mediaProfile }
+        if let mediaId = readiness.mediaId { structured["mediaId"] = mediaId }
+        if let freeBlocks = readiness.freeBlocks { structured["freeBlocks"] = freeBlocks }
+        if let reason = readiness.notReadyReason { structured["notReadyReason"] = reason }
+        let summary = readiness.mediaReady
+            ? "Blank \(readiness.mediaKind) ready in \(readiness.driveName ?? "optical drive")."
+            : "Not ready: \(readiness.notReadyReason ?? "no blank disc")."
+        return toolSuccess(text: summary, structured: structured)
     }
 
     private func handleCreateProject(_ args: [String: Any]) throws -> [String: Any] {
@@ -595,6 +893,8 @@ public actor HoloDiscMCPServer {
             project = DiscProject.trueStereoShowcase()
         case "calibration":
             project = DiscProject.calibrationDiagnostic()
+        case "cdrw_calibration_spoke":
+            project = DiscProject.cdRWCalibrationSpoke()
         default:
             project = DiscProject.starter()
         }
@@ -690,6 +990,8 @@ public actor HoloDiscMCPServer {
             structured: [
                 "projectPath": url.path,
                 "isoPath": isoURL.path,
+                "discFormat": plan.discFormat.rawValue,
+                "opticalEffect": project.hologramStyleSummary,
                 "totalClusters": plan.totalClusters,
                 "totalBytes": plan.totalBytes,
             ]
@@ -709,15 +1011,16 @@ public actor HoloDiscMCPServer {
         }
 
         if !dryRun && !config.allowPhysicalBurn {
-            return toolError("Physical BD-R burns are disabled by default in holodisc-mcp. Start holodisc-mcp with --allow-physical-burn or burn interactively in HoloDisc.app.")
+            return toolError("Physical burns are disabled by default in holodisc-mcp. Start holodisc-mcp with --allow-physical-burn or burn interactively in HoloDisc.app.")
         }
         if !dryRun && !confirmPhysical {
-            return toolError("Physical BD-R burns permanently write optical media. Pass both dry_run: false AND confirm_physical_burn: true to proceed.")
+            return toolError("Physical burns permanently write optical media. Pass both dry_run: false AND confirm_physical_burn: true to proceed.")
         }
 
+        let project = try ProjectStore.load(from: url).project
         let drive: OpticalDrive
         if dryRun {
-            drive = .virtualDryRun
+            drive = project.discFormat == .cdr700 ? .virtualCDDryRun : .virtualDryRun
         } else {
             guard let physical = OpticalBurner.availableDrives(includeVirtual: false).first else {
                 return toolError("No physical optical burner detected. Connect a USB Blu-ray burner or use dry_run: true.")
@@ -729,8 +1032,6 @@ public actor HoloDiscMCPServer {
             drive = physical
         }
 
-        let doc = try ProjectStore.load(from: url)
-        let project = doc.project
         let writer = try await Task.detached(priority: .userInitiated) { () -> HybridISOWriter in
             let field = AnimationComposer.compose(project, options: dryRun ? .interactive : .burnMaster)
             return try HybridISOWriter(project: project, field: field)
@@ -752,11 +1053,13 @@ public actor HoloDiscMCPServer {
             try? await burner.eject(drive)
         }
 
-        let label = dryRun ? "Virtual dry-run" : "Physical BD-R burn"
+        let label = dryRun ? "Virtual dry-run" : "Physical burn"
         return toolSuccess(
             text: "\(label) completed for \(project.title) (\(final.clustersWritten)/\(final.totalClusters) clusters on \(drive.displayName)).",
             structured: [
                 "dryRun": dryRun,
+                "discFormat": project.discFormat.rawValue,
+                "opticalEffect": project.hologramStyleSummary,
                 "drive": drive.displayName,
                 "speed": speed.label,
                 "clustersWritten": final.clustersWritten,
@@ -790,6 +1093,18 @@ public actor HoloDiscMCPServer {
                 "description": "JSON list of attached optical drives and virtual dry-run burner.",
                 "mimeType": "application/json",
             ],
+            [
+                "uri": "holodisc://drive/status",
+                "name": "Blank Disc Readiness",
+                "description": "Live blank-disc readiness state for the attached optical drive.",
+                "mimeType": "application/json",
+            ],
+            [
+                "uri": "holodisc://spool/status",
+                "name": "Wishbox Spooler Status",
+                "description": "Live Wishbox morning-schedule and burn spooler snapshot.",
+                "mimeType": "application/json",
+            ],
         ]
     }
 
@@ -817,6 +1132,33 @@ public actor HoloDiscMCPServer {
                 "uri": uri,
                 "mimeType": "application/json",
                 "text": json,
+            ]]
+        case "holodisc://drive/status":
+            let payload = await handleDriveReadiness()["structuredContent"] ?? [:]
+            let json = encodeJSON(payload)
+            return [[
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": json,
+            ]]
+        case "holodisc://spool/status":
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let text: String
+            if let snapshot = latestSpoolSnapshot, let data = try? encoder.encode(snapshot) {
+                text = String(decoding: data, as: UTF8.self)
+            } else {
+                text = encodeJSON([
+                    "online": false,
+                    "mediaReady": latestDriveReadiness?.mediaReady ?? false,
+                    "busy": false,
+                    "pendingJobs": 0,
+                ])
+            }
+            return [[
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
             ]]
         default:
             throw NSError(domain: "HoloDiscMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "Resource not found: \(uri)"])
@@ -951,6 +1293,34 @@ public actor HoloDiscMCPServer {
                 "message": message,
             ],
         ]
+    }
+
+    private static func sanitizedWishboxText(_ raw: String, fallback: String, maxLength: Int) -> String {
+        let stripped = String(raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && !(v >= 0x7F && v <= 0x9F)
+        })
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+        return String(trimmed.prefix(maxLength))
+    }
+
+    private static func wishboxManifestSlug(_ title: String) -> String {
+        var out = ""
+        for scalar in title.unicodeScalars {
+            switch scalar {
+            case "a"..."z", "0"..."9":
+                out.unicodeScalars.append(scalar)
+            case "A"..."Z":
+                out.unicodeScalars.append(Unicode.Scalar(UInt8(scalar.value) + 32))
+            default:
+                if !out.isEmpty, !out.hasSuffix("-") {
+                    out.append("-")
+                }
+            }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out.isEmpty ? "gift" : out
     }
 
     private func encodeJSON(_ object: Any) -> String {

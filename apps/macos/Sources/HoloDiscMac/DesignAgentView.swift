@@ -1183,6 +1183,8 @@ private struct ReviewCouncilPopover: View {
     @Bindable var model: StudioModel
     let dismiss: () -> Void
 
+    @State private var showFullParallax = false
+
     var body: some View {
         let review = model.review
         let subs = model.subscriptions
@@ -1208,6 +1210,13 @@ private struct ReviewCouncilPopover: View {
                 .buttonStyle(.plain)
                 .disabled(subs.refreshing)
                 .accessibilityLabel("Refresh agent status")
+            }
+            if let report = model.field.parallax {
+                Button("Full parallax preview") { showFullParallax = true }
+                    .sheet(isPresented: $showFullParallax) { FullParallaxPreview(project: model.project) }
+                Text(report.summary)
+                    .foregroundStyle(report.warning ? Theme.warn : Theme.ok)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             FlowLayout(spacing: 6, lineSpacing: 6) {

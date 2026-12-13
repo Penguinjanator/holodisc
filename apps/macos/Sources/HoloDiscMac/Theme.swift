@@ -727,11 +727,24 @@ struct NativeBanner: View {
     }
 }
 
+/// Tactile press-scale button style (`0.97` on press, `easeOut` 140 ms, disabled under Reduce Motion).
+struct TactilePressButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.97
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
 /// Collapsed-by-default native disclosure with trailing chevron and full-row clickable hit target.
 struct QuietDisclosure<Content: View>: View {
     let title: String
     @State private var expanded: Bool
     @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewBuilder var content: Content
 
     init(_ title: String, initiallyExpanded: Bool = false, @ViewBuilder content: () -> Content) {
@@ -743,8 +756,12 @@ struct QuietDisclosure<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
+                if reduceMotion {
                     expanded.toggle()
+                } else {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        expanded.toggle()
+                    }
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -758,7 +775,7 @@ struct QuietDisclosure<Content: View>: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(expanded ? Theme.accent : .secondary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .animation(.easeInOut(duration: 0.18), value: expanded)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: expanded)
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
@@ -769,7 +786,7 @@ struct QuietDisclosure<Content: View>: View {
                 )
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
             .onHover { hovered = $0 }
             .accessibilityLabel(title)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
@@ -859,7 +876,7 @@ struct ChipButton: View {
             )
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

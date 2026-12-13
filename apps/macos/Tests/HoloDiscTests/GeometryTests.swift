@@ -133,6 +133,29 @@ struct ImportTests {
         return data as Data
     }
 
+    @Test func onlyPDFDataReachesThePDFParser() throws {
+        // Inline SVG, PNG and empty data never go to CGPDFDocument (x86_64 CoreGraphics can
+        // crash on them); real PDF data still rasterises through the PDF path.
+        #expect(!DesignReliefImporter.looksLikePDF(Data()))
+        #expect(!DesignReliefImporter.looksLikePDF(Data(#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.utf8)))
+        #expect(!DesignReliefImporter.looksLikePDF(Self.encode(Self.syntheticImage(), .png)))
+        #expect(!DesignReliefImporter.looksLikePDF(Data(repeating: 0x20, count: 1024) + Data("%PDF-1.7".utf8)))
+
+        let pdf = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 96, height: 64)
+        let consumer = try #require(CGDataConsumer(data: pdf as CFMutableData))
+        let ctx = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+        ctx.beginPDFPage(nil)
+        ctx.draw(Self.syntheticImage(), in: box)
+        ctx.endPDFPage()
+        ctx.closePDF()
+        let data = pdf as Data
+        #expect(DesignReliefImporter.looksLikePDF(data))
+        let bitmap = try DesignReliefImporter.loadBitmap(data: data, maxDimension: 96)
+        #expect(bitmap.width == 96 && bitmap.height == 64)
+        #expect(bitmap.luminance[32 * bitmap.width + 26] < 40, "ring ink is dark")
+    }
+
     @Test(arguments: [UTType.png, UTType.tiff])
     func reliefFromEncodedImage(type: UTType) throws {
         let data = Self.encode(Self.syntheticImage(), type)

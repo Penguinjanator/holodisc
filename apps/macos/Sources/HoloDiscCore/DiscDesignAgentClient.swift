@@ -224,6 +224,7 @@ public enum DiscDesignAgentPrompt {
     - Polar angleDeg: CCW from +X (90 = 12 o'clock top, 270 = 6 o'clock bottom, 0 = 3 o'clock right, 180 = 9 o'clock left).
     - 3-D Depth & Orientation: zOffsetMm (-35..+25 mm, positive pops forward in front of disc, negative recedes into depth; keep shallow -4..+5 mm for razor-sharp white-light stereo faces/text), depthScale (0.05..4.5), yaw3DDeg / pitch3DDeg / roll3DDeg (-180..180).
     - Spectral Color & Dual-State Reveals (for stereoParallax3D):
+      - Default new 3D artwork to continuousFullBand8, neutral tint, mask 255. Prefer solid geometry with visible side walls and overlapping depth planes. Keep logos flat-faced without decorative bevels. Leave depthScale unset for automatic fitting. Preserve explicit user choices.
       - spectralTint: "neutral" (silver-white hero), "crimson", "warmGold", "emerald", "electricBlue", "prismSolar", "prismNebula", "prismSpectrum", "prismMotion".
       - stereoViewMask (0..255 or hex "0xFF"): 255 ("0xFF") = always visible; 3 ("0x03") = State A warm gold/orange/crimson views 0–1; 192 ("0xC0") = State B cool violet/blue/cyan views 6–7 (leaves a clean 4-view guard band with zero crosstalk!).
       - carrierPeriodUm (0.50–1.40 µm) shifts static diffraction color: ~0.65 violet/blue, ~0.90 cyan/emerald, ~1.02 gold/lime, ~1.19 full rainbow.
@@ -280,7 +281,7 @@ public enum DiscDesignAgentPrompt {
     13. arrangeRing:
         layerNames (optional), radiusMm, startAngleDeg, scale.
     14. applyTemplate:
-        template ("vinylTitleDisc" | "celestialMandala" | "animatedTiltEmblem" | "rotating3DDepth" | "trueStereoV2").
+        template ("moonlitCat" | "cyberValkyrie" | "celestialDragon" | "twinKoi" | "animatedTiltEmblem" | "merkabaMandala" | "metatronCube" | "celestialMandala" | "rotating3DDepth").
 
     ## Symmetry Modes
     "none", "mirrorX" (L↔R), "mirrorY" (T↕B), "quad" (4-way), "radial" (repeatCount 2..12), "kaleidoscope" (repeatCount 2..8 folds).

@@ -197,6 +197,13 @@ struct SidebarView: View {
                         .foregroundStyle(selectedCount > 1 ? Theme.accent : Theme.textFaint)
                 }
                 Spacer()
+                if model.canGroupSelection {
+                    Button("Group") { model.groupSelection() }
+                        .controlSize(.small)
+                } else if let group = model.selectedGroup {
+                    Button("Ungroup") { model.ungroup(group.id) }
+                        .controlSize(.small)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.top, 14)
@@ -280,6 +287,7 @@ struct SidebarView: View {
                                     model.selectLayer(layer.id, modifiers: modifiers)
                                     if model.mode != .design { model.mode = .design }
                                 },
+                                onSelectGroup: { model.selectGroup($0) },
                                 onToggleVisibility: { model.toggleVisibility(layer.id) },
                                 onBeginRename: { beginRename(layer) },
                                 onCommitRename: { commitRename(layer.id) },
@@ -502,6 +510,7 @@ private struct SidebarLayerRow: View {
     var renameFocused: FocusState<Bool>.Binding
 
     let onSelect: (SelectionModifiers) -> Void
+    let onSelectGroup: (UUID) -> Void
     let onToggleVisibility: () -> Void
     let onBeginRename: () -> Void
     let onCommitRename: () -> Void
@@ -558,6 +567,18 @@ private struct SidebarLayerRow: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
+                if let group = layer.group {
+                    Button { onSelectGroup(group.id) } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: "square.stack.3d.up")
+                            if group.repeatCount > 1 { Text("×\(group.repeatCount)") }
+                        }
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .help("Group")
+                }
                 if isCover {
                     Text("Full")
                         .font(.system(size: 10, weight: .medium))
@@ -778,47 +799,51 @@ private struct SidebarFooterButton: View {
 
 private struct StarterLooksPopover: View {
     let onPick: (StarterTemplate) -> Void
+    @State private var thumbnails = ProjectThumbnailStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Templates")
+            Text("Starter Templates")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 6)
                 .padding(.top, 2)
 
             ScrollView {
-                VStack(spacing: 3) {
-                    ForEach(StarterTemplate.allCases) { template in
-                        StarterLookRow(template: template) {
+                VStack(spacing: 4) {
+                    ForEach(StarterTemplate.galleryCases) { template in
+                        StarterLookRow(template: template, thumbnail: thumbnails.thumbnail(for: template)) {
                             onPick(template)
                         }
                     }
                 }
             }
-            .frame(maxHeight: 410)
+            .frame(maxHeight: 460)
         }
         .padding(10)
-        .frame(width: 288)
+        .frame(width: 308)
+        .onAppear {
+            thumbnails.prefetchTemplates()
+        }
     }
 }
 
 private struct StarterLookRow: View {
     let template: StarterTemplate
+    let thumbnail: NSImage?
     let action: () -> Void
     @State private var hovered = false
 
     private var accentTint: Color {
         switch template {
-        case .sacredPlatonic: .indigo
-        case .saturnVoyager: .orange
-        case .prismKaleidoscope: .pink
-        case .celestialMandala: .cyan
-        case .cyberPrismGrid: .teal
-        case .starlightMixtape: .purple
-        case .solarEclipse: .yellow
-        case .vinylTitleDisc: .blue
-        case .animatedTiltEmblem: .mint
+        case .moonlitCat: .purple
+        case .cyberValkyrie: .blue
+        case .celestialDragon: .green
+        case .twinKoi: .yellow
+        case .animatedTiltEmblem: .orange
+        case .merkabaMandala: .mint
+        case .metatronCube: .cyan
+        case .celestialMandala: .teal
         case .rotating3DDepth: .cyan
         case .trueStereoV2: .indigo
         }
@@ -828,17 +853,29 @@ private struct StarterLookRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(accentTint.opacity(hovered ? 0.24 : 0.14))
-                    Image(systemName: template.symbol)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(accentTint)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black.opacity(0.86))
+                    if let thumbnail {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .padding(2)
+                    } else {
+                        Image(systemName: template.symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(accentTint)
+                    }
                 }
-                .frame(width: 28, height: 28)
+                .frame(width: 36, height: 36)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(hovered ? accentTint.opacity(0.55) : Theme.hairline, lineWidth: 0.75)
+                )
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(template.label)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(template.subtitle)
@@ -849,10 +886,10 @@ private struct StarterLookRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            .frame(height: 36)
+            .frame(height: 44)
             .padding(.vertical, 2)
             .padding(.horizontal, 6)
-            .background(hovered ? Theme.surfaceSubtle : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(hovered ? Theme.surfaceSubtle : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -21,10 +21,14 @@ final class AppInstallCoordinator {
     /// True when the running app bundle is outside `/Applications` and `~/Applications`
     /// and is a real user-facing `.app` (not a local dev build or QA harness).
     var isOutsideApplications: Bool {
+        #if HOLODISC_NIGHTLY
+        false
+        #else
         Self.needsInstallPrompt(
             bundleURL: Bundle.main.bundleURL,
             environment: ProcessInfo.processInfo.environment
         )
+        #endif
     }
 
     var isLaunchedFromDiskImage: Bool {
@@ -76,6 +80,7 @@ final class AppInstallCoordinator {
     /// terminates any previously running instance, exits this temporary instance,
     /// launches the installed copy as the sole instance, and detaches the DMG.
     func installAndOpen() {
+        #if !HOLODISC_NIGHTLY
         guard !isInstalling else { return }
         isInstalling = true
         errorMessage = nil
@@ -154,6 +159,7 @@ final class AppInstallCoordinator {
                 errorMessage = error.localizedDescription
             }
         }
+        #endif
     }
 
     nonisolated static func relaunchHandoffArguments(

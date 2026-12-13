@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "title": "Windows logo",
+  "discFormat": "bdr25",
+  "mediaPreset": "cmcmagBA5",
+  "renderStyle": "stereoParallax3D",
+  "discSpan": "full",
+  "lightElevationDeg": 35,
+  "lightAzimuthDeg": 225,
+  "stereoViewPreset": "continuousFullBand8",
+  "stereoProjectionMode": {
+    "uprightTopArc": {}
+  },
+  "views": 8,
+  "trimUnusedOuterMargin": false,
+  "spiralShearTrimDeg": 0,
+  "layers": [
+    {
+      "id": "6ddac205-8ffc-5552-a4ea-5253664a707d",
+      "name": "Windows logo",
+      "kind": "model3D",
+      "isVisible": true,
+      "mesh": "assets/6ddac205-8ffc-5552-a4ea-5253664a707d.hdm1",
+      "fillMode": "cover",
+      "radiusMm": 41,
+      "angleDeg": 90,
+      "scale": 10,
+      "rotationDeg": 0,
+      "yaw3DDeg": 0,
+      "pitch3DDeg": 0,
+      "roll3DDeg": 0,
+      "curveAroundDisc": false,
+      "curveStrength": 0,
+      "depthScale": 1,
+      "zOffsetMm": 0,
+      "carrierPeriodUm": 1.19,
+      "spectralTint": "neutral",
+      "stereoViewMask": 255,
+      "symmetryMode": "none",
+      "repeatCount": 1,
+      "symmetrySpacing": 1,
+      "coverZoom": 0.6724137931034483,
+      "coverOffsetXMm": 0,
+      "coverOffsetYMm": 0
+    }
+  ]
+}

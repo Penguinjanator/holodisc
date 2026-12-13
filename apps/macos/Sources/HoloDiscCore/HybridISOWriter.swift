@@ -347,7 +347,7 @@ public struct HybridISOPlan: Sendable {
     public var mediaEndLBA: Int?
     public var files: [FileEntry]
     public var radialMap: DiscRadialMap
-    /// True when Smart Outer-Ring Trim preserves exact 1:1 physical coordinates (`rDesign == rPhys`).
+    /// True when the encoder uses 1:1 physical coordinates (`rDesign == rPhys`).
     public var usesDirectPhysicalRadius: Bool = false
     public var discFormat: DiscFormat = .bdr25
     public var psnStart: Int { discFormat.firstLayer0PSN }
@@ -377,14 +377,17 @@ public struct ISOCluster: Sendable, Hashable {
 }
 
 public struct HybridISOWriter: Sendable {
+    public var calibrationKey: DriveCalibrationKey?
     public let plan: HybridISOPlan
     public let project: DiscProject
     public let field: HologramField
     public let createdAt: Date
+    let cdCalibration: CD.Calibration
     /// Pre-built metadata sectors keyed by LBA.
     let metadata: [Int: [UInt8]]
 
-    public init(project: DiscProject, field: HologramField, createdAt: Date = Date()) throws {
+    public init(project: DiscProject, field: HologramField, createdAt: Date = Date(),
+                cdCalibration: CD.Calibration = CD.nominalCalibration) throws {
         for media in project.mediaFiles {
             guard media.url.isFileURL else {
                 throw HybridISOError.invalidMediaFile("“\(media.discPath)” must be a local file URL")
@@ -399,9 +402,13 @@ public struct HybridISOWriter: Sendable {
         self.project = project
         self.field = field
         self.createdAt = createdAt
-        let directPhysical = project.trimUnusedOuterMargin && project.discSpan == .full
-        let activeOuter = directPhysical ? field.activeOuterRadiusMm() : nil
-        let total = project.discClusters(activeOuterRadiusMm: activeOuter)
+        self.cdCalibration = cdCalibration
+        let trimsOuterMargin = project.trimUnusedOuterMargin && project.discSpan == .full
+        let hasCalibrationSpoke = project.discFormat == .cdr700 && project.layers.contains {
+            $0.isVisible && $0.name == DiscProject.cdRWCalibrationSpokeTitle
+        }
+        let activeOuter = trimsOuterMargin ? field.activeOuterRadiusMm() : nil
+        let total = project.discClusters(activeOuterRadiusMm: activeOuter, cdCalibration: cdCalibration)
         guard total <= project.discFormat.clustersPerLayer else { throw HybridISOError.exceedsLayer(clusters: total) }
         let totalSectors = total * BD.sectorsPerCluster
         let hasMedia = !project.mediaFiles.isEmpty
@@ -463,8 +470,9 @@ public struct HybridISOWriter: Sendable {
             volumeId: Self.volumeIdentifier(project.title), totalClusters: total, metadataEndLBA: layout.end,
             dataStartLBA: dataStart, mediaStartLBA: mediaStart, mediaEndLBA: mediaStart.map { $0 + mediaSectors },
             files: entries,
-            radialMap: project.radialMap(metadataClusters: metadataClusters, activeOuterRadiusMm: activeOuter),
-            usesDirectPhysicalRadius: directPhysical,
+            radialMap: project.radialMap(metadataClusters: metadataClusters, activeOuterRadiusMm: activeOuter,
+                                         cdCalibration: cdCalibration),
+            usesDirectPhysicalRadius: trimsOuterMargin || hasCalibrationSpoke,
             discFormat: project.discFormat
         )
     }
@@ -1066,8 +1074,9 @@ final class PreparedFieldLUT: @unchecked Sendable {
 
         let isStereoLightField = writer.project.renderStyle == .stereoParallax3D
             && writer.project.animation.mode == .static3D
-        let useViterbiTrellis: Int32 = (isStereoLightField
-            || (field.animation?.usesContinuousTrellis == true)) ? 1 : 0
+        let isBDR = writer.project.discFormat == .bdr25
+        let useViterbiTrellis: Int32 = (isBDR && (isStereoLightField
+            || (field.animation?.usesContinuousTrellis == true))) ? 1 : 0
         let stereoCosineWarp: Int32
         let stereoSectorCount: Int32
         let stereoSectorCenterRad: Double
@@ -1084,7 +1093,7 @@ final class PreparedFieldLUT: @unchecked Sendable {
             case .sectorUpright(let count):
                 stereoCosineWarp = 1
                 stereoSectorCount = Int32(max(1, count))
-                stereoSectorCenterRad = 0.0
+                stereoSectorCenterRad = Double.pi / 2.0
             case .tangential:
                 stereoCosineWarp = 0
                 stereoSectorCount = 1
@@ -1315,7 +1324,8 @@ final class ParallelClusterPipeline: @unchecked Sendable {
     }
 
     private let writer: HybridISOWriter
-    private let lut: PreparedFieldLUT
+    private let lut: PreparedFieldLUT?
+    private let cdPlan: CDEtchingPlan?
     private let media: [MediaExtent]
     private let metadataMaxLBA: Int
     private let mediaMinLBA: Int
@@ -1351,12 +1361,18 @@ final class ParallelClusterPipeline: @unchecked Sendable {
         self.mediaMinLBA = sortedMedia.first?.start ?? Int.max
         self.mediaMaxLBA = sortedMedia.last.map { $0.start + $0.sectors - 1 } ?? -1
 
-        let spiral = BluRaySpiralGeometry(preset: writer.project.mediaPreset,
-                                          shearTrimDeg: writer.project.spiralShearTrimDeg)
-        let endBit = Double(writer.plan.totalClusters) * Double(BD.channelBitsPerRUB)
-        let covered = spiral.r0...max(spiral.r0 + 1e-9, spiral.point(atChannelBit: endBit).radiusMm)
-        self.lut = PreparedFieldLUT(writer: writer, spiral: spiral, covered: covered,
-                                    directPhysical: writer.plan.usesDirectPhysicalRadius)
+        if writer.project.discFormat == .cdr700 {
+            self.cdPlan = CDEtchingPlan(writer: writer)
+            self.lut = nil
+        } else {
+            self.cdPlan = nil
+            let spiral = BluRaySpiralGeometry(preset: writer.project.mediaPreset,
+                                              shearTrimDeg: writer.project.spiralShearTrimDeg)
+            let endBit = Double(writer.plan.totalClusters) * Double(BD.channelBitsPerRUB)
+            let covered = spiral.r0...max(spiral.r0 + 1e-9, spiral.point(atChannelBit: endBit).radiusMm)
+            self.lut = PreparedFieldLUT(writer: writer, spiral: spiral, covered: covered,
+                                        directPhysical: writer.plan.usesDirectPhysicalRadius)
+        }
 
         let cpus = max(1, ProcessInfo.processInfo.activeProcessorCount)
         self.workerCount = min(resolvedBatch, cpus)
@@ -1418,7 +1434,6 @@ final class ParallelClusterPipeline: @unchecked Sendable {
         var nextCluster = 0
         var holoMasks = [UInt32](repeating: 0xFFFF_FFFF, count: batchClusters)
         let strideChunk: Int32 = batchClusters >= 32 ? 2 : 1
-        var planCopy = lut.cPlan
 
         while nextCluster < totalClusters {
             condition.lock()
@@ -1441,66 +1456,126 @@ final class ParallelClusterPipeline: @unchecked Sendable {
                 if mask != 0xFFFF_FFFF { anyNonHolo = true }
             }
 
-            // Generate all hologram sectors in this batch in parallel across CPU cores.
-            let batchStart = UInt32(nextCluster)
-            let batchCount = Int32(count)
-            let firstPSN = UInt32(BD.firstLayer0PSN)
-            let workers = min(workerCount, count)
-            let scratchBase = scratchBuffers
-            var atomicNext = Int32(0)
-
-            struct WorkerDispatch: @unchecked Sendable {
-                let planPtr: UnsafePointer<hd_cluster_plan_t>
-                let maskPtr: UnsafePointer<UInt32>?
-                let nextPtr: UnsafeMutablePointer<Int32>
-                let scratchBase: UnsafeMutablePointer<UInt8>
-                let dstBytes: UnsafeMutablePointer<UInt8>
-                let batchStart: UInt32
-                let batchCount: Int32
-                let firstPSN: UInt32
-                let strideChunk: Int32
-            }
-
-            withUnsafePointer(to: &planCopy) { planPtr in
-                holoMasks.withUnsafeBufferPointer { maskBuf in
-                    withUnsafeMutablePointer(to: &atomicNext) { nextPtr in
-                        let ctx = WorkerDispatch(
-                            planPtr: planPtr, maskPtr: maskBuf.baseAddress, nextPtr: nextPtr,
-                            scratchBase: scratchBase, dstBytes: dstBytes,
-                            batchStart: batchStart, batchCount: batchCount, firstPSN: firstPSN,
-                            strideChunk: strideChunk
-                        )
-                        if workers <= 1 {
-                            hd_worker_process_batch(ctx.planPtr, ctx.batchStart, ctx.batchCount, ctx.firstPSN,
-                                                    ctx.maskPtr, ctx.nextPtr, ctx.strideChunk,
-                                                    ctx.scratchBase, ctx.dstBytes)
-                        } else {
-                            DispatchQueue.concurrentPerform(iterations: workers) { workerId in
-                                let workerScratch = ctx.scratchBase.advanced(by: workerId * BD.payloadBytesPerCluster)
-                                hd_worker_process_batch(ctx.planPtr, ctx.batchStart, ctx.batchCount, ctx.firstPSN,
-                                                        ctx.maskPtr, ctx.nextPtr, ctx.strideChunk,
-                                                        workerScratch, ctx.dstBytes)
-                            }
-                        }
-                    }
+            if let cdPlan {
+                for i in 0..<count {
+                    cdPlan.render(cluster: nextCluster + i, mask: holoMasks[i],
+                                  into: dstBytes.advanced(by: i * BD.payloadBytesPerCluster))
                 }
-            }
+            } else if writer.project.discFormat == .dvdr47 {
+                // Native DVD-R / DVD+R (ECMA-267) sequential 32-sector optical encoder using
+                // DVD 0.740 µm spiral pitch, 133.33 nm/T channel bits, EFMPlus carrier ladder,
+                // and exact 15-bit LFSR keystream (never BD-R LDC interleaving or 17PP trellis).
+                let dvdGeom = DVD.geometry
+                let endArcMm = Double(writer.plan.totalClusters) * dvdGeom.clusterPairLengthMm
+                let rCov0 = DVD.innerRadiusMm
+                let rCov1 = max(rCov0 + 1e-9, dvdGeom.arcLengthToRadius(endArcMm))
+                let field = writer.field
+                let rMin = field.rMinMm
+                let rMax = max(rMin + 1e-9, field.rMaxMm)
+                let rScale: Double
+                let rOffset: Double
+                if writer.plan.usesDirectPhysicalRadius {
+                    rScale = 1.0
+                    rOffset = 0.0
+                } else {
+                    rScale = (rMax - rMin) / (rCov1 - rCov0)
+                    rOffset = rMin - rCov0 * rScale
+                }
+                let rBins = field.radialBins
+                let aBins = field.angularBins
+                let rSpan = max(1e-9, rMax - rMin)
+                let shearRad = writer.project.spiralShearTrimDeg * Double.pi / 180.0
+                let ladder = DVD.carrierLadder
+                let darkByte = DVD.darkFillerByte
+                let twoPi = 2.0 * Double.pi
+                let secArcMm = dvdGeom.clusterPairLengthMm / Double(DVD.sectorsPerClusterPair)
+                let chunkBytes = 128 // 16 spatial samples per 2048-byte DVD sector
+                let chunksPerSec = DVD.bytesPerSector / chunkBytes
+                let chunkArcMm = secArcMm / Double(chunksPerSec)
+                let brightness = field.brightness
 
-            // For DVD-R / DVD+R (ECMA-267), swap BD-R 16-bit scrambler XOR for the
-            // exact 15-bit LFSR DVD keystream (`psn = 0x030000 + lba`) on hologram sectors.
-            if writer.project.discFormat == .dvdr47 {
                 for i in 0..<count {
                     let c = nextCluster + i
                     let mask = holoMasks[i]
                     if mask == 0 { continue }
-                    let firstLBA = c * BD.sectorsPerCluster
-                    let bdKey = sectorKeystream(psn: BD.firstLayer0PSN + firstLBA)
+                    let firstLBA = c * DVD.sectorsPerClusterPair
                     let clusterPtr = dstBytes.advanced(by: i * BD.payloadBytesPerCluster)
-                    for s in 0..<BD.sectorsPerCluster where ((mask >> s) & 1) != 0 {
+                    let clusterArc0 = Double(c) * dvdGeom.clusterPairLengthMm
+                    for s in 0..<DVD.sectorsPerClusterPair where ((mask >> s) & 1) != 0 {
                         let dvdKey = dvdSectorKeystream(psn: DVD.firstLayer0PSN + firstLBA + s)
-                        let secPtr = clusterPtr.advanced(by: s * BD.bytesPerSector)
-                        for o in 0..<BD.bytesPerSector {
-                            secPtr[o] ^= bdKey[o] ^ dvdKey[o]
+                        let secPtr = clusterPtr.advanced(by: s * DVD.bytesPerSector)
+                        let secArc0 = clusterArc0 + Double(s) * secArcMm
+                        for ch in 0..<chunksPerSec {
+                            let arcMm = secArc0 + (Double(ch) + 0.5) * chunkArcMm
+                            let rPhys = dvdGeom.arcLengthToRadius(arcMm)
+                            let rDesign = rPhys * rScale + rOffset
+                            let chosen: UInt8
+                            if rDesign < rMin || rDesign > rMax {
+                                chosen = darkByte
+                            } else {
+                                let ri = min(rBins - 1, max(0, Int(((rDesign - rMin) / rSpan) * Double(rBins))))
+                                let frac = (rDesign - rMin) / rSpan
+                                let rawTheta = (rPhys - dvdGeom.r0) / dvdGeom.b
+                                var th = (rawTheta + shearRad * frac).truncatingRemainder(dividingBy: twoPi)
+                                if th < 0 { th += twoPi }
+                                let ai = min(aBins - 1, max(0, Int((th / twoPi) * Double(aBins))))
+                                let b = Double(brightness[ri * aBins + ai])
+                                if b < 0.05 {
+                                    chosen = darkByte
+                                } else {
+                                    let idx = min(ladder.count - 1, max(1, Int((b * Double(ladder.count - 1)).rounded())))
+                                    chosen = ladder[idx]
+                                }
+                            }
+                            let base = ch * chunkBytes
+                            for o in 0..<chunkBytes {
+                                secPtr[base + o] = chosen ^ dvdKey[base + o]
+                            }
+                        }
+                    }
+                }
+            } else if var planCopy = lut?.cPlan {
+                // Generate all BD-R hologram sectors in this batch in parallel across CPU cores.
+                let batchStart = UInt32(nextCluster)
+                let batchCount = Int32(count)
+                let firstPSN = UInt32(BD.firstLayer0PSN)
+                let workers = min(workerCount, count)
+                let scratchBase = scratchBuffers
+                var atomicNext = Int32(0)
+
+                struct WorkerDispatch: @unchecked Sendable {
+                    let planPtr: UnsafePointer<hd_cluster_plan_t>
+                    let maskPtr: UnsafePointer<UInt32>?
+                    let nextPtr: UnsafeMutablePointer<Int32>
+                    let scratchBase: UnsafeMutablePointer<UInt8>
+                    let dstBytes: UnsafeMutablePointer<UInt8>
+                    let batchStart: UInt32
+                    let batchCount: Int32
+                    let firstPSN: UInt32
+                    let strideChunk: Int32
+                }
+
+                withUnsafePointer(to: &planCopy) { planPtr in
+                    holoMasks.withUnsafeBufferPointer { maskBuf in
+                        withUnsafeMutablePointer(to: &atomicNext) { nextPtr in
+                            let ctx = WorkerDispatch(
+                                planPtr: planPtr, maskPtr: maskBuf.baseAddress, nextPtr: nextPtr,
+                                scratchBase: scratchBase, dstBytes: dstBytes,
+                                batchStart: batchStart, batchCount: batchCount, firstPSN: firstPSN,
+                                strideChunk: strideChunk
+                            )
+                            if workers <= 1 {
+                                hd_worker_process_batch(ctx.planPtr, ctx.batchStart, ctx.batchCount, ctx.firstPSN,
+                                                        ctx.maskPtr, ctx.nextPtr, ctx.strideChunk,
+                                                        ctx.scratchBase, ctx.dstBytes)
+                            } else {
+                                DispatchQueue.concurrentPerform(iterations: workers) { workerId in
+                                    let workerScratch = ctx.scratchBase.advanced(by: workerId * BD.payloadBytesPerCluster)
+                                    hd_worker_process_batch(ctx.planPtr, ctx.batchStart, ctx.batchCount, ctx.firstPSN,
+                                                            ctx.maskPtr, ctx.nextPtr, ctx.strideChunk,
+                                                            workerScratch, ctx.dstBytes)
+                                }
+                            }
                         }
                     }
                 }
@@ -1731,7 +1806,14 @@ public final class ClusterStream {
         }
 
         var out = [UInt8](repeating: 0, count: BD.payloadBytesPerCluster)
-        if anyHolo {
+        if anyHolo && writer.project.discFormat == .cdr700 {
+            let mask = isHolo.enumerated().reduce(UInt32(0)) { result, entry in
+                entry.element ? result | (1 << UInt32(entry.offset)) : result
+            }
+            out.withUnsafeMutableBufferPointer {
+                CDEtchingPlan(writer: writer).render(cluster: c, mask: mask, into: $0.baseAddress!)
+            }
+        } else if anyHolo {
             var plain = [UInt8](repeating: filler, count: BD.payloadBytesPerCluster)
             let twoPi = 2 * Double.pi
             let angularBins = field.angularBins

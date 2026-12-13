@@ -4,7 +4,7 @@
  * and EFMPlus optical contrast / diffraction carrier ladder.
  */
 
-export type DiscFormat = "bdr" | "dvdr";
+export type DiscFormat = "bdr" | "dvdr" | "cdr700";
 
 export const DVD_INNER_RADIUS_MM = 24.0;
 export const DVD_OUTER_RADIUS_MM = 58.0;

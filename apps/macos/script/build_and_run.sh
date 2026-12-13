@@ -1,27 +1,90 @@
 #!/usr/bin/env bash
 # Build, bundle, sign, and optionally install / verify HoloDisc.app.
-#   ./script/build_and_run.sh [--build-only|--install|--verify] [--debug|--release] [--swiftpm]
+#   ./script/build_and_run.sh [--build-only|--install|--verify] [--debug|--release] [--swiftpm] [--nightly]
+#                             [--arch universal|arm64|x86_64]
+#
+# Architectures: --release defaults to a Universal binary (arm64 + x86_64) and --debug to the
+# native architecture ($(uname -m)). Override with --arch, or HOLODISC_ARCHS="arm64 x86_64".
 set -euo pipefail
 
 MODE="run"
 CONFIG="release"
+NIGHTLY=0
 FORCE_SWIFTPM=0
-for arg in "$@"; do
-  case "$arg" in
-    --build-only|--install|--verify) MODE="${arg#--}" ;;
+ARCH_SPEC="${HOLODISC_ARCHS:-}"
+usage() {
+  echo "Usage: $0 [--build-only|--install|--verify] [--debug|--release] [--swiftpm] [--nightly] [--arch universal|arm64|x86_64]" >&2
+  exit 2
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --build-only|--install|--verify) MODE="${1#--}" ;;
     --debug) CONFIG="debug" ;;
     --release) CONFIG="release" ;;
     --swiftpm) FORCE_SWIFTPM=1 ;;
-    *) echo "Usage: $0 [--build-only|--install|--verify] [--debug|--release] [--swiftpm]" >&2; exit 2 ;;
+    --nightly) NIGHTLY=1; FORCE_SWIFTPM=1 ;;
+    --arch) [ "$#" -ge 2 ] || usage; ARCH_SPEC="$2"; shift ;;
+    --arch=*) ARCH_SPEC="${1#--arch=}" ;;
+    *) usage ;;
+  esac
+  shift
+done
+
+if [ "$NIGHTLY" = 1 ] && [ "$MODE" != build-only ]; then
+  echo "Use --nightly with --build-only. Nightly is a separate portable app." >&2
+  exit 2
+fi
+
+# Resolve the requested architectures into a canonical, sorted list ("arm64 x86_64").
+if [ -z "$ARCH_SPEC" ]; then
+  if [ "$CONFIG" = "release" ]; then ARCH_SPEC="universal"; else ARCH_SPEC="$(uname -m)"; fi
+fi
+WANT_ARM64=0
+WANT_X86_64=0
+for a in ${ARCH_SPEC//,/ }; do
+  case "$a" in
+    universal) WANT_ARM64=1; WANT_X86_64=1 ;;
+    arm64) WANT_ARM64=1 ;;
+    x86_64) WANT_X86_64=1 ;;
+    *) echo "✗ Unsupported architecture '$a' (use universal, arm64 or x86_64)" >&2; exit 2 ;;
   esac
 done
+TARGET_ARCHS=()
+[ "$WANT_ARM64" -eq 1 ] && TARGET_ARCHS+=(arm64)
+[ "$WANT_X86_64" -eq 1 ] && TARGET_ARCHS+=(x86_64)
+[ "${#TARGET_ARCHS[@]}" -gt 0 ] || usage
+SWIFTPM_ARCH_ARGS=()
+for a in "${TARGET_ARCHS[@]}"; do SWIFTPM_ARCH_ARGS+=(--arch "$a"); done
+echo "▸ architectures: ${TARGET_ARCHS[*]}"
+
+# Fail unless every architecture in TARGET_ARCHS (or the explicit list after the path) is present.
+assert_archs() {
+  local binary="$1"; shift
+  local expected=("$@")
+  [ "${#expected[@]}" -gt 0 ] || expected=("${TARGET_ARCHS[@]}")
+  local found
+  found="$(lipo -archs "$binary" 2>/dev/null || true)"
+  for a in "${expected[@]}"; do
+    if [[ " $found " != *" $a "* ]]; then
+      echo "✗ $binary has architectures '$found'; expected ${expected[*]}" >&2
+      exit 1
+    fi
+  done
+  echo "✓ $(basename "$binary"): $found"
+}
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/HoloDisc.app"
 APP_BINARY="$APP_BUNDLE/Contents/MacOS/HoloDisc"
 BUNDLE_ID="org.holodisc.studio"
-HOLODISC_VERSION="${HOLODISC_VERSION:-2.1.0}"
+if [ "$NIGHTLY" = 1 ]; then
+  BUNDLE_ID="org.holodisc.studio.nightly"
+  APP_BUNDLE="$DIST_DIR/HoloDisc Nightly.app"
+  APP_BINARY="$APP_BUNDLE/Contents/MacOS/HoloDisc Nightly"
+  SWIFTPM_ARCH_ARGS+=(--scratch-path "$ROOT_DIR/.build/nightly" -Xswiftc -DHOLODISC_NIGHTLY)
+fi
+HOLODISC_VERSION="${HOLODISC_VERSION:-2.2.0}"
 WORK_DIR="$(mktemp -d /tmp/holodisc-mac-build.XXXXXX)"
 cleanup() { rm -rf "$WORK_DIR"; }
 trap cleanup EXIT
@@ -104,7 +167,9 @@ if [ "$USE_XCODE" -eq 1 ]; then
   fi
 
   mkdir -p "$DIST_DIR" "$DERIVED_DIR"
-  ARCH_VALUE="$(uname -m)"
+  # The Live Activity extension sets EXCLUDED_ARCHS = x86_64 in project.yml: it targets
+  # macOS 27.3, which runs only on Apple silicon. The app and holodisc-mcp stay Universal.
+  XCODE_ARCH_ARGS=(ARCHS="${TARGET_ARCHS[*]}" ONLY_ACTIVE_ARCH=NO)
 
   if [[ "$SIGN_ID" == "Developer ID Application:"* ]]; then
     echo "▸ xcodebuild archive + export ($SIGN_ID, team $TEAM_ID, sdk $SDK_VERSION)"
@@ -220,7 +285,7 @@ PLIST
       ${ASC_AUTH_ARGS[@]+"${ASC_AUTH_ARGS[@]}"} \
       DEVELOPMENT_TEAM="$TEAM_ID" \
       MARKETING_VERSION="$HOLODISC_VERSION" \
-      ARCHS="$ARCH_VALUE"
+      "${XCODE_ARCH_ARGS[@]}"
 
     xcodebuild \
       -exportArchive \
@@ -241,7 +306,7 @@ PLIST
       ${ASC_AUTH_ARGS[@]+"${ASC_AUTH_ARGS[@]}"} \
       DEVELOPMENT_TEAM="$TEAM_ID" \
       MARKETING_VERSION="$HOLODISC_VERSION" \
-      ARCHS="$ARCH_VALUE" \
+      "${XCODE_ARCH_ARGS[@]}" \
       build
 
     BUILT_APP="$DERIVED_DIR/Build/Products/$XCODE_CONFIG/HoloDisc.app"
@@ -256,17 +321,28 @@ PLIST
   rm -rf "$APP_BUNDLE"
   ditto "$BUILT_APP" "$APP_BUNDLE"
   codesign --verify --deep --strict "$APP_BUNDLE"
+  assert_archs "$APP_BINARY"
+  assert_archs "$APP_BUNDLE/Contents/MacOS/holodisc-mcp"
+  LIVE_ACTIVITY_BINARY="$APP_BUNDLE/Contents/PlugIns/HoloDiscLiveActivity.appex/Contents/MacOS/HoloDiscLiveActivity"
+  if [ -f "$LIVE_ACTIVITY_BINARY" ] && [ "$WANT_ARM64" -eq 1 ]; then
+    assert_archs "$LIVE_ACTIVITY_BINARY" arm64
+  fi
   echo "✓ $APP_BUNDLE (Xcode, team $TEAM_ID)"
 else
-  echo "▸ swift build -c $CONFIG"
-  swift build --package-path "$ROOT_DIR" -c "$CONFIG" --product HoloDiscMac
-  swift build --package-path "$ROOT_DIR" -c "$CONFIG" --product HoloDiscLiveActivity
-  swift build --package-path "$ROOT_DIR" -c "$CONFIG" --product holodisc-mcp
-  BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$CONFIG" --show-bin-path)"
+  echo "▸ swift build -c $CONFIG ${SWIFTPM_ARCH_ARGS[*]}"
+  swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product HoloDiscMac
+  swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product HoloDiscLiveActivity
+  swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product holodisc-mcp
+  BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --show-bin-path)"
+  assert_archs "$BIN_DIR/HoloDiscMac"
+  assert_archs "$BIN_DIR/HoloDiscLiveActivity"
+  assert_archs "$BIN_DIR/holodisc-mcp"
 
-  quit_running
+  if [ "$NIGHTLY" = 0 ]; then quit_running; fi
   rm -rf "$APP_BUNDLE"
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/PlugIns"
+  cp "$ROOT_DIR/Sources/HoloDiscCore/Resources/DrivePhoto.js" "$APP_BUNDLE/Contents/Resources/"
+  cp -R "$ROOT_DIR/Sources/HoloDiscCore/Resources/StarterMeshes" "$APP_BUNDLE/Contents/Resources/"
   cp "$BIN_DIR/HoloDiscMac" "$APP_BINARY"
   chmod +x "$APP_BINARY"
   MCP_BINARY="$APP_BUNDLE/Contents/MacOS/holodisc-mcp"
@@ -297,7 +373,7 @@ with open(sys.argv[1], "wb") as f:
         "CFBundlePackageType": "XPC!",
         "CFBundleShortVersionString": sys.argv[3],
         "CFBundleSupportedPlatforms": ["MacOSX"],
-        "CFBundleVersion": "2",
+        "CFBundleVersion": "3",
         "LSMinimumSystemVersion": "14.0",
         "NSExtension": {
             "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
@@ -366,7 +442,7 @@ info = {
     "CFBundleIconName": "HoloDisc",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": sys.argv[3],
-    "CFBundleVersion": "2",
+    "CFBundleVersion": "3",
     "LSMinimumSystemVersion": "14.0",
     "LSApplicationCategoryType": "public.app-category.graphics-design",
     "NSPrincipalClass": "NSApplication",
@@ -394,6 +470,11 @@ info = {
          "UTTypeTagSpecification": {"public.filename-extension": ["holodisc"]}},
     ],
 }
+if sys.argv[2] == "org.holodisc.studio.nightly":
+    for key in ("CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"):
+        info[key] = "HoloDisc Nightly"
+    for key in ("CFBundleURLTypes", "CFBundleDocumentTypes", "UTExportedTypeDeclarations"):
+        info.pop(key, None)
 if sys.argv[4] == "1":
     info["NSMicrophoneUsageDescription"] = (
         "HoloDisc uses the microphone only when you record an optional voice memo in Send Feedback."

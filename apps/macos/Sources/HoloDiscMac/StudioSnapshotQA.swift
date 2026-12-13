@@ -12,11 +12,32 @@ import SwiftUI
 enum StudioSnapshotQA {
     static func runIfRequested() {
         let args = CommandLine.arguments
+        if let tIdx = args.firstIndex(of: "--render-templates"), tIdx + 1 < args.count {
+            let outDir = URL(fileURLWithPath: args[tIdx + 1], isDirectory: true)
+            Task { @MainActor in
+                await renderTemplateGallery(outputDir: outDir)
+                exit(0)
+            }
+            return
+        }
         guard let idx = args.firstIndex(of: "--snapshot-qa"), idx + 1 < args.count else { return }
         let outDir = URL(fileURLWithPath: args[idx + 1], isDirectory: true)
         Task { @MainActor in
             await execute(outputDir: outDir)
             exit(0)
+        }
+    }
+
+    private static func renderTemplateGallery(outputDir: URL) async {
+        try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        for (idx, template) in StarterTemplate.galleryCases.enumerated() {
+            if let cg = ProjectThumbnailStore.renderTemplateCGImage(template) {
+                let rep = NSBitmapImageRep(cgImage: cg)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    let prefix = String(format: "%02d", idx + 1)
+                    try? png.write(to: outputDir.appending(path: "\(prefix)-\(template.rawValue).png"), options: .atomic)
+                }
+            }
         }
     }
 
@@ -53,11 +74,15 @@ enum StudioSnapshotQA {
         model.refreshSavedProjects()
         try? await Task.sleep(for: .milliseconds(150))
         ProjectThumbnailStore.shared.prefetch(model.savedProjects)
-        for _ in 0..<40 {
-            let ready = model.savedProjects.allSatisfy {
+        ProjectThumbnailStore.shared.prefetchTemplates()
+        for _ in 0..<80 {
+            let savedReady = model.savedProjects.allSatisfy {
                 ProjectThumbnailStore.shared.images[ProjectThumbnailStore.cacheKey(for: $0)] != nil
             }
-            if ready { break }
+            let tplReady = StarterTemplate.galleryCases.allSatisfy {
+                ProjectThumbnailStore.shared.images[ProjectThumbnailStore.cacheKey(for: $0)] != nil
+            }
+            if savedReady && tplReady { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
         try? await Task.sleep(for: .milliseconds(250))
@@ -67,6 +92,7 @@ enum StudioSnapshotQA {
         model.showHome = false
         model.showOnboardingSheet = false
         model.mode = .design
+        model.showInspector = true
         model.inspectorTab = .inspector
         model.setRenderStyle(.stereoParallax3D)
         model.selection = nil

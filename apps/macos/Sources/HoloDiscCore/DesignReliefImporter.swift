@@ -133,14 +133,22 @@ public enum DesignReliefImporter {
            let image = thumbnail(source, maxDimension: maxDimension) {
             return rasterize(image, maxDimension: maxDimension)
         }
-        if let provider = CGDataProvider(data: data as CFData), let doc = CGPDFDocument(provider),
-           let page = doc.page(at: 1) {
+        if looksLikePDF(data), let provider = CGDataProvider(data: data as CFData),
+           let doc = CGPDFDocument(provider), let page = doc.page(at: 1) {
             return rasterizePDF(page, maxDimension: maxDimension)
         }
         if let image = NSImage(data: data), let cg = cgImage(from: image, maxDimension: maxDimension) {
             return rasterize(cg, maxDimension: maxDimension)
         }
         throw DesignImportError.unreadable("data")
+    }
+
+    /// A PDF carries its `%PDF-` header within the first 1024 bytes (ISO 32000-1 §7.5.2).
+    /// Only such data goes to CGPDFDocument: the x86_64 CoreGraphics parser can crash on
+    /// non-PDF input (for example inline SVG) instead of returning nil.
+    static func looksLikePDF(_ data: Data) -> Bool {
+        let head = data.prefix(1024)
+        return head.range(of: Data("%PDF-".utf8)) != nil
     }
 
     private static func thumbnail(_ source: CGImageSource, maxDimension: Int) -> CGImage? {

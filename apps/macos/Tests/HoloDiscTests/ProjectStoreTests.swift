@@ -334,6 +334,55 @@ private func writeFailure(sourceLocation: SourceLocation = #_sourceLocation, _ b
 
 @Suite("ProjectStore: a saved project comes back exactly")
 struct ProjectStoreRoundTripTests {
+    @Test func groupArrayPreservesLocalSymmetryAndRoundTrips() throws {
+        let scratch = try StoreScratch("group-array")
+        defer { scratch.remove() }
+        let first = DiscLayer(name: "Pair", content: .model3D(Sample.quad),
+                              radiusMm: 35, angleDeg: 20, rotationDeg: 12, symmetryMode: .mirrorX)
+        let second = DiscLayer(name: "Accent", content: .model3D(Sample.quad),
+                               radiusMm: 44, angleDeg: 32, rotationDeg: -5)
+        let cover = DiscLayer(name: "Background", content: .model3D(Sample.quad), fillMode: .cover)
+        let original = DiscProject(layers: [first, second, cover])
+        var project = original
+        let single = project.groupLayers([first.id])
+        let withCover = project.groupLayers([first.id, cover.id])
+        #expect(!single && !withCover)
+        #expect(project == original)
+        let grouped = project.groupLayers([first.id, second.id])
+        #expect(grouped)
+        let id = try #require(project.layers[0].group?.id)
+        let before = MultiviewProjector.PlacedMeshIdentity(project.layers[0])
+        project.updateGroup(id, repeatCount: 4, spacing: 0.5)
+        let pair = project.layers[0]
+        let accent = project.layers[1]
+        #expect(pair.group == accent.group)
+        #expect(pair.arrayAnglesDeg == [20, 160, 65, 205, 110, 250, 155, 295])
+        #expect(accent.arrayAnglesDeg == [32, 77, 122, 167])
+        #expect(pair.symmetryInstances[3].mirrorLocalX)
+        #expect(pair.symmetryInstances[3].rotationDeg == -12)
+        #expect(pair.placedMesh().indices.count == first.placedMesh().indices.count * 4)
+        #expect(before != MultiviewProjector.PlacedMeshIdentity(pair))
+        #expect(project.layers[2] == cover)
+        try ProjectStore.save(project, to: scratch.package())
+        var loaded = try ProjectStore.load(from: scratch.package()).project
+        #expect(loaded == project)
+        loaded.ungroup(id)
+        #expect(loaded == original)
+        project.layers.remove(at: 1)
+        project.normalizeGroups()
+        #expect(project.layers == [first, cover])
+    }
+
+    @Test func groupArrayDeduplicatesOverlappingLocalCopies() {
+        var layer = DiscLayer(name: "Dots", content: .model3D(Sample.quad),
+                              angleDeg: 0, repeatCount: 2, symmetryMode: .radial)
+        layer.group = LayerGroup(repeatCount: 4)
+        #expect(layer.arrayAnglesDeg == [0, 180, 90, 270])
+        let bounded = LayerGroup(repeatCount: Int.max, spacing: -2)
+        #expect(bounded.repeatCount == 16)
+        #expect(bounded.spacing == 0.15)
+    }
+
     @Test func richProjectComesBackExactly() throws {
         let scratch = try StoreScratch("roundtrip")
         defer { scratch.remove() }
@@ -611,12 +660,12 @@ struct ProjectStoreRoundTripTests {
 
         #expect(properties(project) == ["animation", "discSpan", "layers", "lightAzimuthDeg", "lightElevationDeg",
                                         "mediaFiles", "mediaPosition", "mediaPreset", "renderStyle",
-                                        "spiralShearTrimDeg", "stereoProjectionMode", "stereoViewPreset", "title",
+                                        "spiralShearTrimDeg", "stereoProjectionMode", "stereoViewPreset", "tileGrid", "title",
                                         "trimUnusedOuterMargin", "views"],
                 advice)
         #expect(properties(project.layers[0]) == ["angleDeg", "carrierPeriodUm", "content", "coverOffsetXMm",
                                                   "coverOffsetYMm", "coverZoom",
-                                                  "curveAroundDisc", "curveStrength", "depthScale", "fillMode", "id",
+                                                  "curveAroundDisc", "curveStrength", "depthScale", "fillMode", "group", "id",
                                                   "isVisible", "name", "pitch3DDeg", "radiusMm", "repeatCount",
                                                   "roll3DDeg", "rotationDeg", "scale", "spectralTint", "stereoViewMask",
                                                   "symmetryMode", "symmetrySpacing", "yaw3DDeg", "zOffsetMm"], advice)
@@ -666,6 +715,27 @@ struct ProjectStoreRoundTripTests {
         let loaded = try ProjectStore.load(from: url).project.layers
         #expect(loaded.map(\.repeatCount) == [12, 1, 8, 1])
         #expect(loaded.map(\.symmetryMode) == [.radial, .none, .kaleidoscope, .mirrorX])
+    }
+
+    @Test func legacyLayerIDsImportAndRoundTripAsStableUUIDs() throws {
+        let scratch = try StoreScratch("legacy-layer-id")
+        defer { scratch.remove() }
+        let url = scratch.package()
+        let layers = [Sample.layer(mode: .radial, count: 6), Sample.layer(mode: .none, count: 1)]
+        try ProjectStore.save(DiscProject(layers: layers), to: url)
+        try Package.editLayer(0, of: url) { $0["id"] = "layer-spokes" }
+
+        let imported = try ProjectStore.load(from: url).project
+        let importedIDs = imported.layers.map(\.id)
+        #expect(importedIDs[0].uuid.6 >> 4 == 8)
+        #expect(importedIDs[0].uuid.8 & 0xC0 == 0x80)
+        #expect(importedIDs[0] != importedIDs[1])
+        #expect(importedIDs[1] == layers[1].id)
+        #expect(try ProjectStore.load(from: url).project.layers.map(\.id) == importedIDs)
+
+        let resavedURL = scratch.package("Resaved")
+        try ProjectStore.save(imported, to: resavedURL)
+        #expect(try ProjectStore.load(from: resavedURL).project.layers.map(\.id) == importedIDs)
     }
 
     @Test func discSpanIsStoredUnderStableKeys() throws {
@@ -1281,7 +1351,8 @@ struct ProjectStoreCorruptionTests {
         let cases: [(Int, String, Any?, String)] = [
             (0, "radiusMm", nil, "“layers[0].radiusMm” is missing"),
             (1, "isVisible", "yes", "“layers[1].isVisible” is not valid"),
-            (2, "id", "not-a-uuid", "“layers[2].id” is not valid"),
+            (2, "id", "", "“layers[2].id” is not valid"),
+            (2, "id", " \t\n", "“layers[2].id” is not valid"),
             (0, "symmetryMode", "spiral", "“layers[0].symmetryMode” is not valid"),
             (1, "repeatCount", 2.5, "a number in it is too large or is not a whole number"),
             (1, "repeatCount", "two", "“layers[1].repeatCount” is not valid"),

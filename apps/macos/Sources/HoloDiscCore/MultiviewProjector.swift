@@ -30,6 +30,7 @@ public struct HologramField: Sendable, Hashable {
     public var depthMm: [Float] = []
     /// Tilt-animation or `.stereoParallax3D` light-field codebook weights (nil for static single-view).
     public var animation: FieldAnimation? = nil
+    public var parallax: ParallaxReport? = nil
 
     public var fillerBytes: [UInt8] { CarrierLibrary.darkField.bytes }
 
@@ -128,7 +129,9 @@ public enum StereoProjectionMode: Sendable, Hashable, Codable {
     /// projects along `hHat = (sin(angleC), -cos(angleC))` so holding any sector at 12 o'clock
     /// gives true horizontal binocular disparity (`angleC = 90° => hHat = (1, 0) = +x̂`).
     case sectorUpright(sectorCount: Int)
-    /// Legacy local tangential projection `t̂(p) = (-py/r, px/r)`.
+    /// Clockwise local tangential projection `hHat = (+y/r, -x/r)` (with rigid per-copy tangent
+    /// snapping for radial/kaleidoscope rings): matches `(+1, 0)` at 12 o'clock and rotates
+    /// smoothly around all 360° so every radial copy tilts left↔right without up/down nodding.
     case tangential
 }
 
@@ -233,6 +236,7 @@ public enum MultiviewProjector {
         let curveAroundDisc: Bool
         let curveStrengthBits: UInt64
         let symmetryMode: SymmetryMode
+        let group: LayerGroup?
         let symmetrySpacingBits: UInt64
         let repeatCount: Int
         let fillMode: LayerFillMode
@@ -254,6 +258,7 @@ public enum MultiviewProjector {
             zOffsetBits = layer.zOffsetMm.bitPattern
             curveAroundDisc = layer.curveAroundDisc
             curveStrengthBits = layer.curveStrength.bitPattern
+            group = layer.group
             symmetryMode = layer.symmetryMode
             symmetrySpacingBits = layer.symmetrySpacing.bitPattern
             repeatCount = layer.repeatCount
@@ -404,12 +409,24 @@ public enum MultiviewProjector {
         TriangleMesh.merged(placed ?? placedMeshes(project))
     }
 
-    public static func project(_ project: DiscProject, placed: [TriangleMesh]? = nil,
+    public static func project(_ source: DiscProject, placed: [TriangleMesh]? = nil,
                                options: Options = Options()) -> HologramField {
-        let meshes = placed ?? placedMeshes(project)
-        if project.renderStyle == .stereoParallax3D && project.animation.mode == .static3D {
-            return projectStereoParallax(project, placed: meshes, options: options)
+        let baseProject: DiscProject
+        if source.discFormat == .cdr700 {
+            var flat = source
+            flat.renderStyle = .crispHologram
+            flat.views = 1
+            baseProject = flat
+        } else {
+            baseProject = source
         }
+        let baseMeshes = placed ?? placedMeshes(baseProject)
+        if baseProject.renderStyle == .stereoParallax3D && baseProject.animation.mode == .static3D {
+            return projectStereoParallax(baseProject, placed: baseMeshes, options: options)
+        }
+        let prepared = TileWall.prepareForActiveTile(baseProject, placed: baseMeshes)
+        let project = prepared.project
+        let meshes = prepared.placed
         let views = max(1, min(64, project.views))
         let binsPerView = max(4, Int((Double(options.angularBins) / Double(views)).rounded()))
         let angularBins = binsPerView * views
@@ -617,7 +634,10 @@ public enum MultiviewProjector {
     /// linear-light (`I_lin = pow(I_srgb, 2.2)`) FISTA codebook solving.
     public static func projectStereoParallax(_ project: DiscProject, placed: [TriangleMesh]? = nil,
                                              options: Options = Options()) -> HologramField {
-        let meshes = placed ?? placedMeshes(project)
+        let baseMeshes = placed ?? placedMeshes(project)
+        let prepared = TileWall.prepareForActiveTile(project, placed: baseMeshes)
+        let project = prepared.project
+        let meshes = prepared.placed
         let preset = project.stereoViewPreset
         let tiltAngles = preset?.viewAnglesDeg ?? stereoTiltAnglesDeg
         let kViews = tiltAngles.count
@@ -646,6 +666,16 @@ public enum MultiviewProjector {
         let layerViewMasks: [UInt8] = meshes.indices.map { li in
             li < project.layers.count ? project.layers[li].stereoViewMask : 0xFF
         }
+        // For radial / kaleidoscope ring arrays under `.tangential`, precompute the exact angle
+        // (radians) of every symmetry copy (including reflected kaleidoscope pairs and spacing < 1)
+        // so every triangle in copy #k shares one rigid clockwise tangent `(+sin(ca), -cos(ca))`.
+        let layerRadialSnapAngles: [[Double]?] = meshes.indices.map { li in
+            guard li < project.layers.count else { return nil }
+            let layer = project.layers[li]
+            guard layer.fillMode == .ring, layer.radialArrayCount >= 2 else { return nil }
+            let angles = layer.symmetryInstances.map { $0.angleDeg * Double.pi / 180.0 }
+            return angles.isEmpty ? nil : angles
+        }
         let pxScale = Double(G - 1) / (2.0 * extent)
         let invAngular = (2.0 * Double.pi) / Double(angularBins)
         let cosTable: [Double] = (0..<angularBins).map { ai -> Double in
@@ -656,7 +686,7 @@ public enum MultiviewProjector {
         }
 
         /// Upright horizontal parallax unit vector for a given 2D point on the disc.
-        @Sendable func stereoAxis(x: Double, y: Double) -> SIMD2<Double> {
+        @Sendable func stereoAxis(x: Double, y: Double, radialSnapAngles: [Double]? = nil) -> SIMD2<Double> {
             switch projectionMode {
             case .uprightTopArc:
                 return SIMD2(1.0, 0.0)
@@ -664,12 +694,32 @@ public enum MultiviewProjector {
                 let n = max(1, rawCount)
                 let step = 2.0 * Double.pi / Double(n)
                 let phi = atan2(y, x)
-                let sectorIdx = (phi / step).rounded()
-                let angleC = sectorIdx * step
+                // Anchor sector centers at 12 o'clock (π/2) so 12:00 and 6:00 never fall on a seam.
+                let anchor = Double.pi / 2.0
+                let sectorIdx = ((phi - anchor) / step).rounded()
+                let angleC = anchor + sectorIdx * step
                 return SIMD2(sin(angleC), -cos(angleC))
             case .tangential:
+                if let angles = radialSnapAngles, !angles.isEmpty {
+                    let phi = atan2(y, x)
+                    var bestAngle = angles[0]
+                    var bestDist = Double.infinity
+                    for candidate in angles {
+                        var d = (phi - candidate).truncatingRemainder(dividingBy: 2.0 * Double.pi)
+                        if d > Double.pi { d -= 2.0 * Double.pi }
+                        if d < -Double.pi { d += 2.0 * Double.pi }
+                        let ad = abs(d)
+                        if ad < bestDist {
+                            bestDist = ad
+                            bestAngle = candidate
+                        }
+                    }
+                    return SIMD2(sin(bestAngle), -cos(bestAngle))
+                }
                 let pr = hypot(x, y)
-                return pr > 1e-6 ? SIMD2(-y / pr, x / pr) : SIMD2(0.0, 1.0)
+                // Clockwise tangent (+y/r, -x/r) = (+sin(θ), -cos(θ)): (+1, 0) at 12 o'clock,
+                // (0, -1) at 3 o'clock, (-1, 0) at 6 o'clock, (0, +1) at 9 o'clock.
+                return pr > 1e-6 ? SIMD2(y / pr, -x / pr) : SIMD2(1.0, 0.0)
             }
         }
 
@@ -693,6 +743,7 @@ public enum MultiviewProjector {
                 let ix = mesh.indices
                 let kind = layerKinds[li]
                 let isText = (kind == .curvedText3D)
+                let radialSnapAngles = layerRadialSnapAngles[li]
                 let layerByte = UInt8(li)
                 var t = 0
                 while t + 2 < ix.count {
@@ -727,22 +778,33 @@ public enum MultiviewProjector {
                     case .tangential:
                         let centX = Double(pa.x + pb.x + pc.x) * (1.0 / 3.0)
                         let centY = Double(pa.y + pb.y + pc.y) * (1.0 / 3.0)
-                        hHat = stereoAxis(x: centX, y: centY)
-                        let pax = Double(pa.x), pay = Double(pa.y)
-                        let pra = hypot(pax, pay)
-                        let tax = pra > 1e-6 ? -pay / pra : 0.0, tay = pra > 1e-6 ? pax / pra : 1.0
-                        ax = (pax + tax * (az * tanTauGain) + extent) * pxScale
-                        ay = (pay + tay * (az * tanTauGain) + extent) * pxScale
-                        let pbx = Double(pb.x), pby = Double(pb.y)
-                        let prb = hypot(pbx, pby)
-                        let tbx = prb > 1e-6 ? -pby / prb : 0.0, tby = prb > 1e-6 ? pbx / prb : 1.0
-                        bx = (pbx + tbx * (bz * tanTauGain) + extent) * pxScale
-                        by = (pby + tby * (bz * tanTauGain) + extent) * pxScale
-                        let pcx = Double(pc.x), pcy = Double(pc.y)
-                        let prc = hypot(pcx, pcy)
-                        let tcx = prc > 1e-6 ? -pcy / prc : 0.0, tcy = prc > 1e-6 ? pcx / prc : 1.0
-                        cx = (pcx + tcx * (cz * tanTauGain) + extent) * pxScale
-                        cy = (pcy + tcy * (cz * tanTauGain) + extent) * pxScale
+                        hHat = stereoAxis(x: centX, y: centY, radialSnapAngles: radialSnapAngles)
+                        if radialSnapAngles != nil {
+                            // Rigid per-copy orthographic horizontal shift along copy's clockwise tangent.
+                            let hx = hHat.x * tanTauGain, hy = hHat.y * tanTauGain
+                            ax = (Double(pa.x) + az * hx + extent) * pxScale
+                            ay = (Double(pa.y) + az * hy + extent) * pxScale
+                            bx = (Double(pb.x) + bz * hx + extent) * pxScale
+                            by = (Double(pb.y) + bz * hy + extent) * pxScale
+                            cx = (Double(pc.x) + cz * hx + extent) * pxScale
+                            cy = (Double(pc.y) + cz * hy + extent) * pxScale
+                        } else {
+                            let pax = Double(pa.x), pay = Double(pa.y)
+                            let pra = hypot(pax, pay)
+                            let tax = pra > 1e-6 ? pay / pra : 1.0, tay = pra > 1e-6 ? -pax / pra : 0.0
+                            ax = (pax + tax * (az * tanTauGain) + extent) * pxScale
+                            ay = (pay + tay * (az * tanTauGain) + extent) * pxScale
+                            let pbx = Double(pb.x), pby = Double(pb.y)
+                            let prb = hypot(pbx, pby)
+                            let tbx = prb > 1e-6 ? pby / prb : 1.0, tby = prb > 1e-6 ? -pbx / prb : 0.0
+                            bx = (pbx + tbx * (bz * tanTauGain) + extent) * pxScale
+                            by = (pby + tby * (bz * tanTauGain) + extent) * pxScale
+                            let pcx = Double(pc.x), pcy = Double(pc.y)
+                            let prc = hypot(pcx, pcy)
+                            let tcx = prc > 1e-6 ? pcy / prc : 1.0, tcy = prc > 1e-6 ? -pcx / prc : 0.0
+                            cx = (pcx + tcx * (cz * tanTauGain) + extent) * pxScale
+                            cy = (pcy + tcy * (cz * tanTauGain) + extent) * pxScale
+                        }
                     }
 
                     let minX = max(0, Int(floor(min(ax, min(bx, cx)))))
@@ -768,18 +830,35 @@ public enum MultiviewProjector {
                     }
                     if n.z < 0 { n = -n }
 
+                    let localLight: SIMD3<Double>
+                    let localFill: SIMD3<Double>
                     let viewDir: SIMD3<Double>
                     let halfVec: SIMD3<Double>
                     switch projectionMode {
                     case .uprightTopArc:
+                        localLight = light
+                        localFill = fillLight
                         viewDir = uprightViewDir
                         halfVec = uprightHalfVec
                     case .sectorUpright, .tangential:
+                        // Rotate lighting into each sector/copy's local (hHat, uHat, zHat) frame
+                        // so every radial copy around 360° has identical 3D shading and specular sweep.
+                        let uHat = SIMD2(-hHat.y, hHat.x)
+                        localLight = SIMD3(
+                            light.x * hHat.x + light.y * uHat.x,
+                            light.x * hHat.y + light.y * uHat.y,
+                            light.z
+                        )
+                        localFill = SIMD3(
+                            fillLight.x * hHat.x + fillLight.y * uHat.x,
+                            fillLight.x * hHat.y + fillLight.y * uHat.y,
+                            fillLight.z
+                        )
                         viewDir = simd_normalize(SIMD3(-hHat.x * sinTau, -hHat.y * sinTau, cosTau))
-                        halfVec = simd_normalize(light + viewDir)
+                        halfVec = simd_normalize(localLight + viewDir)
                     }
-                    let ndotl = max(0.0, simd_dot(n, light))
-                    let ndotFill = max(0.0, simd_dot(n, fillLight))
+                    let ndotl = max(0.0, simd_dot(n, localLight))
+                    let ndotFill = max(0.0, simd_dot(n, localFill))
                     let ndotv = max(0.0, simd_dot(n, viewDir))
                     let ndoth = max(0.0, simd_dot(n, halfVec))
                     // Cook-Torrance / GGX microfacet specular distribution (roughness ~ 0.53).
@@ -1252,7 +1331,10 @@ public enum MultiviewProjector {
             cells: cells, mediaDesignBand: mediaBand,
             darkFieldRatio: holo > 0 ? Double(dark) / Double(holo) : 1,
             meanCoverage: meanCov, viewSlotDeg: 360 / Double(kViews),
-            normalTangential: [], depthMm: depthMm, animation: animation
+            normalTangential: [], depthMm: depthMm, animation: animation,
+            parallax: isDirectFullBand8 && layerKinds.contains(.model3D)
+                ? ParallaxReport.measure(ids: patternIndex, weights: patternWeights,
+                                         depths: stereoViews.map(\.depthMm), media: mediaMask) : nil
         )
     }
 }

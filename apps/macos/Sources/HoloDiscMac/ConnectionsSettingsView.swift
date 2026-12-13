@@ -270,6 +270,7 @@ struct ConnectionsSettingsView: View {
                     Text(preset.label).tag(preset)
                 }
             }
+            Toggle("Auto-Eject Disc When Burn Completes", isOn: $model.autoEjectAfterBurn)
             Toggle("Smart Trim Outer Blank Ring on Full Discs", isOn: Binding(
                 get: { model.project.trimUnusedOuterMargin },
                 set: { model.setTrimUnusedOuterMargin($0) }
@@ -284,7 +285,7 @@ struct ConnectionsSettingsView: View {
 
     @ViewBuilder
     private var aboutSection: some View {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
         let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "2"
         Section {
             HStack(alignment: .center, spacing: 14) {

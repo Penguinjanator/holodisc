@@ -8,6 +8,6 @@ apps/macos/DerivedData/
 apps/macos/xcuserdata/
 apps/macos/**/*.xcodeproj/xcuserdata/
 apps/macos/**/*.xcodeproj/project.xcworkspace/xcuserdata/
-apps/windows/dist/
-apps/windows/node_modules/
-apps/windows/src-tauri/target/
+apps/desktop/dist/
+apps/desktop/node_modules/
+apps/desktop/src-tauri/target/

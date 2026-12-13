@@ -140,6 +140,18 @@ struct DesignToolsTests {
         }
     }
 
+    @Test(arguments: SculptedStarterMesh.allCases)
+    func sculptedStarterMeshLoadsCleanly(_ kind: SculptedStarterMesh) {
+        let mesh = kind.mesh
+        #expect(mesh.hasValidIndices)
+        #expect(mesh.triangleCount >= 1000, "\(kind.rawValue) has \(mesh.triangleCount) tris")
+        #expect(mesh.normals.count == mesh.positions.count)
+        let (lo, hi) = mesh.bounds
+        let ext = hi - lo
+        #expect(abs(max(ext.x, max(ext.y, ext.z)) - 2.0) < 0.02, "\(kind.rawValue) normalized extent \(ext)")
+        #expect(signedVolume(mesh) > 0, "\(kind.rawValue) outward winding")
+    }
+
     @Test(arguments: StarterTemplate.allCases)
     func starterTemplatesCompose(_ template: StarterTemplate) {
         let project = template.project(title: "TEST")
@@ -149,8 +161,29 @@ struct DesignToolsTests {
         if template == .animatedTiltEmblem {
             #expect(field.animation?.frameCount == 4)
         }
-        if template == .celestialMandala {
-            #expect(project.layers.map(\.repeatCount) == [8, 6, 12])
+        // Verify zero hub/rim clipping and optimal white-light Z relief across all sculpted & sacred-geometry templates.
+        let sculptedAndSacred: Set<StarterTemplate> = [
+            .moonlitCat, .cyberValkyrie, .celestialDragon, .twinKoi,
+            .animatedTiltEmblem, .merkabaMandala, .metatronCube, .celestialMandala,
+        ]
+        if sculptedAndSacred.contains(template) {
+            let placed = MultiviewProjector.placedMeshes(project)
+            for (idx, mesh) in placed.enumerated() where !mesh.isEmpty {
+                for p in mesh.positions {
+                    let r = hypot(Double(p.x), Double(p.y))
+                    #expect(r >= BD.innerRadiusMm - 0.1 && r <= BD.outerRadiusMm + 0.1,
+                            "\(template.rawValue) layer \(idx) clips annulus at r=\(r)mm")
+                }
+            }
+            // Combined placed scene straddles z = 0 with crisp white-light parallax relief (~6–12 mm).
+            let merged = TriangleMesh.merged(placed)
+            #expect(merged.triangleCount >= 4000, "\(template.rawValue) mesh too low-res (\(merged.triangleCount) tris)")
+            let (lo, hi) = merged.bounds
+            let reliefMm = Double(hi.z - lo.z)
+            #expect(lo.z < -2.0 && hi.z > 2.0,
+                    "\(template.rawValue) Z bounds [\(lo.z), \(hi.z)] should straddle z=0")
+            #expect(reliefMm >= 5.5 && reliefMm <= 12.5,
+                    "\(template.rawValue) Z relief \(reliefMm)mm outside optimal white-light budget")
         }
     }
 

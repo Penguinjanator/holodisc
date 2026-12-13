@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     SDKROOT: macosx
-    MARKETING_VERSION: "2.1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "2.2.0"
+    CURRENT_PROJECT_VERSION: "3"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -40,10 +40,15 @@ targets:
           MACOS_ROOT="${SRCROOT}/.."
           RES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
           EXEC_DIR="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}"
-          mkdir -p "${RES_DIR}/AppIcons" "${EXEC_DIR}"
+          mkdir -p "${RES_DIR}/AppIcons" "${RES_DIR}/StarterMeshes" "${EXEC_DIR}"
 
           if [ -d "${MACOS_ROOT}/Sources/HoloDiscMac/Resources/AppIcons" ]; then
             cp -f "${MACOS_ROOT}/Sources/HoloDiscMac/Resources/AppIcons/"*.png "${RES_DIR}/AppIcons/"
+          fi
+
+          cp -f "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/DrivePhoto.js" "${RES_DIR}/"
+          if [ -d "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/StarterMeshes" ]; then
+            cp -f "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/StarterMeshes/"*.hdm1 "${RES_DIR}/StarterMeshes/"
           fi
 
           ICON_COMPOSER_SRC="${MACOS_ROOT}/Design/AppIcons/04-Cute-Cat-Scan-BDR.icon"
@@ -127,6 +132,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: HoloDiscLiveActivity.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
         ENABLE_APP_SANDBOX: YES
+        # macOS 27.3 (ActivityKit) runs only on Apple silicon: the extension ships arm64 only,
+        # while the Universal host app and holodisc-mcp keep x86_64 for Intel Macs on macOS 14+.
+        EXCLUDED_ARCHS: x86_64
         SKIP_INSTALL: YES
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) HOLODISC_NATIVE_LIVE_ACTIVITY_EXT"
         LD_RUNPATH_SEARCH_PATHS:

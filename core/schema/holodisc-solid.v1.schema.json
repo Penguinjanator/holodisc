@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HoloDisc solid recipe v1",
+  "type": "object",
+  "required": ["subject"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 1, "default": 1 },
+    "subject": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" },
+    "geometry": { "const": "solid", "default": "solid" },
+    "bevel": { "const": 0, "default": 0 },
+    "parallax": { "enum": ["maximum", "balanced"], "default": "maximum" },
+    "coverage": { "const": "full", "default": "full" },
+    "mesh": {
+      "type": "object", "additionalProperties": false, "required": ["positions","indices"],
+      "properties": {
+        "positions": { "type": "array", "minItems": 12, "maxItems": 300000, "items": { "type": "number", "minimum": -10000, "maximum": 10000 } },
+        "indices": { "type": "array", "minItems": 12, "maxItems": 600000, "items": { "type": "integer", "minimum": 0, "maximum": 99999 } }
+      }
+    }
+  },
+  "if": { "not": { "required": ["mesh"] } },
+  "then": { "properties": { "subject": { "enum": ["Windows logo", "star", "torus", "crystal"] } } }
+}

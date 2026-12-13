@@ -6,6 +6,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
     case bdr25
     /// 4.7 GB single-layer DVD-R / DVD+R (ECMA-267 / ISO/IEC 16448, 0.74 µm pitch, EFMPlus modulation).
     case dvdr47
+    case cdr700
 
     public var id: String { rawValue }
 
@@ -13,6 +14,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: "Blu-ray BD-R (25 GB)"
         case .dvdr47: "DVD-R / DVD+R (4.7 GB)"
+        case .cdr700: "CD-R / CD-RW · \(CD.effectLabel)"
         }
     }
 
@@ -20,6 +22,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: "BD-R 25 GB"
         case .dvdr47: "DVD-R 4.7 GB"
+        case .cdr700: "CD-R / CD-RW"
         }
     }
 
@@ -27,6 +30,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: BD.trackPitchUm
         case .dvdr47: DVD.trackPitchUm
+        case .cdr700: CD.trackPitchUm
         }
     }
 
@@ -34,6 +38,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: BD.channelBitLengthMm
         case .dvdr47: DVD.channelBitLengthMm
+        case .cdr700: CD.channelBitLengthMm
         }
     }
 
@@ -41,6 +46,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: BD.firstLayer0PSN
         case .dvdr47: DVD.firstLayer0PSN
+        case .cdr700: 0
         }
     }
 
@@ -51,6 +57,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: BD.clustersPerLayer
         case .dvdr47: DVD.clustersPerLayer
+        case .cdr700: CD.clustersPerLayer
         }
     }
 
@@ -58,6 +65,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: BD.sectorsPerLayer
         case .dvdr47: DVD.sectorsPerLayer
+        case .cdr700: CD.sectorsPerLayer
         }
     }
 
@@ -65,6 +73,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: BD.clusterTrackLengthMm
         case .dvdr47: DVD.clusterPairTrackLengthMm
+        case .cdr700: CD.sectorTrackLengthMm * Double(BD.sectorsPerCluster)
         }
     }
 
@@ -77,6 +86,7 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         switch self {
         case .bdr25: 4495.0
         case .dvdr47: Double(DVD.oneXKilobytesPerSecond)
+        case .cdr700: 176.4
         }
     }
 }

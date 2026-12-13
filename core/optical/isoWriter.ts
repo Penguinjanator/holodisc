@@ -1,3 +1,4 @@
+import { FrameWriter } from "./frameWriter";
 /**
  * ISO-9660 writer for scrambler-inverted BD-R hologram and calibration images,
  * optionally hybridised with real media files (ISO-9660 + Joliet).
@@ -19,6 +20,15 @@
  *   Only the user's files are listed; hologram sectors stay unreferenced but
  *   inside `volumeSpaceSize`, so the whole disc image is one sequential burn.
  */
+import {
+  CD_CLUSTERS,
+  CD_INNER_RADIUS_MM,
+  createCdGeometry,
+  type CdCalibration,
+  cdClusterTargets,
+  sampleCdCalibrationSpoke,
+  writeCdPayload,
+} from "./cd";
 import { invertSectorScramblerInto, PRESET_BYTE_PATTERNS, type BytePattern } from "./channel";
 import {
   DVD_CLUSTERS_PER_LAYER,
@@ -42,13 +52,13 @@ import {
   writeText,
   type IsoFilesystem,
 } from "./isoFs";
+import { bdGeometry, type BdStock } from "./bdStock";
+import { placeBdCluster } from "./bdPlacement";
 import { sampleField, type MultiviewField } from "./multiview";
 import {
-  BD_GEOMETRY,
   BYTES_PER_SECTOR,
   CLUSTERS_PER_LAYER,
   FIRST_LAYER0_PSN,
-  INNER_RADIUS_MM,
   PAYLOAD_BYTES_PER_CLUSTER,
   SECTORS_PER_CLUSTER,
 } from "./params";
@@ -70,7 +80,17 @@ export const FULL_DISC_CLUSTERS = CLUSTERS_PER_LAYER;
 export const FULL_DVD_CLUSTERS = DVD_CLUSTERS_PER_LAYER;
 export type { DiscFormat } from "./dvd";
 
-function formatParams(format: DiscFormat = "bdr") {
+function formatParams(format: DiscFormat = "bdr", cdCalibration?: CdCalibration, options?: IsoPlanOptions) {
+  if (format === "cdr700") {
+    return {
+      format,
+      maxClusters: CD_CLUSTERS,
+      firstPsn: 0,
+      innerRadiusMm: CD_INNER_RADIUS_MM,
+      geometry: createCdGeometry(cdCalibration),
+      label: "CD-R / CD-RW",
+    };
+  }
   if (format === "dvdr") {
     return {
       format: "dvdr" as const,
@@ -81,12 +101,13 @@ function formatParams(format: DiscFormat = "bdr") {
       label: "single-layer DVD-R",
     };
   }
+  const geometry = bdGeometry(options?.bdStock, options?.spiralShearTrimDeg);
   return {
     format: "bdr" as const,
     maxClusters: CLUSTERS_PER_LAYER,
     firstPsn: FIRST_LAYER0_PSN,
-    innerRadiusMm: INNER_RADIUS_MM,
-    geometry: BD_GEOMETRY,
+    innerRadiusMm: geometry.r0,
+    geometry,
     label: "single-layer BD-R",
   };
 }
@@ -196,18 +217,24 @@ export interface IsoBuildOptions {
    * `physical` uses true radii.
    */
   radialMapping?: "compressed" | "physical";
+  /** Broad single-byte reference bands, independent of angular placement. */
+  contrastRings?: boolean;
+  bdStock?: BdStock;
+  spiralShearTrimDeg?: number;
+  cdCalibration?: CdCalibration;
   volumeId?: string;
   createdAt?: Date;
   media?: readonly MediaFileInput[];
   mediaPosition?: MediaPosition;
 }
 
-export type IsoPlanOptions = Pick<IsoBuildOptions, "mode" | "format" | "clusters" | "volumeId" | "media" | "mediaPosition" | "createdAt">;
+export type IsoPlanOptions = Pick<IsoBuildOptions, "mode" | "format" | "clusters" | "volumeId" | "media" | "mediaPosition" | "createdAt" | "cdCalibration" | "bdStock" | "spiralShearTrimDeg" | "contrastRings">;
 
-export function calibrationBands(clusters: number, firstCluster = 0, format: DiscFormat = "bdr"): CalibrationBand[] {
-  const fp = formatParams(format);
-  const n = PRESET_BYTE_PATTERNS.length;
-  return PRESET_BYTE_PATTERNS.map((pattern, b) => {
+export function calibrationBands(clusters: number, firstCluster = 0, format: DiscFormat = "bdr", fp = formatParams(format), contrastRings = false): CalibrationBand[] {
+  if (format === "cdr700") return [];
+  const patterns = contrastRings ? PRESET_BYTE_PATTERNS.filter(p => p.bytes.length === 1) : PRESET_BYTE_PATTERNS;
+  const n = patterns.length;
+  return patterns.map((pattern, b) => {
     const start = firstCluster + Math.floor((b * clusters) / n);
     const end = firstCluster + Math.floor(((b + 1) * clusters) / n);
     const firstLba = start * SECTORS_PER_CLUSTER;
@@ -224,8 +251,8 @@ export function calibrationBands(clusters: number, firstCluster = 0, format: Dis
   });
 }
 
-export function discRegion(kind: DiscRegion["kind"], firstCluster: number, clusterCount: number, format: DiscFormat = "bdr"): DiscRegion {
-  const fp = formatParams(format);
+export function discRegion(kind: DiscRegion["kind"], firstCluster: number, clusterCount: number,
+                           format: DiscFormat = "bdr", cdCalibration?: CdCalibration, fp = formatParams(format, cdCalibration)): DiscRegion {
   const firstLba = firstCluster * SECTORS_PER_CLUSTER;
   return {
     kind,
@@ -272,7 +299,9 @@ interface FullPlan {
 }
 
 function planFull(options: IsoPlanOptions): FullPlan {
-  const fp = formatParams(options.format ?? "bdr");
+  const fp = formatParams(options.format ?? "bdr", options.cdCalibration, options);
+  if (options.contrastRings && (fp.format !== "bdr" || options.mode !== "calibration" || options.clusters < 5))
+    throw new Error("Contrast rings require BD-R calibration with at least five clusters");
   const clusters = Math.floor(options.clusters);
   if (!(clusters >= 2) || clusters > fp.maxClusters) {
     throw new RangeError(`clusters must be within 2..${fp.maxClusters}`);
@@ -307,10 +336,10 @@ function planFull(options: IsoPlanOptions): FullPlan {
       plan: {
         ...base,
         files,
-        bands: options.mode === "calibration" ? calibrationBands(clusters, 0, fp.format) : [],
+        bands: options.mode === "calibration" ? calibrationBands(clusters, 0, fp.format, fp, options.contrastRings) : [],
         metadataClusters: 1,
-        metadataRegion: discRegion("metadata", 0, 1, fp.format),
-        hologramRegion: discRegion("hologram", 1, clusters - 1, fp.format),
+        metadataRegion: discRegion("metadata", 0, 1, fp.format, options.cdCalibration, fp),
+        hologramRegion: discRegion("hologram", 1, clusters - 1, fp.format, options.cdCalibration, fp),
         mediaFiles: [],
         mediaBytes: 0,
       },
@@ -350,11 +379,11 @@ function planFull(options: IsoPlanOptions): FullPlan {
     plan: {
       ...base,
       files: [],
-      bands: options.mode === "calibration" ? calibrationBands(hologramClusters, hologramFirst, fp.format) : [],
+      bands: options.mode === "calibration" ? calibrationBands(hologramClusters, hologramFirst, fp.format, fp, options.contrastRings) : [],
       metadataClusters,
-      metadataRegion: discRegion("metadata", 0, metadataClusters, fp.format),
-      mediaRegion: discRegion("media", mediaFirst, mediaClusters, fp.format),
-      hologramRegion: discRegion("hologram", hologramFirst, hologramClusters, fp.format),
+      metadataRegion: discRegion("metadata", 0, metadataClusters, fp.format, options.cdCalibration, fp),
+      mediaRegion: discRegion("media", mediaFirst, mediaClusters, fp.format, options.cdCalibration, fp),
+      hologramRegion: discRegion("hologram", hologramFirst, hologramClusters, fp.format, options.cdCalibration, fp),
       mediaFiles,
       mediaBytes: mediaFiles.reduce((s, f) => s + f.sizeBytes, 0),
     },
@@ -403,7 +432,7 @@ export function buildPrimaryVolumeDescriptor(plan: IsoPlan, date: Date): Uint8Ar
   s.set(dirRecord(Uint8Array.of(0), ROOT_DIR_LBA, BYTES_PER_SECTOR, 2, date), 156);
   writeText(s, 190, 128, "HOLODISC");
   writeText(s, 318, 128, "HOLODISC");
-  writeText(s, 446, 128, plan.format === "dvdr" ? "HOLODISC DVD-R HOLOGRAM FORGE" : "HOLODISC BD-R HOLOGRAM FORGE");
+  writeText(s, 446, 128, plan.format === "cdr700" ? "HOLODISC CD 2D REFLECTIVE ETCHING" : plan.format === "dvdr" ? "HOLODISC DVD-R HOLOGRAM FORGE" : "HOLODISC BD-R HOLOGRAM FORGE");
   writeText(
     s,
     574,
@@ -502,7 +531,7 @@ const CHUNK_BYTES = 64;
  * media sectors are returned as read requests so the sync and async
  * front-ends can satisfy them their own way.
  */
-function* clusterJobs(options: IsoBuildOptions): Generator<ClusterJob, void, unknown> {
+function* clusterJobs(options: IsoBuildOptions, scratch?: Uint8Array): Generator<ClusterJob, void, unknown> {
   const date = options.createdAt ?? new Date();
   const { plan, layout } = planFull({ ...options, createdAt: date });
   if (options.mode === "hologram" && !options.field) throw new Error("hologram mode requires a multi-view field");
@@ -535,9 +564,14 @@ function* clusterJobs(options: IsoBuildOptions): Generator<ClusterJob, void, unk
   let fileCursor = 0;
   let error = 0;
 
-  const fp = formatParams(plan.format);
+  const fp = formatParams(plan.format, options.cdCalibration, options);
+  const bdTarget = fp.format === "bdr" && options.mode === "hologram" && field ? new FrameWriter({ bright: field.cell.carrier.bytes, dark: field.cell.filler.bytes }) : undefined;
+  const controls = options.contrastRings ? new FrameWriter() : undefined;
+  const cdGeometry = fp.format === "cdr700" ? fp.geometry : undefined;
   for (let c = 0; c < plan.clusters; c++) {
-    const out = new Uint8Array(PAYLOAD_BYTES_PER_CLUSTER);
+    // A caller-owned buffer is safe only when a whole artwork cluster is overwritten.
+    const reuse = scratch && (bdTarget || controls) && c >= holo.firstCluster && c < holo.firstCluster + holo.clusterCount;
+    const out = reuse ? scratch : new Uint8Array(PAYLOAD_BYTES_PER_CLUSTER);
     const clusterLba = c * SECTORS_PER_CLUSTER;
     const inMedia = !!mediaRegion && c >= mediaRegion.firstCluster && c < mediaRegion.firstCluster + mediaRegion.clusterCount;
     const chunk: ClusterChunk = {
@@ -571,20 +605,49 @@ function* clusterJobs(options: IsoBuildOptions): Generator<ClusterJob, void, unk
       continue;
     }
 
-    if (options.mode === "calibration") {
+    if (options.mode === "calibration" && fp.format !== "cdr700") {
       const band = bandOf(c);
+      if (controls && c >= plan.metadataClusters) {
+        controls.frames.fill(band.pattern.bytes[0]);
+        controls.write(out, chunk.psn);
+        yield { chunk, reads: [] };
+        continue;
+      }
       if (calCursor.bytes !== band.pattern.bytes) {
         calCursor.bytes = [...band.pattern.bytes];
         calCursor.phase = 0;
       }
     }
     const inHologram = !layout || (c >= holo.firstCluster && c < holo.firstCluster + holo.clusterCount);
+    const placed = inHologram ? bdTarget : undefined;
+    if (placed && field && fp.format === "bdr") {
+      error = placeBdCluster(out, c, fp.geometry, field, compressed, rCov0, rCov1, error, placed, chunk.psn);
+      if (c >= plan.metadataClusters) {
+        yield { chunk, reads: [] };
+        continue;
+      }
+    }
+    const cdTarget = cdGeometry
+      ? cdClusterTargets(clusterLba, options.spiralShearTrimDeg ?? 0, (radius, theta) => {
+          if (options.mode === "calibration") return sampleCdCalibrationSpoke(radius, theta);
+          if (!field || !inHologram) return 0;
+          const design = compressed
+            ? field.rMinMm + ((radius - rCov0) / Math.max(rCov1 - rCov0, 1e-9)) * (field.rMaxMm - field.rMinMm)
+            : radius;
+          return sampleField(field, design, theta);
+        }, cdGeometry)
+      : undefined;
     for (let s = 0; s < SECTORS_PER_CLUSTER; s++) {
       const lba = clusterLba + s;
       const off = s * BYTES_PER_SECTOR;
       const meta = metadata.get(lba);
       if (meta) {
         out.set(meta, off);
+        continue;
+      }
+      if (placed) continue;
+      if (cdTarget && cdGeometry) {
+        writeCdPayload(cdTarget, s, out, cdGeometry.recorderPhase);
         continue;
       }
       if (options.mode === "calibration") {
@@ -649,8 +712,9 @@ export function* generateIsoClusters(options: IsoBuildOptions): Generator<Cluste
 }
 
 /** Async twin of `generateIsoClusters`: awaits each media slice (≤ 64 KiB). */
-export async function* generateIsoClustersAsync(options: IsoBuildOptions): AsyncGenerator<ClusterChunk, void, unknown> {
-  for (const job of clusterJobs(options)) {
+export async function* generateIsoClustersAsync(options: IsoBuildOptions, borrowedBuffer?: Uint8Array): AsyncGenerator<ClusterChunk, void, unknown> {
+  // Opt in only for immediate sinks. With no buffer, all emitted chunks retain ownership.
+  for (const job of clusterJobs(options, borrowedBuffer)) {
     for (const read of job.reads) applyRead(read, await read.source.readSlice(read.fileOffset, read.length), job.chunk.bytes);
     yield job.chunk;
   }
@@ -732,25 +796,34 @@ export function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./:=@-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function buildBurnCommands(isoFilename: string, drivePath: string): BurnCommands {
+export function buildBurnCommands(isoFilename: string, drivePath: string, format: DiscFormat = "bdr"): BurnCommands {
   const iso = shellQuote(isoFilename);
   const dev = shellQuote(drivePath);
+  if (format === "cdr700") {
+    return {
+      xorriso: `xorriso -as cdrecord -v dev=${dev} -tao -data -nopad ${iso}`,
+      cdrskin: `cdrskin -v dev=${dev} -tao -data -nopad ${iso}`,
+      findDrive: "xorriso -devices",
+      checklist: ["Use a blank CD-R or CD-RW and a single Mode 1 data track."],
+      warnings: [],
+    };
+  }
   return {
     xorriso: `xorriso -as cdrecord -v dev=${dev} -dao ${iso}`,
     cdrskin: `cdrskin -v dev=${dev} stream_recording=on -dao ${iso}`,
     findDrive: "xorriso -devices",
     checklist: [
-      "Hitachi-LG HL-DT-ST BU40N drive (e.g. Buffalo BRXL-PT6U3-BKE; use a powered USB hub or Boost power cable if the low-power LED triggers) or a legacy Pioneer BDR drive (BDR-XD / S12 / 212, discontinued Apr 2025)",
+      "Check the drive and media together. A BU40N enclosure or Pioneer model name alone does not establish optical compatibility.",
       "25 GB single-layer BD-R HTL media (Verbatim MKM or Maxell BR25PPLWPB.10S RITEK HTL), unformatted",
       "Single-session DAO write with no spare areas (LBA 0 → PSN 0x00100000) at 2×–4×",
-      "On macOS: burn directly in HoloDisc for macOS via native IOKit SCSI; on Linux burn /dev/sr0 with xorriso / cdrskin, or on Windows use ImgBurn / DiscImageStudio with Defect Management disabled",
+      "On macOS: burn directly in HoloDisc (IOKit SCSI); on Windows: HoloDisc Desktop (Win32 SPTI); on Linux: HoloDisc Desktop (SG_IO on /dev/sr0) or xorriso / cdrskin",
       "Quit Finder burn prompts and eject other optical media before burning",
     ],
     warnings: [
       "Do not use Finder burn (it wraps the .iso inside a filesystem instead of writing raw sequential sectors), hdiutil burn or drutil: they cannot keep BD-R defect management off",
       "Do not use LTH (low-to-high organic dye) media: the inverted mark polarity breaks the grating model",
       "Do not use BD-RE or any formatted spare-area media: cluster remapping tears the hologram",
-      "Never enable verify-after-write or POW; stream_recording=on keeps defect management off",
+      "A drive can ignore stream_recording=on. Confirm the disc is unformatted with no spare areas before writing. A separate data readback cannot measure optical contrast.",
     ],
   };
 }

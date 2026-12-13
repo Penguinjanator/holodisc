@@ -1,0 +1,59 @@
+import type { BurnSpeed, DiscProbe, OpticalDrive } from "../tauriBridge";
+import type { MediaPreset } from "./studioTypes";
+
+type Hardware = Pick<OpticalDrive, "vendor" | "product" | "revision" | "isVirtual">;
+type Medium = Pick<DiscProbe, "ready" | "isBlank" | "profile" | "detectedFormat" | "mediaId" | "vendor" | "product" | "revision" | "maxWriteSpeedX">;
+type Settings = { mediaPreset: MediaPreset; spiralShearTrimDeg: number };
+export type DriveProfile = Settings & { key: string };
+const prefix = import.meta.env.MODE === "nightly"
+  ? "org.holodisc.nightly.visible.v1." : "org.holodisc.visible.v1.";
+// Only keys created by profileKey are passed to the native burn session.
+export function expectedDrive(key?: string | null): [string, string, string, string, BurnSpeed] | undefined {
+  if (!key) return undefined;
+  return JSON.parse(key.slice(prefix.length));
+}
+
+const normalize = (value?: string | null) => value?.trim().toUpperCase() ?? "";
+
+// Separate records let two windows update different drives without losing each other's profiles.
+export function profileKey(drive: Hardware | undefined, probe: Medium | null, speed: BurnSpeed): string | null {
+  if (!drive || drive.isVirtual || !probe?.ready || !probe.isBlank || probe.profile !== 0x41 ||
+      probe.detectedFormat !== "bdr" || !["x2", "x4", "x6", "x8"].includes(speed)) return null;
+  if (probe.maxWriteSpeedX && Number(speed.slice(1)) > probe.maxWriteSpeedX) return null;
+  const fields = [drive.vendor, drive.product, drive.revision, probe.mediaId].map(normalize);
+  if (fields.some((s) => !s || s.length > 128 || ["UNKNOWN", "N/A", "-", "NONE"].includes(s)) ||
+      fields[0] !== normalize(probe.vendor) || fields[1] !== normalize(probe.product) || fields[2] !== normalize(probe.revision)) return null;
+  return prefix + JSON.stringify([...fields, speed]);
+}
+
+export function validSettings(settings: Settings): boolean {
+  return ["sonyBD", "cmcmagBA5", "verbatimHTL", "verbatimMKM", "ritekHTL"].includes(settings.mediaPreset)
+    && Number.isFinite(settings.spiralShearTrimDeg) && Math.abs(settings.spiralShearTrimDeg) <= 45;
+}
+
+export function readProfile(store: Pick<Storage, "getItem">, key: string): DriveProfile | null {
+  try {
+    const record = JSON.parse(store.getItem(key) ?? "null");
+    if (record?.visible !== true || record.key !== key || !validSettings(record)) return null;
+    return { key, mediaPreset: record.mediaPreset, spiralShearTrimDeg: record.spiralShearTrimDeg };
+  } catch {
+    return null;
+  }
+}
+
+export function saveProfile(store: Pick<Storage, "setItem">, key: string, settings: Settings, visible: boolean) {
+  if (!visible || !validSettings(settings)) throw new Error("Unconfirmed calibration");
+  store.setItem(key, JSON.stringify({
+    key, visible, mediaPreset: settings.mediaPreset, spiralShearTrimDeg: settings.spiralShearTrimDeg,
+  }));
+}
+
+// Fit to the outer straight edges of the 2× solid-pane test. Never persist an
+// inferred value or transfer it to another firmware, medium or write strategy.
+export function edgeCorrection(key: string | null, settings: Settings, fullStereo: boolean): DriveProfile | null {
+  if (!key || !fullStereo || settings.mediaPreset !== "cmcmagBA5" || settings.spiralShearTrimDeg !== 0) return null;
+  const [vendor, product, revision, mid, speed] = expectedDrive(key)!;
+  if (vendor !== "HL-DT-ST" || !/^(?:BD-RE +)?BP71N$/.test(product) ||
+      revision !== "1.03" || mid !== "CMCMAG BA5" || speed !== "x2") return null;
+  return { key, mediaPreset: "cmcmagBA5", spiralShearTrimDeg: -10 };
+}

@@ -20,10 +20,14 @@ final class ProjectThumbnailStore {
     private init() {}
 
     /// Bump version tag whenever thumbnail framing or shading changes so cached PNGs refresh.
-    private static let renderVersion = "v4-3d"
+    private static let renderVersion = "v7-hi"
 
     static func cacheKey(for entry: SavedProjectSummary) -> String {
         cacheKey(path: entry.id, savedAt: entry.savedAt)
+    }
+
+    static func cacheKey(for template: StarterTemplate) -> String {
+        "tpl-\(renderVersion)-\(template.rawValue)"
     }
 
     static func cacheKey(path: String, savedAt: Date) -> String {
@@ -45,6 +49,70 @@ final class ProjectThumbnailStore {
             let key = Self.cacheKey(for: entry)
             if images[key] == nil {
                 requestThumbnail(for: entry, key: key)
+            }
+        }
+    }
+
+    func thumbnail(for template: StarterTemplate) -> NSImage? {
+        let key = Self.cacheKey(for: template)
+        if let cached = images[key] { return cached }
+        requestTemplateThumbnail(for: template, key: key)
+        return nil
+    }
+
+    /// Pre-loads or renders 3D Metal disc thumbnails for all starter templates off the main thread.
+    func prefetchTemplates() {
+        for template in StarterTemplate.galleryCases {
+            let key = Self.cacheKey(for: template)
+            if images[key] == nil {
+                requestTemplateThumbnail(for: template, key: key)
+            }
+        }
+    }
+
+    /// Synchronously renders a 384×384 Metal 3D preview image for a starter template (used for
+    /// background thumbnail caching and visual QA verification).
+    nonisolated static func renderTemplateCGImage(_ template: StarterTemplate) -> CGImage? {
+        let project = template.project()
+        let placed = MultiviewProjector.placedMeshes(project)
+        let merged = TriangleMesh.merged(placed)
+        var thumbProject = project
+        thumbProject.renderStyle = .sculpted3D
+        thumbProject.views = 1
+        thumbProject.animation.mode = .static3D
+        let opts = MultiviewProjector.Options(radialBins: 112, angularBins: 360, rasterSize: 288)
+        let field = MultiviewProjector.project(thumbProject, placed: placed, options: opts)
+        return Metal3DThumbnailEngine.shared.render(field: field, preview: merged, project: project)
+    }
+
+    private func requestTemplateThumbnail(for template: StarterTemplate, key: String) {
+        guard !inFlight.contains(key) else { return }
+        inFlight.insert(key)
+        let dir = Self.cacheDirectory()
+        let fileURL = dir.appending(path: "\(key).png")
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            if let data = try? Data(contentsOf: fileURL),
+               let img = NSImage(data: data),
+               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                await MainActor.run {
+                    self?.images[key] = NSImage(cgImage: cg, size: NSSize(width: 192, height: 192))
+                    _ = self?.inFlight.remove(key)
+                }
+                return
+            }
+
+            guard let cg = Self.renderTemplateCGImage(template) else {
+                await MainActor.run { _ = self?.inFlight.remove(key) }
+                return
+            }
+            if let png = Metal3DThumbnailEngine.pngData(from: cg) {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? png.write(to: fileURL, options: .atomic)
+            }
+            await MainActor.run {
+                self?.images[key] = NSImage(cgImage: cg, size: NSSize(width: 192, height: 192))
+                _ = self?.inFlight.remove(key)
             }
         }
     }

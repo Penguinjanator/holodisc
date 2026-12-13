@@ -6,6 +6,23 @@ import CosmoFeedbackUI
 import HoloDiscCore
 import SwiftUI
 
+#if HOLODISC_NIGHTLY
+struct NightlyBadge: View {
+    var body: some View {
+        Label("Nightly", systemImage: "moon.stars.fill")
+            .labelStyle(.titleAndIcon)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.indigo)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.indigo.opacity(0.14), in: Capsule())
+            .fixedSize()
+            .help("Nightly — Experimental build")
+            .accessibilityLabel("Nightly — Experimental build")
+    }
+}
+#endif
+
 public struct HoloDiscApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model = StudioModel.shared
@@ -94,6 +111,15 @@ public struct HoloDiscApp: App {
                 Button("Select All Layers") { model.selectAllLayers() }
                     .disabled(model.showHome || model.project.layers.isEmpty)
                 Divider()
+                Button("Group") { model.groupSelection() }
+                    .keyboardShortcut("g")
+                    .disabled(model.showHome || !model.canGroupSelection)
+                Button("Ungroup") {
+                    if let group = model.selectedGroup { model.ungroup(group.id) }
+                }
+                .keyboardShortcut("g", modifiers: [.command, .option])
+                .disabled(model.showHome || model.selectedGroup == nil)
+                Divider()
                 Button("Duplicate") { model.duplicateSelection() }.keyboardShortcut("d").disabled(model.showHome || !model.hasSelection)
                 Button("Mirror") { model.mirrorSelection() }.keyboardShortcut("m", modifiers: [.command, .option])
                     .disabled(model.showHome || !model.hasSelection)
@@ -104,7 +130,7 @@ public struct HoloDiscApp: App {
                     .disabled(model.showHome || !model.hasSelection)
                 Divider()
                 Menu("Templates") {
-                    ForEach(StarterTemplate.allCases) { t in Button(t.label) { model.applyTemplate(t) } }
+                    ForEach(StarterTemplate.galleryCases) { t in Button(t.label) { model.applyTemplate(t) } }
                 }
                 .disabled(model.showHome)
             }
@@ -321,6 +347,7 @@ struct ContentView: View {
     @Bindable var model: StudioModel
     @State private var installer = AppInstallCoordinator.shared
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -365,7 +392,7 @@ struct ContentView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.snappy(duration: 0.24, extraBounce: 0.04), value: model.hasBurnSession && !model.showBurnSheet)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0.04), value: model.hasBurnSession && !model.showBurnSheet)
         .sheet(isPresented: $model.showBurnSheet) { BurnSheetView(model: model) }
         .sheet(isPresented: $model.showMeshySheet) { MeshySheet(model: model) }
         .sheet(isPresented: $model.showDepthSheet) { DepthHologramSheet(model: model) }
@@ -434,10 +461,15 @@ struct ContentView: View {
         }
 
         ToolbarItem(placement: .principal) {
-            StudioModePicker(
-                selection: $model.mode,
-                hasActiveMotion: model.project.animation.mode != .static3D
-            )
+            HStack(spacing: 8) {
+                StudioModePicker(
+                    selection: $model.mode,
+                    hasActiveMotion: model.project.animation.mode != .static3D
+                )
+                #if HOLODISC_NIGHTLY
+                NightlyBadge()
+                #endif
+            }
         }
         .hideSharedToolbarBackground()
 
@@ -455,6 +487,8 @@ struct ContentView: View {
                     model.showBurnSheet = true
                 }
             }
+            // The split toolbar leaves 3 pt at the divider and 9 pt at the leading edge.
+            .padding(.trailing, model.showInspector ? 6 : 0)
         }
         .hideSharedToolbarBackground()
     }
@@ -667,7 +701,7 @@ private struct BurnDiscToolbarButton: View {
             .modifier(BurnCapsuleGlassModifier(hovered: hovered, reduceTransparency: reduceTransparency))
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .onHover { hovered = $0 }
         .accessibilityLabel("Burn Disc")
     }

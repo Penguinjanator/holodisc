@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://www.holodisc.app/schemas/holodisc-project.v1.schema.json",
   "title": "HoloDisc Project (v1)",
-  "description": "Canonical project.json schema inside a .holodisc bundle, shared across macOS Studio, Windows Studio, future iOS companion, CLI, and holodisc-mcp.",
+  "description": "Canonical project.json schema inside a .holodisc bundle, shared across macOS Studio, Windows Studio, Linux Studio, future iOS companion, CLI, and holodisc-mcp.",
   "type": "object",
   "required": ["title", "layers"],
   "properties": {
@@ -13,23 +13,23 @@
     },
     "discFormat": {
       "type": "string",
-      "enum": ["bdr25", "dvdr47"],
+      "enum": ["bdr25", "dvdr47", "cdr700"],
       "default": "bdr25",
-      "description": "Target optical disc format: 25 GB single-layer BD-R (0.32 um pitch, 1-7PP) or 4.7 GB single-layer DVD-R/DVD+R (0.74 um pitch, EFMPlus)."
+      "description": "Target optical disc format: 25 GB single-layer BD-R (0.32 um pitch, 1-7PP) or 4.7 GB single-layer DVD-R/DVD+R (0.74 um pitch, EFMPlus), or 700 MiB CD-R/CD-RW Mode 1 (nominal 1.6 um pitch, EFM)."
     },
     "mediaPreset": {
       "type": "string",
-      "enum": ["verbatimHTL", "cmcmagBA5", "sonyBD", "dvdR47"],
+      "enum": ["verbatimHTL", "cmcmagBA5", "sonyBD", "dvdR47", "cdR700"],
       "default": "cmcmagBA5"
     },
     "renderStyle": {
       "type": "string",
-      "enum": ["stereoParallax3D", "sculpted3D", "flat2D"],
+      "enum": ["stereoParallax3D", "sculpted3D", "flat2D", "crispHologram"],
       "default": "stereoParallax3D"
     },
     "discSpan": {
       "type": "string",
-      "enum": ["ring", "full"],
+      "enum": ["ring", "quickRing", "halfDisc", "full", "track", "band"],
       "default": "full"
     },
     "stereoViewPreset": {
@@ -85,6 +85,19 @@
             "enum": ["curvedText", "shape", "model3D", "reliefImage"]
           },
           "isVisible": { "type": "boolean", "default": true },
+          "groupId": {
+            "type": "string",
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+            "description": "Layers with the same UUID form one group. Members store the same groupRepeatCount and groupSpacing. Without a groupId, the layer is independent."
+          },
+          "groupRepeatCount": {
+            "type": "integer", "minimum": 1, "maximum": 16, "default": 1,
+            "description": "Number of copies of the entire group, including the original. Each member keeps its own symmetry."
+          },
+          "groupSpacing": {
+            "type": "number", "minimum": 0.15, "maximum": 1, "default": 1,
+            "description": "Angular step between group copies is 360 degrees times groupSpacing divided by groupRepeatCount."
+          },
           "fillMode": { "type": "string", "enum": ["ring", "cover"] },
           "radiusMm": { "type": "number", "minimum": 24, "maximum": 58 },
           "angleDeg": { "type": "number" },

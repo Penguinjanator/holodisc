@@ -21,15 +21,18 @@ public struct OpticalDrive: Sendable, Hashable, Identifiable {
     public var isVirtual: Bool
 
     public var displayName: String {
-        isVirtual ? "Virtual Dry-Run Burner" : [vendor, product].filter { !$0.isEmpty }.joined(separator: " ")
+        isVirtual ? (kind == .cd ? "Virtual CD-RW Burner" : "Virtual Dry-Run Burner") : [vendor, product].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     public var detail: String {
-        if isVirtual { return "Simulated BD-R SRM · no hardware" }
+        if isVirtual { return kind == .cd ? "Simulated CD-RW · no hardware" : "Simulated BD-R SRM · no hardware" }
         var parts = [kind.rawValue, interconnect, revision].filter { !$0.isEmpty }
         parts.append(bsdName.map { "/dev/\($0)" } ?? "tray empty")
         return parts.joined(separator: " · ")
     }
+
+    public static let virtualCDDryRun = OpticalDrive(id: 1, vendor: "HoloDisc", product: "CD-RW",
+                                                     revision: "1.0", bsdName: nil, interconnect: "Simulated", kind: .cd, isVirtual: true)
 
     public static let virtualDryRun = OpticalDrive(id: 0, vendor: "HoloDisc", product: "Virtual BD-R", revision: "1.0",
                                                    bsdName: nil, interconnect: "Simulated", kind: .bd, isVirtual: true)
@@ -42,6 +45,11 @@ public enum BurnSpeed: Int, Sendable, CaseIterable, Identifiable {
     case max = 12
 
     public var id: Int { rawValue }
+
+    /// Firmware can report 8992 kB/s for 2× and similar rounding at faster speeds.
+    func matches(_ rate: UInt32) -> Bool {
+        abs(Int(rate) - Int(kilobytesPerSecond)) <= Int(kilobytesPerSecond) / 50
+    }
 
     public var label: String {
         switch self {
@@ -61,6 +69,9 @@ public enum BurnSpeed: Int, Sendable, CaseIterable, Identifiable {
     public func resolvedKilobytesPerSecond(probe: DiscProbe?) -> UInt32 {
         if self == .max, let reported = probe?.maxWriteSpeedKBs, reported > 0 {
             return reported
+        }
+        if probe?.isCD == true {
+            return UInt32((DiscFormat.cdr700.oneXKilobytesPerSecond * Double(rawValue)).rounded())
         }
         if probe?.isDVDR == true {
             let dvdX: UInt32 = switch self {
@@ -124,7 +135,7 @@ public enum BurnError: Error, LocalizedError, Equatable {
         case .openFailed(let code):
             String(format: "Could not open the drive for exclusive access (IOReturn 0x%08X). Eject mounted media and quit other burning apps.", UInt32(bitPattern: code))
         case .notReady(let s): "Drive not ready: \(s)"
-        case .wrongProfile(let p): "Insert a blank BD-R (SRM) or DVD-R / DVD+R. Found: \(p)."
+        case .wrongProfile(let p): "Insert a blank BD-R (SRM), DVD-R / DVD+R, or CD-R / CD-RW. Found: \(p)."
         case .notBlank: "The disc is not blank."
         case .spareAreasFormatted: "The BD-R is formatted with spare areas; defect management would tear the hologram."
         case .trackNotAtZero(let lba): "Track 1 starts at LBA \(lba), not 0."
@@ -192,6 +203,9 @@ public final class VirtualBurnerTransport: MMCTransport {
     public var mediaID: String?
     public let profile: UInt16
     private let capacity: UInt32
+    private var requestedKBs: UInt32 = 0
+    private var sampleLBAs: [UInt32] = []
+    private var samples: [UInt32: [UInt8]] = [:]
 
     public init(supportsWrite12Streaming: Bool = true, simulatedMBs: Double? = nil,
                 maxWriteSpeedKBs: UInt32? = 53_940, mediaID: String? = nil,
@@ -201,9 +215,13 @@ public final class VirtualBurnerTransport: MMCTransport {
         self.maxWriteSpeedKBs = maxWriteSpeedKBs
         self.mediaID = mediaID
         self.profile = profile
-        self.capacity = (profile == 0x0011 || profile == 0x001B)
-            ? UInt32(DVD.sectorsPerLayer)
-            : UInt32(BD.sectorsPerLayer)
+        if MMCCDB.isCDProfile(profile) {
+            self.capacity = UInt32(CD.sectorsPerLayer)
+        } else {
+            self.capacity = (profile == 0x0011 || profile == 0x001B)
+                ? UInt32(DVD.sectorsPerLayer)
+                : UInt32(BD.sectorsPerLayer)
+        }
     }
 
     public func execute(_ cdb: [UInt8], direction: TransferDirection, buffer: UnsafeMutableRawBufferPointer?,
@@ -223,7 +241,19 @@ public final class VirtualBurnerTransport: MMCTransport {
             return SCSIResult(ioReturn: 0, status: 0, sense: nil, transferred: UInt64(n))
         }
         switch op {
-        case .testUnitReady, .setStreaming, .sendOpcInformation, .synchronizeCache, .requestSense:
+        case .setStreaming:
+            guard let buffer, buffer.count == 28 else { return .check(0x5, 0x26, 0) }
+            let descriptor = Array(buffer)
+            requestedKBs = MMCCDB.be32(descriptor, 20)
+            let last = MMCCDB.be32(descriptor, 8)
+            sampleLBAs = [0, last / 2 + last % 2, last]
+            return .good
+        case .read10:
+            guard finalized, cdb.count == 10, let bytes = samples[MMCCDB.be32(cdb, 2)] else {
+                return .check(0x5, 0x21, 0)
+            }
+            return fill(bytes)
+        case .testUnitReady, .sendOpcInformation, .synchronizeCache, .requestSense:
             return .good
         case .inquiry:
             var b = [UInt8](repeating: 0x20, count: 36)
@@ -257,6 +287,21 @@ public final class VirtualBurnerTransport: MMCTransport {
             b[2] = finalized ? 0x0E : (nextWritable == 0 ? 0x00 : 0x01)
             b[3] = 1; b[4] = 1
             return fill(b)
+        case .readTOC:
+            guard MMCCDB.isCDProfile(profile) else { return .check(0x5, 0x24, 0) }
+            var b = [UInt8](repeating: 0, count: 32)
+            b[1] = 30
+            b[6] = profile == MMCCDB.cdRWProfile ? 0xC0 : 0x80
+            b[12] = 79; b[13] = 59; b[14] = 74
+            return fill(b)
+        case .modeSense10:
+            var b = [UInt8](repeating: 0, count: 60)
+            b[1] = 58; b[8] = 0x05; b[9] = 50
+            return fill(b)
+        case .modeSelect10:
+            guard let buffer, buffer.count >= 18, buffer[10] & 0x0F == 1,
+                  buffer[11] == 4, buffer[12] == 8 else { return .check(0x5, 0x26, 0) }
+            return SCSIResult(ioReturn: 0, status: 0, sense: nil, transferred: UInt64(buffer.count))
         case .readFormatCapacities:
             var b = [UInt8](repeating: 0, count: 12)
             b[3] = 8
@@ -288,6 +333,15 @@ public final class VirtualBurnerTransport: MMCTransport {
             for (i, ch) in type.utf8.prefix(3).enumerated() { b[110 + i] = ch }
             return fill(b)
         case .getPerformance:
+            if cdb == MMCCDB.nominalWritePerformance, let maxWriteSpeedKBs {
+                var response = [UInt8](repeating: 0, count: 24)
+                response[3] = 20
+                response[4] = 2
+                MMCCDB.put32(&response, 12, min(requestedKBs, maxWriteSpeedKBs))
+                MMCCDB.put32(&response, 16, capacity - 1)
+                MMCCDB.put32(&response, 20, min(requestedKBs, maxWriteSpeedKBs))
+                return fill(response)
+            }
             guard let maxSpeed = maxWriteSpeedKBs, cdb.count >= 11, cdb[10] == 0x03 else {
                 return .check(0x5, 0x20, 0x00)
             }
@@ -314,6 +368,12 @@ public final class VirtualBurnerTransport: MMCTransport {
                   (buffer?.count ?? 0) >= Int(blocks) * 2048 else {
                 return .check(0x5, 0x21, 0x02)
             }
+            if let buffer {
+                for sample in sampleLBAs where sample >= lba && sample - lba < blocks {
+                    let offset = Int(sample - lba) * 2048
+                    samples[sample] = Array(buffer[offset..<(offset + 2048)])
+                }
+            }
             nextWritable += blocks
             bytesWritten += Int64(blocks) * 2048
             if let mbs = simulatedMBs, mbs > 0 {
@@ -323,11 +383,11 @@ public final class VirtualBurnerTransport: MMCTransport {
         case .closeTrackSession:
             let fn = cdb[2] & 0x07
             if fn == MMCCDB.CloseFunction.finalize.rawValue
-                || ((profile == 0x0011 || profile == 0x001B) && fn == MMCCDB.CloseFunction.closeSession.rawValue) {
+                || ((profile == 0x0011 || profile == 0x001B || MMCCDB.isCDProfile(profile)) && fn == MMCCDB.CloseFunction.closeSession.rawValue) {
                 finalized = true
             }
             return .good
-        case .preventAllowMediumRemoval:
+        case .setCDSpeed, .preventAllowMediumRemoval:
             return .good
         case .startStopUnit:
             if cdb.count > 4 && (cdb[4] & 0x03) == 0x02 { ejected = true }
@@ -341,6 +401,17 @@ public final class VirtualBurnerTransport: MMCTransport {
 // MARK: - Probe & progress
 
 public struct DiscProbe: Sendable, Hashable {
+    public var revision: String = ""
+    public var writeSpeedsKBs: [UInt32] = []
+
+    /// Do not infer intermediate strategies from the drive maximum.
+    public func offersFixedSpeed(_ speed: BurnSpeed) -> Bool {
+        guard speed != .max else { return false }
+        if !isBDRSRM { return speed.rawValue <= (maxWriteSpeedX ?? Int.max) }
+        if writeSpeedsKBs.isEmpty { return speed == .x2 }
+        return writeSpeedsKBs.contains { speed.matches($0) }
+    }
+
     public var vendor: String
     public var product: String
     public var profile: UInt16
@@ -361,42 +432,60 @@ public struct DiscProbe: Sendable, Hashable {
     public var mediaID: String? = nil
     /// True when the inserted disc is a writable single-layer DVD-R Sequential (`0x0011`) or DVD+R (`0x001B`).
     public var isDVDR: Bool { profile == 0x0011 || profile == 0x001B }
-    public var isSupportedWritableProfile: Bool { isBDRSRM || isDVDR }
+    public var isCD: Bool { MMCCDB.isCDProfile(profile) }
+    public var isSupportedWritableProfile: Bool { isBDRSRM || isDVDR || isCD }
     public var detectedDiscFormat: DiscFormat? {
         if isBDRSRM { return .bdr25 }
         if isDVDR { return .dvdr47 }
+        if isCD { return .cdr700 }
         return nil
     }
     /// Calibrated spiral stock preset matching `mediaID` (or `.dvdR47` for blank DVD-R/DVD+R).
     public var detectedMediaPreset: BluRayMediaPreset? {
         if isDVDR { return .dvdR47 }
+        if isCD { return .cdR700 }
         return mediaID.flatMap(BluRayMediaPreset.matching(mediaID:))
     }
+    /// Writing sectors does not establish optical contrast. Keep this advisory
+    /// separate from MMC readiness and never substitute an unmeasured stock.
+    public var opticalWarning: String? {
+        guard isBDRSRM else { return nil }
+        guard let detected = detectedMediaPreset else {
+            return "No verified preset for this media ID. Check contrast with calibration rings before a full burn."
+        }
+        if detected == .cmcmagBA5 && product.uppercased().contains("BDR-UD03") {
+            return "A BDR-UD03 with CMC BA5 produced no visible image in a reported burn. Check contrast with calibration rings first."
+        }
+        return nil
+    }
+
     /// Top write speed expressed as a media multiple (`1× = 4495 kB/s` BD-R, `1385 kB/s` DVD-R).
     public var maxWriteSpeedX: Int? {
-        let base = isDVDR ? Double(DVD.oneXKilobytesPerSecond) : 4495.0
+        let base = detectedDiscFormat?.oneXKilobytesPerSecond ?? 4495.0
         return maxWriteSpeedKBs.map { max(1, Int((Double($0) / base).rounded())) }
     }
 
     /// Single-layer capacity guard: 25 GB BD-R (`<= 13M` sectors) or 4.7 GB DVD-R/DVD+R (`<= 2.4M` sectors).
     public var isSingleLayerCapacity: Bool {
+        if isCD { return freeBlocks > 0 && freeBlocks <= 360_000 }
         if isDVDR { return freeBlocks > 0 && freeBlocks <= 2_400_000 }
         return freeBlocks > 0 && freeBlocks <= 13_000_000
     }
 
     public var ready: Bool {
-        isSupportedWritableProfile && isBlank && (isDVDR || zeroSpareAreas) && trackStartLBA == 0
+        isSupportedWritableProfile && isBlank && (isDVDR || isCD || zeroSpareAreas) && trackStartLBA == 0
             && nwaValid && nextWritableAddress == 0 && isSingleLayerCapacity
     }
 
     /// Why the disc cannot be burned, nil when `ready`.
     public var notReadyReason: String? {
-        if !isSupportedWritableProfile { return "insert a blank BD-R or DVD-R (found \(profileName))" }
+        if !isSupportedWritableProfile { return "insert a blank BD-R, DVD-R, DVD+R, CD-R or CD-RW (found \(profileName))" }
         if !isBlank { return "disc is not blank" }
-        if !isDVDR && !zeroSpareAreas { return "disc is formatted with spare areas" }
+        if isBDRSRM && !zeroSpareAreas { return "disc is formatted with spare areas" }
         if trackStartLBA != 0 { return "track 1 does not start at LBA 0" }
         if !nwaValid || nextWritableAddress != 0 { return "disc is not writable from LBA 0" }
         if !isSingleLayerCapacity {
+            if isCD { return "not a standard CD-R or CD-RW" }
             return isDVDR ? "not a 4.7 GB single-layer DVD-R / DVD+R" : "not a 25 GB single-layer BD-R"
         }
         return nil
@@ -438,6 +527,9 @@ public struct BurnProgress: Sendable, Hashable {
     public var throughputMBs: Double
     public var radiusMm: Double
     public var usedWrite10Fallback: Bool = false
+    public var nominalStartKBs: UInt32?
+    public var nominalEndKBs: UInt32?
+    public var verifiedSectorCount = 0
     /// Seconds since the first cluster went to the drive.
     public var elapsedSeconds: Double = 0
     /// Smoothed speed over the last few seconds, MB/s.
@@ -567,11 +659,15 @@ public struct BurnETATracker: Sendable {
 public enum BurnSource: Sendable {
     case writer(HybridISOWriter)
     case isoFile(URL)
+    case driveTest(DriveTestImage)
 
     /// 64 KiB clusters the source will produce (a partial final cluster of
     /// an ISO file is zero-padded).
     func clusterCount() throws -> Int {
         switch self {
+        case .driveTest(let image):
+            try image.validate()
+            return image.clusters
         case .writer(let w):
             return w.plan.totalClusters
         case .isoFile(let url):
@@ -667,12 +763,17 @@ public actor OpticalBurner {
                 revision: string(&info.revision), bsdName: bsd.isEmpty ? nil : bsd, interconnect: string(&info.interconnect),
                 kind: info.kind == 2 ? .bd : (info.kind == 1 ? .dvd : .cd), isVirtual: false))
         }
-        if includeVirtual { drives.append(.virtualDryRun) }
+        if includeVirtual { drives += [.virtualCDDryRun, .virtualDryRun] }
         return drives
     }
 
     static func makeTransport(_ drive: OpticalDrive, simulatedMBs: Double?) throws -> MMCTransport {
-        drive.isVirtual ? VirtualBurnerTransport(simulatedMBs: simulatedMBs) : try IOKitTransport(entryID: drive.id)
+        if drive.isVirtual {
+            return VirtualBurnerTransport(simulatedMBs: simulatedMBs,
+                                          maxWriteSpeedKBs: drive.kind == .cd ? 4_234 : 53_940,
+                                          profile: drive.kind == .cd ? MMCCDB.cdRWProfile : 0x0041)
+        }
+        return try IOKitTransport(entryID: drive.id)
     }
 
     /// Thread-safe cancellation flag bridged from Swift Task cancellation into
@@ -766,6 +867,9 @@ public actor OpticalBurner {
             do {
                 if isCancelled() { throw BurnError.cancelled }
                 try source.validatedClusterCount()
+                if case .driveTest(let image) = source, drive.isVirtual || image.driveID != drive.id {
+                    throw BurnError.notReady("Drive or media changed. Check the calibration before burning.")
+                }
                 let transport = try Self.makeTransport(drive, simulatedMBs: simulatedMBs)
                 defer {
                     if let v = transport as? VirtualBurnerTransport { dryRun = (v.log, v.bytesWritten) }
@@ -912,12 +1016,22 @@ public actor OpticalBurner {
         public var warnings: [String]
     }
 
-    public nonisolated static func linuxFallbackCommands(isoPath: String, device: String = "/dev/sr0") -> FallbackCommands {
+    public nonisolated static func linuxFallbackCommands(isoPath: String, device: String = "/dev/sr0",
+                                                          format: DiscFormat = .bdr25) -> FallbackCommands {
         func quote(_ v: String) -> String {
             v.range(of: "^[A-Za-z0-9_./:=@-]+$", options: .regularExpression) != nil
                 ? v : "'" + v.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
         let iso = quote(isoPath), dev = quote(device)
+        if format == .cdr700 {
+            return FallbackCommands(
+                xorriso: "xorriso -as cdrecord -v dev=\(dev) -tao -data -nopad \(iso)",
+                cdrskin: "cdrskin -v dev=\(dev) -tao -data -nopad \(iso)",
+                findDrive: "xorriso -devices",
+                checklist: ["Use a blank CD-R or CD-RW and a single Mode 1 data track."],
+                warnings: []
+            )
+        }
         return FallbackCommands(
             xorriso: "xorriso -as cdrecord -v dev=\(dev) -dao \(iso)",
             cdrskin: "cdrskin -v dev=\(dev) stream_recording=on -dao \(iso)",
@@ -1013,17 +1127,35 @@ struct BurnSession {
         }
     }
 
-    func readTrackInformation(cancellable: Bool = false) throws -> MMCCDB.TrackInformation {
-        MMCCDB.parseTrackInformation(try read("READ TRACK INFORMATION", MMCCDB.readTrackInformation(), length: 48,
-                                              minimumLength: 36, cancellable: cancellable))
+    func readTrackInformation(track: UInt32 = 1, isCD: Bool = false,
+                              cancellable: Bool = false) throws -> MMCCDB.TrackInformation {
+        let name = "READ TRACK INFORMATION"
+        let minimumLength = isCD ? 28 : 36
+        let response = try read(name, MMCCDB.readTrackInformation(track: track), length: 48,
+                                minimumLength: minimumLength, cancellable: cancellable)
+        let declaredLength = Int(MMCCDB.be16(response, 0)) + 2
+        guard declaredLength <= response.count else {
+            throw BurnError.command(name, "truncated response (\(response.count)/\(declaredLength) bytes)")
+        }
+        guard declaredLength >= minimumLength else {
+            throw BurnError.command(name, "invalid declared length (\(declaredLength) bytes)")
+        }
+        return MMCCDB.parseTrackInformation(Array(response.prefix(declaredLength)))
     }
 
     func probe(cancellable: Bool = false) throws -> DiscProbe {
         try run("TEST UNIT READY", MMCCDB.testUnitReady(), retries: 80, cancellable: cancellable)
         let inquiry = MMCCDB.parseInquiry(try read("INQUIRY", MMCCDB.inquiry(), length: 96, minimumLength: 36,
                                                    cancellable: cancellable))
-        let profile = MMCCDB.currentProfile(try read("GET CONFIGURATION", MMCCDB.getConfiguration(), length: 8,
-                                                     minimumLength: 8, cancellable: cancellable))
+        let currentProfile = MMCCDB.currentProfile(try read("GET CONFIGURATION", MMCCDB.getConfiguration(), length: 8,
+                                                            minimumLength: 8, cancellable: cancellable))
+        let atip = if MMCCDB.isCDProfile(currentProfile) || currentProfile == 0 || currentProfile == 0x0008 {
+            try readOptional("READ ATIP", MMCCDB.readATIP(), length: 32, minimumLength: 16,
+                             cancellable: cancellable).flatMap(MMCCDB.parseATIP)
+        } else {
+            nil as (profile: UInt16, sectors: UInt32)?
+        }
+        let profile = (currentProfile == 0 || currentProfile == 0x0008) ? (atip?.profile ?? currentProfile) : currentProfile
         // A drive without Real-Time Streaming answers with the 8-byte header
         // alone (or rejects the query): that means WRITE(10), not a failure.
         let streaming = try readOptional(
@@ -1035,13 +1167,25 @@ struct BurnSession {
         let format = MMCCDB.parseFormatCapacities(
             try readOptional("READ FORMAT CAPACITIES", MMCCDB.readFormatCapacities(), length: 252, minimumLength: 12,
                              cancellable: cancellable) ?? [])
-        let track = try readTrackInformation(cancellable: cancellable)
+        let isCD = MMCCDB.isCDProfile(profile)
+        let track: MMCCDB.TrackInformation
+        if isCD, disc.isBlank {
+            do {
+                track = try readTrackInformation(track: 0xFF, isCD: true, cancellable: cancellable)
+            } catch BurnError.cancelled {
+                throw BurnError.cancelled
+            } catch {
+                track = try readTrackInformation(isCD: true, cancellable: cancellable)
+            }
+        } else {
+            track = try readTrackInformation(isCD: isCD, cancellable: cancellable)
+        }
         // Optional write-speed capability query (MMC GET PERFORMANCE Type 0x03).
-        let perfMaxSpeed = try readOptional(
+        let speedResponse = try readOptional(
             "GET PERFORMANCE",
             MMCCDB.getPerformanceWriteSpeeds(maxDescriptors: 16),
             length: 8 + 16 * 16, minimumLength: 8, cancellable: cancellable
-        ).flatMap(MMCCDB.maxWriteSpeedKBs)
+        ) ?? []
         // Optional BD-R Media ID query (MMC READ DISC STRUCTURE 0xAD, Media Type 01h, Format 00h).
         let mediaID: String? = (profile == 0x0041 || profile == 0x0042 || profile == 0x0043)
             ? try readOptional(
@@ -1050,12 +1194,17 @@ struct BurnSession {
                 length: 256, minimumLength: 116, cancellable: cancellable
             ).flatMap(MMCCDB.parseBDDiscMediaID)
             : nil
-        return DiscProbe(
+        var result = DiscProbe(
             vendor: inquiry.vendor, product: inquiry.product, profile: profile, profileName: MMCCDB.profileName(profile),
             isBDRSRM: profile == 0x0041, isBlank: disc.isBlank, zeroSpareAreas: format?.isUnformatted ?? false,
             trackStartLBA: track.trackStartLBA, nwaValid: track.nwaValid, nextWritableAddress: track.nextWritableAddress,
-            freeBlocks: track.freeBlocks, supportsStreamingWrite: streaming, maxWriteSpeedKBs: perfMaxSpeed,
+            freeBlocks: track.freeBlocks > 0 ? track.freeBlocks : (atip?.sectors ?? 0),
+            supportsStreamingWrite: !MMCCDB.isCDProfile(profile) && streaming, maxWriteSpeedKBs: MMCCDB.maxWriteSpeedKBs(speedResponse),
             mediaID: mediaID)
+        result.revision = inquiry.revision
+        result.writeSpeedsKBs = MMCCDB.parseWriteSpeedDescriptors(speedResponse)
+            .map(\.writeSpeedKBs).filter { $0 > 0 && $0 != .max }
+        return result
     }
 
     /// Send `cdb` exactly once, then wait for the drive to report ready.
@@ -1136,9 +1285,25 @@ struct BurnSession {
         emit(progress)
 
         let probe = try probe(cancellable: true)
+        // The user can exchange media while the burn master is being prepared.
+        let expected: DriveCalibrationKey?
+        switch source {
+        case .writer(let writer): expected = writer.calibrationKey
+        case .driveTest(let image): expected = image.key
+        case .isoFile: expected = nil
+        }
+        if let expected,
+           expected != DriveCalibrationKey(probe: probe, isVirtual: false, speed: speed) {
+            throw BurnError.notReady("Drive or media changed. Check the calibration before burning.")
+        }
         guard probe.isSupportedWritableProfile else { throw BurnError.wrongProfile(probe.profileName) }
         guard probe.isBlank else { throw BurnError.notBlank }
-        guard probe.isDVDR || probe.zeroSpareAreas else { throw BurnError.spareAreasFormatted }
+        if case .writer(let writer) = source,
+           writer.plan.discFormat != probe.detectedDiscFormat,
+           writer.plan.discFormat == .cdr700 || probe.isCD {
+            throw BurnError.wrongProfile(probe.profileName)
+        }
+        guard probe.isDVDR || probe.isCD || probe.zeroSpareAreas else { throw BurnError.spareAreasFormatted }
         guard probe.trackStartLBA == 0 else { throw BurnError.trackNotAtZero(probe.trackStartLBA) }
         guard probe.nwaValid, probe.nextWritableAddress == 0 else {
             throw BurnError.notWritableFromStart(nwaValid: probe.nwaValid, nextWritableAddress: probe.nextWritableAddress)
@@ -1149,18 +1314,45 @@ struct BurnSession {
         }
         if isCancelled() { throw BurnError.cancelled }
 
+        if probe.isCD {
+            let response = try read("MODE SENSE(10)", MMCCDB.modeSenseWriteParameters(), length: 64,
+                                    minimumLength: 18, cancellable: true)
+            guard var parameters = MMCCDB.cdMode1Parameters(response) else {
+                throw BurnError.command("MODE SENSE(10)", "missing CD Write Parameters page")
+            }
+            let select = MMCCDB.modeSelectWriteParameters(length: UInt16(parameters.count))
+            let transferred = try parameters.withUnsafeMutableBytes { buffer in
+                try run("MODE SELECT(10)", select, direction: .write, buffer: buffer, cancellable: true).transferred
+            }
+            guard transferred == UInt64(parameters.count) else {
+                throw BurnError.command("MODE SELECT(10)", "short write transfer (\(transferred)/\(parameters.count) bytes)")
+            }
+        }
+
         // Optional commands may only be skipped when the drive says it does
         // not implement them. Any other failure stops here, disc untouched.
         progress.stage = .settingSpeed
         emit(progress)
         let targetKBs = speed.resolvedKilobytesPerSecond(probe: probe)
-        var descriptor = MMCCDB.performanceDescriptor(startLBA: 0, endLBA: UInt32(sectors - 1),
-                                                      readKBs: targetKBs, writeKBs: targetKBs)
-        try descriptor.withUnsafeMutableBytes { buffer in
-            _ = try runOnceAndPollReady("SET STREAMING", MMCCDB.setStreaming(), direction: .write, buffer: buffer,
-                                        timeout: Self.shortTimeout, pollDeadlineSeconds: 60,
-                                        skipIf: { $0.isUnsupportedCommand })
+        let fast = probe.isBDRSRM && (speed == .x4 || speed == .x6)
+        if fast && !probe.offersFixedSpeed(speed) {
+            throw BurnError.notReady("The drive does not offer this speed for the loaded disc.")
         }
+        if probe.isCD {
+            try runOnceAndPollReady("SET CD SPEED", MMCCDB.setCDSpeed(writeKBs: targetKBs),
+                                    timeout: Self.shortTimeout, pollDeadlineSeconds: 60,
+                                    skipIf: { $0.isUnsupportedCommand })
+        } else {
+            var descriptor = MMCCDB.performanceDescriptor(startLBA: 0, endLBA: UInt32(sectors - 1),
+                                                          readKBs: targetKBs, writeKBs: targetKBs)
+            let accepted = try descriptor.withUnsafeMutableBytes { buffer in
+                try runOnceAndPollReady("SET STREAMING", MMCCDB.setStreaming(), direction: .write, buffer: buffer,
+                                            timeout: Self.shortTimeout, pollDeadlineSeconds: 60,
+                                            skipIf: { $0.isUnsupportedCommand })
+            }
+            if fast && !accepted { throw BurnError.notReady("The drive rejected the requested speed.") }
+        }
+
         if isCancelled() { throw BurnError.cancelled }
 
         progress.stage = .calibrating
@@ -1168,9 +1360,23 @@ struct BurnSession {
         try runOnceAndPollReady("SEND OPC INFORMATION", MMCCDB.sendOpcInformation(), timeout: 120_000,
                                 pollDeadlineSeconds: 120, skipIf: { $0.isUnsupportedCommand })
 
+        if fast {
+            // Zoned strategies can start at 2×. The outer rate must match the request.
+            let reply = try read("GET PERFORMANCE", MMCCDB.nominalWritePerformance,
+                                 length: 8 + 64 * 16, minimumLength: 24, cancellable: true)
+            guard let rates = MMCCDB.nominalWriteRates(reply), speed.matches(rates.end),
+                  rates.start <= rates.end || speed.matches(rates.start) else {
+                throw BurnError.notReady("The drive did not confirm the requested speed. Choose a lower speed.")
+            }
+            progress.nominalStartKBs = rates.start
+            progress.nominalEndKBs = rates.end
+        }
+        let sampleLBAs: [UInt32] = fast || expected != nil ? [0, UInt32(sectors / 2), UInt32(sectors - 1)] : []
+        var samples: [UInt32: [UInt8]] = [:]
+
         progress.stage = .writing
         // WRITE(12) streaming only on drives that advertise feature 0107h.
-        var useWrite10 = !probe.supportsStreamingWrite
+        var useWrite10 = probe.isCD || !probe.supportsStreamingWrite
         var batchSize = max(1, writeBatchClusters)
         progress.usedWrite10Fallback = useWrite10
         emit(progress)
@@ -1191,7 +1397,11 @@ struct BurnSession {
             guard raw.count == expectedBytes else {
                 throw BurnError.command("WRITE", "source produced a \(raw.count)-byte batch (expected \(expectedBytes))")
             }
-            try writeClusterBatch(raw, batchCount: batchCount, lba: &lba, useWrite10: &useWrite10,
+            for sample in sampleLBAs where sample >= lba && Int(sample - lba) < expectedBytes / 2048 {
+                let offset = Int(sample - lba) * 2048
+                samples[sample] = Array(raw[offset..<(offset + 2048)])
+            }
+            try writeClusterBatch(raw, batchCount: batchCount, lba: &lba, isCD: probe.isCD, useWrite10: &useWrite10,
                                   writeBatchClusters: &batchSize, progress: &progress)
             progress.usedWrite10Fallback = useWrite10
             let now = Self.now
@@ -1204,9 +1414,11 @@ struct BurnSession {
                 progress.elapsedSeconds = live.elapsedSeconds
                 progress.recentThroughputMBs = live.recentThroughputMBs
                 progress.estimatedRemainingSeconds = live.estimatedRemainingSeconds
-                progress.radiusMm = probe.isDVDR
-                    ? DVD.geometry.radiusAfterClusters(progress.clustersWritten)
-                    : BD.geometry.radiusAfterClusters(progress.clustersWritten)
+                switch probe.detectedDiscFormat {
+                case .cdr700: progress.radiusMm = CD.radius(afterClusters: progress.clustersWritten)
+                case .dvdr47: progress.radiusMm = DVD.geometry.radiusAfterClusters(progress.clustersWritten)
+                default: progress.radiusMm = BD.geometry.radiusAfterClusters(progress.clustersWritten)
+                }
                 emit(progress)
             }
         }
@@ -1232,9 +1444,11 @@ struct BurnSession {
         // request; FINALIZE closes any open track itself, and the disc
         // status check below is the verdict either way.
         try runOnceAndPollReady("CLOSE TRACK", MMCCDB.closeTrackSession(.closeTrack, track: 1), timeout: Self.longTimeout,
-                                skipIf: { $0.key == 0x5 })
+                                skipIf: { !probe.isCD && $0.key == 0x5 })
         enter(.finalizing)
-        if probe.isDVDR {
+        if probe.isCD {
+            try runOnceAndPollReady("CLOSE SESSION", MMCCDB.closeTrackSession(.closeSession, track: 0), timeout: Self.longTimeout)
+        } else if probe.isDVDR {
             // MMC-5 DVD-R Sequential (0x0011) closes border/finalizes via closeSession (0x02);
             // DVD+R (0x001B) closes session (0x02) then optionally finalizes (0x06).
             try runOnceAndPollReady("CLOSE SESSION", MMCCDB.closeTrackSession(.closeSession, track: 0),
@@ -1251,6 +1465,13 @@ struct BurnSession {
         guard disc.discStatus == 2 else {
             throw BurnError.command("FINALIZE", "disc did not finalize (status \(disc.discStatus))")
         }
+        for sample in sampleLBAs {
+            let bytes = try read("READ(10)", MMCCDB.readSector(sample), length: 2048)
+            guard let expectedBytes = samples[sample], bytes == expectedBytes else {
+                throw BurnError.command("READ(10)", "Sector verification failed at LBA \(sample).")
+            }
+            progress.verifiedSectorCount += 1
+        }
         enter(.completed)
     }
 
@@ -1260,7 +1481,7 @@ struct BurnSession {
     /// downgrades `writeBatchClusters = 1` and replays the batch one cluster
     /// at a time without losing the disc.
     private func writeClusterBatch(_ raw: UnsafeMutableRawBufferPointer, batchCount: Int, lba: inout UInt32,
-                                   useWrite10: inout Bool, writeBatchClusters: inout Int,
+                                   isCD: Bool, useWrite10: inout Bool, writeBatchClusters: inout Int,
                                    progress: inout BurnProgress) throws {
         if batchCount == 1 {
             try writeSingleCluster(raw, lba: lba, useWrite10: &useWrite10)
@@ -1290,7 +1511,7 @@ struct BurnSession {
             }
             throw BurnError.command(cmdName, Self.describe(r))
         }
-        let track = try readTrackInformation()
+        let track = try readTrackInformation(isCD: isCD)
         guard track.nwaValid, track.nextWritableAddress == 0 else {
             let reason = isShort ? "short transfer \(r.transferred) / \(expectedBytes) bytes" : Self.describe(r)
             throw BurnError.command(cmdName, "\(reason); the disc is no longer blank, not retrying single-cluster")
@@ -1360,8 +1581,12 @@ struct BurnSession {
                 }
                 produced += batch.clusterCount
             }
+        case .driveTest(let image):
+            let handle = try FileHandle(forReadingFrom: image.url)
+            defer { try? handle.close() }
+            try image.validate(handle)
+            try streamISO(handle, limit: limit, maxBatchClusters: maxBatchClusters, body)
         case .isoFile(let url):
-            let clusterSize = BD.payloadBytesPerCluster
             let handle: FileHandle
             do {
                 handle = try FileHandle(forReadingFrom: url)
@@ -1369,36 +1594,42 @@ struct BurnSession {
                 throw BurnError.sourceUnreadable("\(url.lastPathComponent): \(error.localizedDescription)")
             }
             defer { try? handle.close() }
-            var buffer = [UInt8](repeating: 0, count: max(1, maxBatchClusters()) * clusterSize)
-            var produced = 0
-            while produced < limit {
-                let wantClusters = min(max(1, maxBatchClusters()), limit - produced)
-                let wantBytes = wantClusters * clusterSize
-                if buffer.count < wantBytes { buffer = [UInt8](repeating: 0, count: wantBytes) }
-                var totalRead = 0
-                while totalRead < wantBytes {
-                    guard let more = try handle.read(upToCount: wantBytes - totalRead), !more.isEmpty else { break }
-                    more.withUnsafeBytes { src in
-                        buffer.withUnsafeMutableBytes { dst in
-                            dst.baseAddress!.advanced(by: totalRead).copyMemory(from: src.baseAddress!, byteCount: more.count)
-                        }
-                    }
-                    totalRead += more.count
-                }
-                if totalRead == 0 { break }
-                let gotClusters = (totalRead + clusterSize - 1) / clusterSize
-                let paddedBytes = gotClusters * clusterSize
-                if totalRead < paddedBytes {
-                    _ = buffer.withUnsafeMutableBytes { dst in
-                        memset(dst.baseAddress!.advanced(by: totalRead), 0, paddedBytes - totalRead)
+            try streamISO(handle, limit: limit, maxBatchClusters: maxBatchClusters, body)
+        }
+    }
+
+    private func streamISO(_ handle: FileHandle, limit: Int, maxBatchClusters: () -> Int,
+                           _ body: (UnsafeMutableRawBufferPointer, Int) throws -> Void) throws {
+        let clusterSize = BD.payloadBytesPerCluster
+        var buffer = [UInt8](repeating: 0, count: max(1, maxBatchClusters()) * clusterSize)
+        var produced = 0
+        while produced < limit {
+            let wantClusters = min(max(1, maxBatchClusters()), limit - produced)
+            let wantBytes = wantClusters * clusterSize
+            if buffer.count < wantBytes { buffer = [UInt8](repeating: 0, count: wantBytes) }
+            var totalRead = 0
+            while totalRead < wantBytes {
+                guard let more = try handle.read(upToCount: wantBytes - totalRead), !more.isEmpty else { break }
+                more.withUnsafeBytes { src in
+                    buffer.withUnsafeMutableBytes { dst in
+                        dst.baseAddress!.advanced(by: totalRead).copyMemory(from: src.baseAddress!, byteCount: more.count)
                     }
                 }
-                try buffer.withUnsafeMutableBytes { full in
-                    let slice = UnsafeMutableRawBufferPointer(start: full.baseAddress!, count: paddedBytes)
-                    try body(slice, gotClusters)
-                }
-                produced += gotClusters
+                totalRead += more.count
             }
+            if totalRead == 0 { break }
+            let gotClusters = (totalRead + clusterSize - 1) / clusterSize
+            let paddedBytes = gotClusters * clusterSize
+            if totalRead < paddedBytes {
+                _ = buffer.withUnsafeMutableBytes { dst in
+                    memset(dst.baseAddress!.advanced(by: totalRead), 0, paddedBytes - totalRead)
+                }
+            }
+            try buffer.withUnsafeMutableBytes { full in
+                let slice = UnsafeMutableRawBufferPointer(start: full.baseAddress!, count: paddedBytes)
+                try body(slice, gotClusters)
+            }
+            produced += gotClusters
         }
     }
 }

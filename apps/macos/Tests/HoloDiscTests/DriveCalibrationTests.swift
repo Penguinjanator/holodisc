@@ -1,0 +1,251 @@
+import Foundation
+import Testing
+@testable import HoloDiscCore
+
+extension ParallaxTests {
+    @Test func driveProfileRequiresAnExactPhysicalMatch() throws {
+        let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "VERBAT IMe"))
+        var probe = try session.probe()
+        #expect(probe.revision == "1.0")
+        probe.vendor = "  Buffalo "
+        probe.product = "Optical Drive"
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        let profile = try #require(DriveCalibration(key: key, stock: .standard, bars: 3))
+        #expect(profile.trim == -3)
+        #expect(DriveCalibration(key: key, stock: .standard, bars: 0) == nil)
+        #expect(DriveCalibration(key: key, stock: .dvdR47, bars: 1) == nil)
+        #expect(DriveCalibration.lookup(key, in: Data()) == nil)
+        let data = profile.updating(Data(), confirmedVisible: true)
+        probe.vendor = "BUFFALO"
+        probe.mediaID = " verbat ime "
+        func lookup(_ p: DiscProbe, virtual: Bool = false, speed: BurnSpeed = .x2) -> DriveCalibration? {
+            DriveCalibration.lookup(DriveCalibrationKey(probe: p, isVirtual: virtual, speed: speed), in: data)
+        }
+        #expect(lookup(probe) == profile)
+        #expect(lookup(probe, virtual: true) == nil)
+        #expect(lookup(probe, speed: .x4) == nil)
+        #expect(lookup(probe, speed: .max) == nil)
+        for path in [\DiscProbe.vendor, \.product, \.revision] {
+            var changed = probe
+            changed[keyPath: path] += "2"
+            #expect(lookup(changed) == nil)
+        }
+        var changed = probe
+        changed.mediaID = "VERBAT IMf"
+        #expect(lookup(changed) == nil)
+        changed = probe
+        changed.isBlank = false
+        #expect(lookup(changed) == nil)
+        changed = probe
+        changed.revision = ""
+        #expect(lookup(changed) == nil)
+        let removed = profile.updating(data, confirmedVisible: false)
+        #expect(DriveCalibration.lookup(key, in: removed) == nil)
+        var original = DiscProject.starter()
+        original.mediaPreset = .cmcmagBA5
+        original.spiralShearTrimDeg = 6
+        let result = profile.applying(to: original)
+        #expect(result.mediaPreset == .standard && result.spiralShearTrimDeg == -3)
+        #expect(original.mediaPreset == .cmcmagBA5 && original.spiralShearTrimDeg == 6)
+        original.mediaPreset = .dvdR47
+        #expect(profile.applying(to: original) == original)
+    }
+
+    @Test func driveTestChecksHeaderLengthAndFreshProbeBeforeWriting() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let transport = VirtualBurnerTransport(mediaID: "CMCMAG BA5")
+        let session = BurnSession(transport: transport)
+        let probe = try session.probe()
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        var bytes = Data(repeating: 0x20, count: 2048)
+        bytes.replaceSubrange(0..<7, with: [1, 67, 68, 48, 48, 49, 1])
+        bytes.replaceSubrange(80..<88, with: [0, 0, 64, 0, 0, 64, 0, 0])
+        bytes.replaceSubrange(128..<132, with: [0, 8, 8, 0])
+        let stock = "HD_STOCK_CMCMAGBA5"
+        bytes.replaceSubrange(8..<(8 + stock.utf8.count), with: stock.utf8)
+        try Data().write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        // Sparse fixture. No calibration payload or physical burner is needed.
+        try file.truncate(atOffset: 8_589_934_592)
+        try file.seek(toOffset: 32768)
+        try file.write(contentsOf: bytes)
+        #expect(throws: BurnError.self) { _ = try DriveTestImage(url: url, key: key, driveID: 8) }
+        try file.seek(toOffset: 32768 + 40)
+        try file.write(contentsOf: Data("HD_DRIVE_TEST".utf8))
+        let image = try DriveTestImage(url: url, key: key, driveID: 8)
+        #expect(image.stock == .cmcmagBA5)
+        #expect(try BurnSource.driveTest(image).validatedClusterCount() == 131_072)
+        #expect(image.result(after: .cancelled, bars: 2) == nil)
+        #expect(image.result(after: .failed("cancelled"), bars: 2) == nil)
+        #expect(image.result(after: .completed, bars: 0) == nil)
+        transport.mediaID = "VERBAT IMe"
+        let oldResult = try #require(image.result(after: .completed, bars: 2))
+        #expect(oldResult.key.mediaID == "CMCMAG BA5" && oldResult.trim == -6)
+        #expect(throws: BurnError.self) {
+            try session.run(source: .driveTest(image), speed: .x2) { _ in }
+        }
+        #expect(transport.writeCommandCount == 0)
+        try file.seek(toOffset: 32768 + 8)
+        try file.write(contentsOf: Data("HD_STOCK_STANDARD".padding(toLength: 32, withPad: " ", startingAt: 0).utf8))
+        let standard = try DriveTestImage(url: url, key: key, driveID: 8)
+        #expect(standard.stock == .standard)
+        #expect(throws: BurnError.self) { try image.validate() }
+        try file.truncate(atOffset: 8_589_934_591)
+        #expect(throws: BurnError.self) { try image.validate() }
+    }
+}
+
+extension ParallaxTests {
+    @Test func fastBurnRequiresAnAdvertisedAndNegotiatedStrategy() throws {
+        let writer = try labWriter()
+        let noList = ScriptedTransport(VirtualBurnerTransport(maxWriteSpeedKBs: nil))
+        #expect(runBurn(noList, .writer(writer), speed: .x4).isFailure)
+        #expect(noList.writes.isEmpty)
+        let missing = ScriptedTransport()
+        missing.rewrite = { cdb, buffer, result in
+            if cdb[0] == 0xAC, cdb[10] == 3, let buffer {
+                // Keep 12× and 2×, remove 4× and 6×.
+                for i in 24..<56 { buffer[i] = 0 }
+            }
+            return result
+        }
+        let probe = try BurnSession(transport: missing).probe()
+        #expect(probe.maxWriteSpeedX == 12 && !probe.offersFixedSpeed(.x4) && !probe.offersFixedSpeed(.x6))
+        #expect(probe.offersFixedSpeed(.x2))
+        #expect(runBurn(missing, .writer(writer), speed: .x6).isFailure)
+        #expect(missing.writes.isEmpty)
+
+        let slower = ScriptedTransport()
+        slower.rewrite = { cdb, buffer, result in
+            if cdb == MMCCDB.nominalWritePerformance, let buffer {
+                buffer[22] = 0x23
+                buffer[23] = 0x20
+            }
+            return result
+        }
+        #expect(runBurn(slower, .writer(writer), speed: .x4).isFailure)
+        #expect(slower.writes.isEmpty)
+    }
+
+    @Test func zonedBurnVerifiesSamplesAndRejectsBadReadback() throws {
+        for corrupt in [false, true] {
+            let transport = ScriptedTransport()
+            transport.rewrite = { cdb, buffer, response in
+                guard let buffer else { return response }
+                if cdb == MMCCDB.nominalWritePerformance {
+                    buffer[14] = 0x23
+                    buffer[15] = 0x20
+                }
+                if corrupt, cdb[0] == 0x28, MMCCDB.be32(cdb, 2) == 1024 { buffer[0] ^= 1 }
+                return response
+            }
+            let result = runBurn(transport, .writer(try labWriter()), speed: .x6)
+            #expect(result.last?.nominalStartKBs == 8992)
+            #expect(result.last?.nominalEndKBs == 26970)
+            #expect(result.isFailure == corrupt)
+            #expect(result.last?.verifiedSectorCount == (corrupt ? 1 : 3))
+            if !corrupt {
+                let readbacks = transport.log.filter { $0[0] == 0x28 }.map { MMCCDB.be32($0, 2) }
+                #expect(readbacks == [0, 1024, 2047])
+            }
+        }
+    }
+
+    @Test func parallaxISOsRequireExactGeometryAndMediaAndNeverOfferATrim() throws {
+        let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "CMCMAG BA5"))
+        var probe = try session.probe()
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x4))
+        probe.mediaID = "VERBAT IMe"
+        let wrong = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x4))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
+        defer { try? FileManager.default.removeItem(at: file) }
+        for kind in [DriveTestImage.Kind.registration, .parallax] {
+            var pvd = Data(repeating: 32, count: 2048)
+            pvd.replaceSubrange(0..<7, with: [1, 67, 68, 48, 48, 49, 1])
+            pvd.replaceSubrange(40..<(40 + kind.rawValue.utf8.count), with: kind.rawValue.utf8)
+            let count = UInt32(kind.clusters * 32).littleEndian
+            pvd.replaceSubrange(80..<84, with: withUnsafeBytes(of: count) { Array($0) })
+            pvd.replaceSubrange(84..<88, with: withUnsafeBytes(of: count) { Array($0.reversed()) })
+            pvd.replaceSubrange(128..<132, with: [0, 8, 8, 0])
+            pvd.replaceSubrange(8..<13, with: "MACOS".utf8)
+            try Data().write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            let size = UInt64(kind.clusters * BD.payloadBytesPerCluster)
+            try handle.truncate(atOffset: size)
+            try handle.seek(toOffset: 32768)
+            try handle.write(contentsOf: pvd)
+            #expect(throws: BurnError.self) { _ = try DriveTestImage(url: file, key: key, driveID: 8) }
+            #expect(throws: BurnError.self) {
+                _ = try DriveTestImage(url: file, key: wrong, driveID: 8, fullParallax: true)
+            }
+            let image = try DriveTestImage(url: file, key: key, driveID: 8, fullParallax: true)
+            #expect(image.kind == kind)
+            #expect(try BurnSource.driveTest(image).validatedClusterCount() == kind.clusters)
+            #expect(image.result(after: .completed, bars: 3) == nil)
+            for offset in [8, 80, 84, 128, 130] {
+                try handle.seek(toOffset: UInt64(32768 + offset))
+                try handle.write(contentsOf: Data([pvd[offset] ^ 1]))
+                #expect(throws: BurnError.self) { try image.validate() }
+                try handle.seek(toOffset: UInt64(32768 + offset))
+                try handle.write(contentsOf: Data([pvd[offset]]))
+            }
+            try handle.truncate(atOffset: size - 1)
+            #expect(throws: BurnError.self) { try image.validate() }
+        }
+    }
+
+    @Test func bundledCameraAnalyzerRejectsFlatImagesAndResolvesKnownTrim() throws {
+        let size = 800
+        var pixels = [UInt8](repeating: 40, count: size * size)
+        #expect(throws: BurnError.self) { _ = try DrivePhoto.analyze(pixels, side: size) }
+        let trims = DriveCalibration.groupTrims.map { tan(Double($0) * .pi / 180) }
+        let turn = 2 * Double.pi
+        for i in pixels.indices {
+            let x = (Double(i % size) - 399.5) * 0.15
+            let y = (Double(i / size) - 399.5) * 0.15
+            let r = hypot(x, y)
+            guard (30.4...39.14).contains(r) else { continue }
+            let angle = atan2(y, x)
+            for group in 0..<5 {
+                let drift = (0.132 + 0.153 * (r - 34.75) / 7.5) * (trims[group] - trims[2])
+                let relative = angle - Double(group) * turn / 5 - drift
+                let delta = relative - turn * (relative / turn).rounded()
+                for bar in 0...group {
+                    let center = (Double(bar) - Double(group) / 2) * 0.075
+                    if abs(delta - center) < 0.013875 { pixels[i] = 230 }
+                }
+            }
+        }
+        let result = try DrivePhoto.analyze(pixels, side: size)
+        #expect(result.bars == 3 && result.confidence > 0.8)
+    }
+}
+
+extension ParallaxTests {
+    @Test func edgeCorrectionRequiresTheMeasuredDriveAndAnUnadjustedFullStereoProject() throws {
+        let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "CMCMAG BA5"))
+        var probe = try session.probe()
+        probe.vendor = "HL-DT-ST"
+        probe.product = "BD-RE  BP71N"
+        probe.revision = "1.03"
+        var project = DiscProject.starter()
+        project.discSpan = .full
+        project.mediaPreset = .cmcmagBA5
+        project.renderStyle = .stereoParallax3D
+        project.spiralShearTrimDeg = 0
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        #expect(DriveCalibration.edgeCorrection(key, project: project)?.trim == -10)
+        #expect(project.spiralShearTrimDeg == 0)
+        probe.revision = "1.04"
+        let other = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        #expect(DriveCalibration.edgeCorrection(other, project: project) == nil)
+        project.spiralShearTrimDeg = -3
+        #expect(DriveCalibration.edgeCorrection(key, project: project) == nil)
+        project.spiralShearTrimDeg = 0
+        project.discSpan = .quickRing
+        #expect(DriveCalibration.edgeCorrection(key, project: project) == nil)
+    }
+}
