@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import Ajv2020 from "ajv/dist/2020.js";
 import { expect, test } from "vitest";
+import { parseStereoViewPreset, serializeStereoViewPreset } from "./studioTypes";
 import type { HoloDiscProjectPayload } from "../tauriBridge";
 
 const schemaName = "core/schema/holodisc-project.v1.schema.json";
@@ -40,4 +41,29 @@ test("radial groups use portable IDs and bounded transforms", () => {
   for (const fields of [{ groupId: "bad" }, { groupRepeatCount: 17 }, { groupRepeatCount: 0 }, { groupSpacing: 1.1 }]) {
     expect(validate(grouped(fields))).toBe(false);
   }
+});
+
+const stereoProject = {
+  ...trackProject,
+  discFormat: "bdr25",
+  mediaPreset: "cmcmagBA5",
+  renderStyle: "stereoParallax3D",
+  views: 8,
+};
+
+test.each([
+  "continuousFullBand8", "ultraBrightPair", "balancedStereo4", "narrowband8", "narrowband532",
+] as const)("desktop reads %s and writes its canonical project value", stereoViewPreset => {
+  expect(validate({ ...stereoProject, stereoViewPreset }), JSON.stringify(validate.errors)).toBe(true);
+  const preset = parseStereoViewPreset(stereoViewPreset);
+  expect(preset).toBe(stereoViewPreset === "narrowband8" ? "narrowband532" : stereoViewPreset);
+  expect(serializeStereoViewPreset(preset!)).toBe(stereoViewPreset === "narrowband532" ? "narrowband8" : stereoViewPreset);
+});
+
+test("unknown stereo presets are rejected and a missing preset stays unset", () => {
+  expect(parseStereoViewPreset("unknown")).toBeUndefined();
+  expect(validate({ ...stereoProject, stereoViewPreset: "unknown" })).toBe(false);
+  expect(validate.errors?.[0]?.instancePath).toBe("/stereoViewPreset");
+  expect(validate({ ...stereoProject, stereoViewPreset: null })).toBe(true);
+  expect(parseStereoViewPreset(null)).toBeUndefined();
 });

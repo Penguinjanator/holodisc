@@ -661,6 +661,98 @@ struct ViterbiStereoP0P1Tests {
 
     // MARK: - 6. Full-Band Continuous 8-View Stereo (15.2T–5.6T on 4.45T Ultra-Deep UV Dark, Zero Cosine-Warp Cliffs)
 
+    @Test func continuousFullBand8CentersBothEyesUnderWhiteAndPhoneLight() {
+        let preset = StereoViewPreset.continuousFullBand8
+        #expect(GratingCodebook.straightOnLampAngleDeg == 40.5)
+        #expect(GratingCodebook.fullBandLampAngleDeg == 55.1)
+        for illuminant in [Illuminant.whiteFlashlight, .phoneLED] {
+            let eyes = preset.eyePreviewTiltDeg(illuminant: illuminant)
+            #expect(eyes.right == -5.3 && eyes.center == 0 && eyes.left == 5.3)
+            let sweep = GratingCodebook.continuousFullBandStereoResponse(
+                illuminant: illuminant, poses: 3, rangeDeg: eyes.right...eyes.left
+            )
+            let luminance = sweep.response.map { $0.reduce(0, +) }
+            let means = sweep.response.map { row in
+                let moment = zip(row, preset.viewAnglesDeg).reduce(0.0) { $0 + Double($1.0) * $1.1 }
+                return moment / Double(row.reduce(0, +))
+            }
+            #expect(means[0] < -3 && means[2] > 3)
+            #expect(abs(means[0] + means[2]) < 0.1)
+            #expect(abs(means[1]) < 0.5)
+            #expect(min(luminance[0], luminance[2]) > 0.95 * max(luminance[0], luminance[2]))
+        }
+    }
+
+    @Test func continuousFullBand8PreservesTurntableAndDVDResponse() throws {
+        let options = MultiviewProjector.Options(radialBins: 16, angularBins: 128, rasterSize: 96)
+        let layer = DiscLayer(name: "Box", content: .model3D(ShapeLibrary.cube()))
+        var project = DiscProject(layers: [layer], renderStyle: .stereoParallax3D, stereoViewPreset: .continuousFullBand8)
+        let centered = try #require(AnimationComposer.compose(project, options: options).animation)
+        #expect(centered.response == GratingCodebook.continuousFullBandStereoResponse().response)
+        #expect(project.viewingInstruction.contains("55°"))
+        project.animation = DiscAnimation(mode: .turntable, frameCount: 2)
+        let spin = try #require(AnimationComposer.compose(project, options: options).animation)
+        #expect(!project.viewingInstruction.contains("55°"))
+        project.animation.mode = .tiltFlipbook
+        let flip = try #require(AnimationComposer.compose(project, options: options).animation)
+        #expect(flip.mode == .tiltFlipbook)
+        #expect(flip.response != centered.response)
+        #expect(!project.viewingInstruction.contains("55°"))
+        project.animation = DiscAnimation()
+        project.mediaPreset = .dvdR47
+        let dvd = try #require(AnimationComposer.compose(project, options: options).animation)
+        #expect(!project.viewingInstruction.contains("55°"))
+        let original = GratingCodebook.continuousFullBandStereoResponse(lampAngleDeg: 40.5)
+        #expect(spin.response == original.response)
+        #expect(dvd.response == original.response)
+        project.mediaPreset = .cdR700
+        #expect(AnimationComposer.compose(project, options: options).animation == nil)
+        #expect(project.viewingInstruction == CD.effectDescription)
+        project.mediaPreset = .standard
+        project.stereoViewPreset = .ultraBrightPair
+        #expect(!project.viewingInstruction.contains("55°"))
+    }
+
+    @Test func continuousFullBand8BalancesExtrudedSidewallsInLocalCoordinates() throws {
+        for mode in [StereoProjectionMode.uprightTopArc, .tangential] {
+            // At 3 o'clock local horizontal points down the disc, so flipping world X fails.
+            let top = mode == .uprightTopArc
+            var box = ShapeLibrary.cube()
+            box.normals = [] // Use flat face normals for a sharp extrusion.
+            box.positions = box.positions.map { p in
+                top ? SIMD3(6 * p.x, 41 + 6 * p.y, 4 * p.z) : SIMD3(41 + 6 * p.y, -6 * p.x, 4 * p.z)
+            }
+            let layer = DiscLayer(name: "Box", content: .model3D(box), angleDeg: top ? 90 : 0, repeatCount: 4)
+            let project = DiscProject(layers: [layer], renderStyle: .stereoParallax3D,
+                                      stereoViewPreset: .continuousFullBand8, stereoProjectionMode: mode)
+            let field = MultiviewProjector.projectStereoParallax(
+                project, placed: [box], options: .init(radialBins: 17, angularBins: 1440, rasterSize: 640)
+            )
+            let anim = try #require(field.animation)
+            // Sample the central radius at 41 mm. Beyond the original ±6 mm footprint,
+            // each receding wall extends 4 mm × 1.6 × tan(|tau|) in its matching view.
+            let row = (field.radialBins / 2) * field.angularBins
+            let center = top ? field.angularBins / 4 : 0
+            let step = 2 * Double.pi / Double(field.angularBins)
+            for view in 0...1 {
+                var left = [Float](), right = [Float]()
+                for offset in 0..<(field.angularBins / 12) {
+                    let distance = 41 * sin((Double(offset) + 0.5) * step)
+                    guard distance > 6 else { continue }
+                    let a = (center + offset) % field.angularBins
+                    let b = (center - offset - 1 + field.angularBins) % field.angularBins
+                    left.append(anim.patternWeights[Int(anim.patternIndex[row + a])][7 - view])
+                    right.append(anim.patternWeights[Int(anim.patternIndex[row + b])][view])
+                }
+                let tau = abs(StereoViewPreset.continuousFullBand8.viewAnglesDeg[view])
+                let expected = 4 * 1.6 * tan(tau * .pi / 180)
+                let width = Double(left.filter { $0 > 0 }.count) * 41 * step
+                #expect(abs(width - expected) < 0.3)
+                #expect(left == right)
+            }
+        }
+    }
+
     @Test func continuousFullBand8EliminatesMidAngleBlackoutStepsAndDarkEscape() throws {
         // 1. Verify 4.45T ultra-deep UV dark field & full-gamut boundary carriers (15.20T, 5.60T) pass RLL + 16-variant DC lock.
         var lp = bd_lock_params_default()

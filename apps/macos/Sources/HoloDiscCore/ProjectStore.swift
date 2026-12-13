@@ -894,7 +894,8 @@ private struct ProjectFile: Codable {
         spiralShearTrimDeg = try c.decodeIfPresent(Double.self, forKey: .spiralShearTrimDeg) ?? defaults.spiralShearTrimDeg
         trimUnusedOuterMargin = try c.decodeIfPresent(Bool.self, forKey: .trimUnusedOuterMargin) ?? defaults.trimUnusedOuterMargin
         if let rawPreset = try c.decodeIfPresent(String.self, forKey: .stereoViewPreset) {
-            stereoViewPreset = StereoViewPreset(rawValue: rawPreset)
+            // Desktop 2.2.0 used the illuminant name as its portable stereo preset.
+            stereoViewPreset = rawPreset == "narrowband532" ? .narrowband8 : StereoViewPreset(rawValue: rawPreset)
         } else {
             stereoViewPreset = defaults.stereoViewPreset
         }
@@ -923,6 +924,12 @@ private struct ProjectFile: Codable {
                            stereoViewPreset: stereoViewPreset,
                            stereoProjectionMode: stereoProjectionMode,
                            tileGrid: tileGrid)
+        // Desktop can omit the animation record entirely. Preserve an explicit light
+        // selection, including white, when importing or reopening a native project.
+        if result.renderStyle == .stereoParallax3D, result.animation.mode == .static3D,
+           result.stereoViewPreset == .narrowband8, animation?.illuminant == nil {
+            result.animation.illuminant = StereoViewPreset.narrowband8.recommendedIlluminant
+        }
         result.normalizeGroups()
         return result
     }
@@ -1110,7 +1117,7 @@ private struct AnimationRecord: Codable {
     var mode: DiscAnimationMode
     var preset: MotionPreset?
     var frameCount: Int
-    var illuminant: Illuminant
+    var illuminant: Illuminant?
     var flipbook: FlipbookRecord?
 
     enum CodingKeys: String, CodingKey {
@@ -1138,7 +1145,7 @@ private struct AnimationRecord: Codable {
             preset = nil
         }
         frameCount = try c.decodeIfPresent(Int.self, forKey: .frameCount) ?? defaults.frameCount
-        illuminant = try c.named(.illuminant, default: defaults.illuminant)
+        illuminant = try c.decodeIfPresent(String.self, forKey: .illuminant).flatMap(Illuminant.init(rawValue:))
         flipbook = try c.decodeIfPresent(FlipbookRecord.self, forKey: .flipbook)
     }
 
@@ -1147,7 +1154,7 @@ private struct AnimationRecord: Codable {
         try c.encode(mode, forKey: .mode)
         try c.encode(preset, forKey: .preset)
         try c.encode(frameCount, forKey: .frameCount)
-        try c.encode(illuminant, forKey: .illuminant)
+        try c.encodeIfPresent(illuminant, forKey: .illuminant)
         try c.encodeIfPresent(flipbook, forKey: .flipbook)
     }
 
@@ -1156,7 +1163,7 @@ private struct AnimationRecord: Codable {
         animation.mode = mode
         animation.preset = preset
         animation.frameCount = frameCount
-        animation.illuminant = illuminant
+        if let illuminant { animation.illuminant = illuminant }
         animation.flipbook = try flipbook?.flipbook(assets: &assets)
         return animation
     }

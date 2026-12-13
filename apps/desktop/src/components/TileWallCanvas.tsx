@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import { TINT_WAVE_SHIFT_NM, wavelengthToRgb } from "../lib/spectralTint";
-import { stereoEyePreviewTiltDeg, type WallOverviewSurface } from "../lib/studioEngine";
-import type { StereoEyePreview, StereoViewPreset, TileGridConfig } from "../lib/studioTypes";
+import type { WallOverviewSurface } from "../lib/studioEngine";
+import type { TileGridConfig } from "../lib/studioTypes";
 import type { TileWallMetrics } from "../lib/tileWall";
 import {
   computeTileWallMetrics,
@@ -20,9 +20,8 @@ interface TileWallCanvasProps {
   cameraPitchDeg: number;
   /** Studio lamp elevation in degrees (doc.lightElevationDeg). Default 35. */
   lightElevationDeg?: number;
-  stereoEye?: StereoEyePreview;
-  /** Stereo view preset (`doc.stereoViewPreset`) that sets the eye preview angle, like the disc canvas. */
-  stereoViewPreset?: StereoViewPreset | null;
+  /** Same illuminant-dependent projected eye pose as the single-disc canvas. */
+  eyeTiltDeg: number;
   onCameraChange: (tiltDeg: number, azimuthDeg: number, pitchDeg: number) => void;
   onSelectTile: (col: number, row: number, inspectTile?: boolean) => void;
 }
@@ -161,8 +160,7 @@ function rasterizeWallMaster(
   tileAzRad: Float32Array,
   format: DiscFormat,
   tiltDeg: number,
-  stereoEye: StereoEyePreview,
-  stereoViewPreset: StereoViewPreset | null | undefined,
+  eyeTiltDeg: number,
 ): void {
   const pxPerMm = wallPxPerMm(size, metrics);
   const cx0 = size * 0.5;
@@ -171,7 +169,6 @@ function rasterizeWallMaster(
   // Same stereo eye convention as the disc canvas preview field (macOS StereoViewPreset.eyePreviewTiltDeg):
   // Left Eye = +τ, so raised geometry shifts toward +x. Like the disc canvas, the eye adds parallax only and
   // no longer fakes a color shift. Center (0°) pixels are unchanged.
-  const eyeTiltDeg = stereoEyePreviewTiltDeg(stereoEye, stereoViewPreset);
   const tiltFactor = tiltDeg / 30.0;
   const parallaxGain = Math.tan(((tiltDeg + eyeTiltDeg) * Math.PI) / 180) * 1.15;
 
@@ -331,8 +328,7 @@ export function TileWallCanvas({
   azimuthDeg,
   cameraPitchDeg,
   lightElevationDeg = 35,
-  stereoEye = "center",
-  stereoViewPreset = null,
+  eyeTiltDeg,
   onCameraChange,
   onSelectTile,
 }: TileWallCanvasProps) {
@@ -402,7 +398,7 @@ export function TileWallCanvas({
     }
 
     const key =
-      `${size}|${format}|${tiltDeg}|${stereoEye}|${stereoViewPreset ?? ""}|${cols}|${rows}|` +
+      `${size}|${format}|${tiltDeg}|${eyeTiltDeg}|${cols}|${rows}|` +
       `${metrics.pitchMm}|${metrics.wallScale}|${metrics.wallWidthMm}|${metrics.wallHeightMm}`;
     if (
       cache.raster &&
@@ -429,15 +425,14 @@ export function TileWallCanvas({
       tileAzRad,
       format,
       tiltDeg,
-      stereoEye,
-      stereoViewPreset,
+      eyeTiltDeg,
     );
     raster.ctx.putImageData(raster.image, 0, 0);
     cache.spareAzRad = cache.tileAzRad;
     cache.tileAzRad = tileAzRad;
     cache.key = key;
     cache.surface = surface;
-  }, [surface, grid, metrics, format, tiltDeg, azimuthDeg, lightElevationDeg, stereoEye, stereoViewPreset, size]);
+  }, [surface, grid, metrics, format, tiltDeg, azimuthDeg, lightElevationDeg, eyeTiltDeg, size]);
 
   // 2. Composite: copy the cached master, then draw the frame, status rings, highlights and labels.
   //    It is declared after the master effect and also keyed on the master inputs, so it runs after
@@ -525,8 +520,7 @@ export function TileWallCanvas({
     tiltDeg,
     azimuthDeg,
     lightElevationDeg,
-    stereoEye,
-    stereoViewPreset,
+    eyeTiltDeg,
     size,
     dpr,
     hovered,

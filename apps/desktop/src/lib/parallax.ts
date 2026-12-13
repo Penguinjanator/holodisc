@@ -1,20 +1,39 @@
-import { placeModelLayersMm, MACOS_STEREO_PARALLAX_GAIN } from "./stereoProjector";
+import { placeModelLayersMm, MACOS_STEREO_PARALLAX_GAIN, usesFullBandLighting } from "./stereoProjector";
 import { getBuiltInShapeMesh } from "./studioEngine";
 import type { StudioDocument, StudioLayer } from "./studioTypes";
+
+// Use the same placed geometry as the burn. Rotation, cover zoom and depth
+// scale affect the front plane. Repeated copies only rotate around the disc.
+function modelBounds(doc: StudioDocument, layer: StudioLayer) {
+  const [placed] = placeModelLayersMm(
+    { ...doc, layers: [{ ...layer, groupId: undefined, zOffsetMm: 0, symmetryMode: "none", repeatCount: 1 }] },
+    l => l.customMesh ?? getBuiltInShapeMesh(l.modelId ?? "star"),
+  );
+  if (!placed) return null;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 2; i < placed.triPositions.length; i += 3) {
+    lo = Math.min(lo, placed.triPositions[i]);
+    hi = Math.max(hi, placed.triPositions[i]);
+  }
+  return Number.isFinite(lo) && Number.isFinite(hi) ? { lo, hi } : null;
+}
+
+// A face at z=0 has zero lateral shear between neighboring carriers. Move
+// only the selected model, within the Float Depth range, on explicit request.
+export function focusFrontFace(doc: StudioDocument, layer: StudioLayer): StudioLayer {
+  if (!usesFullBandLighting(doc) || layer.kind !== "model3D" || !layer.isVisible) return layer;
+  const bounds = modelBounds(doc, layer);
+  if (!bounds) return layer;
+  const zOffsetMm = Math.max(-15, Math.min(15, -bounds.hi));
+  return Math.abs(layer.zOffsetMm - zOffsetMm) < 1e-6 ? layer : { ...layer, zOffsetMm };
+}
 
 // Only call for newly inserted geometry, or when the user explicitly requests a refit.
 export function fitParallax(doc: StudioDocument, layer: StudioLayer): StudioLayer {
   if (doc.format !== "bdr" || doc.renderStyle !== "stereoParallax3D" || layer.kind !== "model3D") return layer;
-  const [placed] = placeModelLayersMm(
-    { ...doc, layers: [{ ...layer, groupId: undefined, depthScale: 1, symmetryMode: "none", repeatCount: 1 }] },
-    l => l.customMesh ?? getBuiltInShapeMesh(l.modelId ?? "star"),
-  );
-  if (!placed) return layer;
-  let lo = Infinity, hi = -Infinity;
-  for (let i=2; i<placed.triPositions.length; i+=3) {
-    lo = Math.min(lo, placed.triPositions[i]);
-    hi = Math.max(hi, placed.triPositions[i]);
-  }
+  const bounds = modelBounds(doc, { ...layer, depthScale: 1 });
+  if (!bounds) return layer;
+  const { lo, hi } = bounds;
   if (!(hi-lo > 0.001)) return layer;
   const target = layer.fillMode === "cover" ? 10 : Math.min(10, layer.scale);
   return { ...layer, depthScale: Math.min(4.5, Math.max(0.05, target/(hi-lo))) };

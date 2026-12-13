@@ -926,6 +926,43 @@ struct ProjectStoreRoundTripTests {
         #expect(document.savedAt == written, "without “savedAt” a project is dated by its file")
     }
 
+    @Test func desktopNarrowbandProjectsUseEightViewsAndThirtyTwoCarriers() throws {
+        let scratch = try StoreScratch("desktop-narrowband")
+        defer { scratch.remove() }
+        let url = scratch.package()
+        let box = DiscLayer(name: "Box", content: .model3D(ShapeLibrary.cube()))
+        try ProjectStore.save(DiscProject(layers: [box], renderStyle: .stereoParallax3D), to: url)
+        for name in ["narrowband532", "narrowband8"] {
+            try Package.edit(url) {
+                $0["stereoViewPreset"] = name
+                $0["animation"] = nil
+            }
+            let project = try ProjectStore.load(from: url).project
+            #expect(project.stereoViewPreset == .narrowband8)
+            #expect(project.animation.illuminant == .narrowband532)
+            #expect(project.viewingInstruction.contains("532 nm"))
+            let field = AnimationComposer.compose(project, options: .init(radialBins: 16, angularBins: 128, rasterSize: 96))
+            let animation = try #require(field.animation)
+            #expect(field.views == 8)
+            #expect(animation.frameCount == 8)
+            #expect(animation.carriers.count == 32)
+            #expect(animation.illuminant == .narrowband532)
+
+            let saved = scratch.package(name)
+            try ProjectStore.save(project, to: saved)
+            let json = try Package.json(of: saved)
+            #expect(json["stereoViewPreset"] as? String == "narrowband8")
+            #expect(try ProjectStore.load(from: saved).project == project)
+        }
+
+        try Package.edit(url) { $0["animation"] = ["mode": "static3D"] }
+        #expect(try ProjectStore.load(from: url).project.animation.illuminant == .narrowband532)
+        for light in [Illuminant.whiteFlashlight, .phoneLED] {
+            try Package.editAnimation(of: url) { $0["illuminant"] = light.rawValue }
+            #expect(try ProjectStore.load(from: url).project.animation.illuminant == light)
+        }
+    }
+
     @Test func unknownKeysAreIgnored() throws {
         let scratch = try StoreScratch("unknown-keys")
         defer { scratch.remove() }

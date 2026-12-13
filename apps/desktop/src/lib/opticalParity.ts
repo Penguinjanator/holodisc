@@ -989,6 +989,28 @@ export const CONTINUOUS_FULL_BAND_STEREO8_CODEBOOK: readonly GratingCarrierSpec[
   return out;
 })();
 
+// Match GratingCodebook.continuousFullBandStereoResponse. This angle centers
+// the two broadband eye responses. 40.5° is specific to the two-view carrier pair.
+export const FULL_BAND_LAMP_ANGLE_DEG = 55.1;
+export const FULL_BAND_VIEW_ANGLES_DEG = Array.from({ length: 8 }, (_, i) => -15.75 + 4.5 * i);
+
+/** Relative contribution of each carrier at a physical eye position. Preview only. */
+export function fullBandEyeResponse(eyeDeg: number, illuminant: IlluminantKind): number[] {
+  const delta = Math.sin(FULL_BAND_LAMP_ANGLE_DEG * Math.PI / 180) + Math.sin(eyeDeg * Math.PI / 180);
+  const weights = CONTINUOUS_FULL_BAND_STEREO8_CODEBOOK.map(({ periodUm }) => {
+    const center = 1000 * periodUm * delta;
+    const sigma = Math.max(5, center * 0.042 / 2.355);
+    let sum = 0;
+    for (let nm = 400; nm <= 700; nm += 2) {
+      const d = (nm - center) / sigma;
+      if (Math.abs(d) < 4.5) sum += illuminantPower(illuminant, nm) * cie1931Y(nm) * Math.exp(-0.5 * d * d);
+    }
+    return sum;
+  });
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  return total > 0 ? weights.map(w => w / total) : weights;
+}
+
 /** Direct 2-carrier straight-on stereo codebook (13.40T / 10.10T) matching straightOnStereoPair. */
 export const STRAIGHT_ON_STEREO_PAIR_CODEBOOK: readonly GratingCarrierSpec[] = [
   {
@@ -1701,7 +1723,7 @@ export function buildOpticalLutPayload(
       ? "twoView"
       : doc.stereoViewPreset === "balancedStereo4"
         ? "fourView"
-        : "continuousFullBand8");
+        : doc.stereoViewPreset === "narrowband532" ? "narrowband532" : "continuousFullBand8");
 
   // Case 1: Tilt flipbook animation (FISTA multi-carrier solved weights)
   if (mode === "tiltFlipbook" && animConfig) {
@@ -1780,7 +1802,7 @@ export function buildOpticalLutPayload(
     const ac = carriers.length;
 
     const viewAngles = isFullBand8
-      ? Array.from({ length: 8 }, (_, i) => -15.75 + 4.5 * i)
+      ? FULL_BAND_VIEW_ANGLES_DEG
       : isTwoView
         ? [-6.0, 6.0]
         : stereoPreset === "fourView"
@@ -1848,6 +1870,7 @@ export function buildOpticalLutPayload(
           projectionMode: projMode,
           stereoSectorCount: sectorCount,
           stereoParallaxGain: MACOS_STEREO_PARALLAX_GAIN,
+          balanceSidewalls: isFullBand8 && doc.format === "bdr",
           nonModelField,
         },
       );

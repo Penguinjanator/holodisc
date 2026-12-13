@@ -34,7 +34,7 @@
     },
     "stereoViewPreset": {
       "type": ["string", "null"],
-      "enum": ["ultraBrightPair", "continuousFullBand8", null]
+      "enum": ["ultraBrightPair", "balancedStereo4", "continuousFullBand8", "narrowband8", "narrowband532", null]
     },
     "spiralShearTrimDeg": {
       "type": "number",

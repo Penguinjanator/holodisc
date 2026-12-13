@@ -17,12 +17,12 @@ import {
   nextLayerId,
   rasterizeImageDataUrl,
 } from "./studioEngine";
+import { parseStereoViewPreset, serializeStereoViewPreset } from "./studioTypes";
 import type {
   RenderStyle,
   ShapeId,
   SpanOption,
   SpectralTint,
-  StereoViewPreset,
   StudioDocument,
   StudioLayer,
   SymmetryMode,
@@ -162,7 +162,7 @@ function summarizeDocumentSnapshot(doc: StudioDocument): string {
       title: doc.title,
       format: doc.format,
       renderStyle: doc.renderStyle,
-      stereoViewPreset: doc.stereoViewPreset,
+      stereoViewPreset: serializeStereoViewPreset(doc.stereoViewPreset),
       span: doc.span,
       lightElevationDeg: doc.lightElevationDeg,
       lightAzimuthDeg: doc.lightAzimuthDeg,
@@ -435,14 +435,8 @@ export async function applyDesignAgentOperations(
       if (op.renderStyle === "stereoParallax3D" || op.renderStyle === "sculpted3D" || op.renderStyle === "crispHologram") {
         doc.renderStyle = op.renderStyle as RenderStyle;
       }
-      if (
-        op.stereoViewPreset === "continuousFullBand8" ||
-        op.stereoViewPreset === "ultraBrightPair" ||
-        op.stereoViewPreset === "balancedStereo4" ||
-        op.stereoViewPreset === "narrowband8"
-      ) {
-        doc.stereoViewPreset = op.stereoViewPreset as StereoViewPreset;
-      }
+      const preset = parseStereoViewPreset(op.stereoViewPreset);
+      if (preset) doc.stereoViewPreset = preset;
       if (op.discSpan === "full" || op.discSpan === "halfDisc" || op.discSpan === "quickRing") {
         doc.span = op.discSpan as SpanOption;
       }

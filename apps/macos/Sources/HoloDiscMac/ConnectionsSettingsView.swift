@@ -285,8 +285,8 @@ struct ConnectionsSettingsView: View {
 
     @ViewBuilder
     private var aboutSection: some View {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
-        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "2"
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.1"
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
         Section {
             HStack(alignment: .center, spacing: 14) {
                 if let icon = AppIconManager.shared.previewImage(for: AppIconManager.shared.selected, pointSize: 56) {

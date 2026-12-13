@@ -2,7 +2,8 @@ import { canGroup, duplicateMembers, groupEligible, groupFields, normalizeGroups
 import { documentHistory, newHistory } from "./lib/documentHistory";
 import { isTextEntry } from "./lib/textEntry";
 import { NightlyBadge } from "./components/NightlyBadge";
-import { fitParallax } from "./lib/parallax";
+import { fitParallax, focusFrontFace } from "./lib/parallax";
+import { fullCoverageLabel } from "./lib/burnCoverage";
 import { driveForFormat } from "./lib/virtualDrive";
 import { CD_EFFECT_DESCRIPTION, CD_EFFECT_LABEL } from "@holodisc/optical/cd";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -169,6 +170,8 @@ import {
   SHAPE_LABELS,
   SPECTRAL_TINT_LABELS,
   VIEWING_PRESETS,
+  parseStereoViewPreset,
+  serializeStereoViewPreset,
   viewingInstructionFor,
   type CameraAxisLock,
   type CurvedTextSpecPayload,
@@ -453,7 +456,7 @@ function serializeDocument(doc: StudioDocument): HoloDiscProjectPayload {
     lightElevationDeg: doc.lightElevationDeg,
     lightAzimuthDeg: doc.lightAzimuthDeg,
     spiralShearTrimDeg: doc.spiralShearTrimDeg,
-    stereoViewPreset: doc.stereoViewPreset,
+    stereoViewPreset: serializeStereoViewPreset(doc.stereoViewPreset),
     stereoProjectionMode: serializeStereoProjectionMode(doc.stereoProjection),
     trimUnusedOuterMargin: Boolean(doc.smartTrimOuterBlank),
     tileGrid: doc.tileGrid?.enabled ? (doc.tileGrid as unknown as Record<string, unknown>) : null,
@@ -1014,9 +1017,10 @@ export function App() {
   }, [autoSpin, reduceMotion]);
 
   // Compose multi-layer optical field for ISO planning, encoding, burn and review (always straight on, tilt 0)
+  const staticStereo = animationConfig.mode === "static3D" && doc.format === "bdr" && doc.renderStyle === "stereoParallax3D";
   const field = useMemo(
-    () => composeStudioField(doc, { radialBins: 240, angularBins: 960 }),
-    [doc],
+    () => composeStudioField(doc, { radialBins: 240, angularBins: 960, staticStereo }),
+    [doc, staticStereo],
   );
   const parallax = useMemo(() => {
     if ((!showBurnSheet && !showReviewModal) || doc.format !== "bdr" ||
@@ -1029,8 +1033,8 @@ export function App() {
   // Full-wall cartesian preview + per-tile occupancy analysis (only computed when Tile Wall is active)
   const wallActive = isTileWallActive(doc.tileGrid);
   const wallOverviewSurface = useMemo(
-    () => (wallActive ? composeWallOverviewSurface(doc, 448) : null),
-    [doc, wallActive],
+    () => (wallActive ? composeWallOverviewSurface(doc, 448, staticStereo) : null),
+    [doc, wallActive, staticStereo],
   );
   // The full Tile Wall overview replaces the disc canvas on stage.
   const wallOverviewShown = wallActive && wallOverviewSurface !== null && wallCanvasMode === "wall";
@@ -1042,12 +1046,12 @@ export function App() {
     !wallOverviewShown && workspaceMode === "animate" && animationConfig.mode === "tiltFlipbook"
       ? Math.max(0, Math.min(activeAnimFrame, animationConfig.frameCount - 1))
       : -1;
-  const previewTiltDeg =
-    wallOverviewShown || motionPreviewFrame >= 0
-      ? 0
-      : stereoEye !== "center"
-        ? stereoEyePreviewTiltDeg(stereoEye, doc.stereoViewPreset)
-        : 0;
+  const eyeTiltDeg = stereoEyePreviewTiltDeg(
+    stereoEye,
+    !staticStereo && doc.stereoViewPreset === "continuousFullBand8" ? null : doc.stereoViewPreset,
+    animationConfig.illuminant,
+  );
+  const previewTiltDeg = wallOverviewShown || motionPreviewFrame >= 0 ? 0 : eyeTiltDeg;
   // Preview-only composition for OpticalDiscCanvas; burn output keeps using `field`.
   const previewField = useMemo(
     () =>
@@ -1058,7 +1062,12 @@ export function App() {
           })
         : previewTiltDeg === 0
           ? field
-          : composeStudioPreviewField(doc, previewTiltDeg, { radialBins: 240, angularBins: 960 }),
+          : composeStudioPreviewField(doc, previewTiltDeg, {
+              radialBins: 240,
+              angularBins: 960,
+              mode: animationConfig.mode,
+              illuminant: animationConfig.illuminant,
+            }),
     [doc, field, previewTiltDeg, motionPreviewFrame, animationConfig],
   );
 
@@ -1835,14 +1844,7 @@ export function App() {
             loaded.renderStyle === "sculpted3D" || loaded.renderStyle === "crispHologram"
               ? loaded.renderStyle
               : "stereoParallax3D",
-          stereoViewPreset:
-            loaded.stereoViewPreset === "ultraBrightPair" ||
-            loaded.stereoViewPreset === "balancedStereo4" ||
-            loaded.stereoViewPreset === "narrowband532"
-              ? loaded.stereoViewPreset
-              : loaded.stereoViewPreset === "narrowband8"
-                ? "narrowband532"
-                : "continuousFullBand8",
+          stereoViewPreset: parseStereoViewPreset(loaded.stereoViewPreset) ?? "continuousFullBand8",
           stereoProjection: parseStereoProjectionMode(loaded.stereoProjectionMode),
           // A project without the field takes the Settings → Optical Drive Smart Trim default.
           smartTrimOuterBlank:
@@ -1983,14 +1985,7 @@ export function App() {
             loaded.renderStyle === "sculpted3D" || loaded.renderStyle === "crispHologram"
               ? loaded.renderStyle
               : "stereoParallax3D",
-          stereoViewPreset:
-            loaded.stereoViewPreset === "ultraBrightPair" ||
-            loaded.stereoViewPreset === "balancedStereo4" ||
-            loaded.stereoViewPreset === "narrowband532"
-              ? loaded.stereoViewPreset
-              : loaded.stereoViewPreset === "narrowband8"
-                ? "narrowband532"
-                : "continuousFullBand8",
+          stereoViewPreset: parseStereoViewPreset(loaded.stereoViewPreset) ?? "continuousFullBand8",
           stereoProjection: parseStereoProjectionMode(loaded.stereoProjectionMode),
           // A project without the field takes the Settings → Optical Drive Smart Trim default.
           smartTrimOuterBlank:
@@ -3995,8 +3990,7 @@ export function App() {
               azimuthDeg={azimuthDeg}
               cameraPitchDeg={cameraPitchDeg}
               lightElevationDeg={doc.lightElevationDeg}
-              stereoEye={stereoEye}
-              stereoViewPreset={doc.stereoViewPreset}
+              eyeTiltDeg={eyeTiltDeg}
               onCameraChange={(t, a, p) => {
                 setTiltDeg(t);
                 setAzimuthDeg(a);
@@ -5731,6 +5725,21 @@ export function App() {
                     />
                   </InspectorField>
 
+                  {staticStereo && doc.stereoViewPreset === "continuousFullBand8" &&
+                    selectedLayer.kind === "model3D" && selectedLayer.isVisible && (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        title="Move the front of the model toward the disc surface. This can reduce colored edges on flat logos. The model stays just as thick."
+                        onClick={() => {
+                          const focused = focusFrontFace(doc, selectedLayer);
+                          if (focused !== selectedLayer) updateSelectedLayer({ zOffsetMm: focused.zOffsetMm });
+                        }}
+                      >
+                        Focus front face
+                      </button>
+                  )}
+
                   <div className="inline-control-row">
                     <span className="inline-label">Shimmer Tint</span>
                     <select
@@ -6894,7 +6903,7 @@ export function App() {
                       <option value="quickRing">Quick 7 mm</option>
                       <option value="halfDisc">Half 20 mm</option>
                       <option value="full">
-                        {doc.format === "cdr700" ? "Full 33 mm CD-R / CD-RW" : doc.format === "dvdr" ? "Full 34 mm DVD-R (4.7 GB)" : "Full 34 mm BD-R (25 GB)"}
+                        {fullCoverageLabel(doc.format)} {doc.format === "cdr700" ? "CD-R / CD-RW" : doc.format === "dvdr" ? "DVD-R (4.7 GB)" : "BD-R (25 GB)"}
                       </option>
                       <option value="band">Lab test band (64 MB)</option>
                     </select>
@@ -6934,7 +6943,7 @@ export function App() {
                     </div>
                   </div>
                   <div className="notice" style={{ marginTop: 8 }}>
-                    {viewingInstructionFor(doc)}
+                    {viewingInstructionFor(doc, animationConfig.mode)}
                   </div>
                 </section>
               </div>
@@ -7144,7 +7153,7 @@ export function App() {
         ejectAfter={ejectAfter}
         busyMessage={busyMessage}
         burnProgress={burnProgress}
-        viewingInstruction={viewingInstructionFor(doc)}
+        viewingInstruction={viewingInstructionFor(doc, animationConfig.mode)}
         isTauri={isTauriRuntime()}
         hostPlatform={hostPlatform}
         tileGrid={wallActive ? doc.tileGrid : null}

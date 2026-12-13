@@ -180,6 +180,15 @@ struct EjectAndCoverageTests {
         #expect(await burner.lastDryRunBytes == 0)
     }
 
+    @Test func burnReadoutsTrackTheMedium() {
+        #expect(DiscFormat.cdr700.fullCoverageLabel == "Full 33 mm")
+        #expect(DiscFormat.dvdr47.fullCoverageLabel == "Full 34 mm")
+        #expect(DiscFormat.bdr25.fullCoverageLabel == "Full 34 mm")
+        #expect(DiscFormat.cdr700.laserWavelengthNm == 780)
+        #expect(DiscFormat.dvdr47.laserWavelengthNm == 650)
+        #expect(DiscFormat.bdr25.laserWavelengthNm == 405)
+    }
+
     @Test func hardwareSpanWidthsAndBurnTime() {
         func map(_ span: DiscSpan) -> DiscRadialMap {
             var project = DiscProject.starter()

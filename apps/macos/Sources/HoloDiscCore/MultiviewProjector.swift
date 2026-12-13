@@ -147,6 +147,8 @@ public enum MultiviewProjector {
         public var radialBins = 160
         public var angularBins = 768
         public var rasterSize = 384
+        // Turntable wedges are rendered as static frames, but keep their original stereo optics.
+        var isTurntableFrame = false
         public init(radialBins: Int = 160, angularBins: Int = 768, rasterSize: Int = 384) {
             self.radialBins = radialBins
             self.angularBins = angularBins
@@ -641,6 +643,9 @@ public enum MultiviewProjector {
         let preset = project.stereoViewPreset
         let tiltAngles = preset?.viewAnglesDeg ?? stereoTiltAnglesDeg
         let kViews = tiltAngles.count
+        let isDirectFullBand8 = (preset == .continuousFullBand8 && kViews == 8)
+        let centeredFullBand = isDirectFullBand8 && project.discFormat == .bdr25
+            && project.animation.mode == .static3D && !options.isTurntableFrame
         let projectionMode = project.stereoProjectionMode
         let binsPerView = max(4, Int((Double(options.angularBins) / Double(kViews)).rounded()))
         let angularBins = binsPerView * kViews
@@ -665,6 +670,11 @@ public enum MultiviewProjector {
         }
         let layerViewMasks: [UInt8] = meshes.indices.map { li in
             li < project.layers.count ? project.layers[li].stereoViewMask : 0xFF
+        }
+        // A static project can contain animated poses. Keep the directional highlights
+        // that feed their individual carriers, even alongside balanced solid objects.
+        let balanceSidewalls = meshes.indices.map { li in
+            centeredFullBand && (li >= project.layers.count || project.layers[li].spectralTint != .prismMotion)
         }
         // For radial / kaleidoscope ring arrays under `.tangential`, precompute the exact angle
         // (radians) of every symmetry copy (including reflected kaleidoscope pairs and spacing < 1)
@@ -830,6 +840,13 @@ public enum MultiviewProjector {
                     }
                     if n.z < 0 { n = -n }
 
+                    // Rotate the rig into the sector's frame. Mirror only its local horizontal
+                    // component so the same sidewall balance holds around a radial array.
+                    func oriented(_ source: SIMD3<Double>, mirrored: Bool = false) -> SIMD3<Double> {
+                        let x = mirrored ? -source.x : source.x
+                        return SIMD3(x * hHat.x - source.y * hHat.y,
+                                     x * hHat.y + source.y * hHat.x, source.z)
+                    }
                     let localLight: SIMD3<Double>
                     let localFill: SIMD3<Double>
                     let viewDir: SIMD3<Double>
@@ -841,43 +858,42 @@ public enum MultiviewProjector {
                         viewDir = uprightViewDir
                         halfVec = uprightHalfVec
                     case .sectorUpright, .tangential:
-                        // Rotate lighting into each sector/copy's local (hHat, uHat, zHat) frame
-                        // so every radial copy around 360° has identical 3D shading and specular sweep.
-                        let uHat = SIMD2(-hHat.y, hHat.x)
-                        localLight = SIMD3(
-                            light.x * hHat.x + light.y * uHat.x,
-                            light.x * hHat.y + light.y * uHat.y,
-                            light.z
-                        )
-                        localFill = SIMD3(
-                            fillLight.x * hHat.x + fillLight.y * uHat.x,
-                            fillLight.x * hHat.y + fillLight.y * uHat.y,
-                            fillLight.z
-                        )
+                        localLight = oriented(light)
+                        localFill = oriented(fillLight)
                         viewDir = simd_normalize(SIMD3(-hHat.x * sinTau, -hHat.y * sinTau, cosTau))
                         halfVec = simd_normalize(localLight + viewDir)
                     }
-                    let ndotl = max(0.0, simd_dot(n, localLight))
-                    let ndotFill = max(0.0, simd_dot(n, localFill))
                     let ndotv = max(0.0, simd_dot(n, viewDir))
-                    let ndoth = max(0.0, simd_dot(n, halfVec))
-                    // Cook-Torrance / GGX microfacet specular distribution (roughness ~ 0.53).
-                    let alpha = 0.28
-                    let alpha2 = alpha * alpha
-                    let denom = ndoth * ndoth * (alpha2 - 1.0) + 1.0
-                    let ggxD = alpha2 / (Double.pi * denom * denom + 1e-9)
-                    let ggxSpec = min(1.0, ggxD * 0.28 * (0.25 + 0.75 * ndotl))
-                    // Grazing Fresnel rim boost for unmistakable 3D silhouette & strut edges on dark BD-R media.
                     let fresnel = pow(1.0 - ndotv, 2.5)
-                    let diffuse = pow(ndotl, 0.85)
-                    let fillDiffuse = pow(ndotFill, 1.15)
+                    func shading(key: SIMD3<Double>, fill: SIMD3<Double>, half: SIMD3<Double>) -> Double {
+                        let ndotl = max(0.0, simd_dot(n, key))
+                        let ndoth = max(0.0, simd_dot(n, half))
+                        // Cook-Torrance / GGX microfacet specular distribution (roughness ~ 0.53).
+                        let alpha = 0.28
+                        let alpha2 = alpha * alpha
+                        let denom = ndoth * ndoth * (alpha2 - 1.0) + 1.0
+                        let ggxD = alpha2 / (Double.pi * denom * denom + 1e-9)
+                        let ggxSpec = min(1.0, ggxD * 0.28 * (0.25 + 0.75 * ndotl))
+                        let diffuse = pow(ndotl, 0.85)
+                        if isText {
+                            return min(1.0, max(0.42, 0.46 + 0.34 * diffuse + 0.20 * ggxSpec + 0.22 * fresnel))
+                        }
+                        let fillDiffuse = pow(max(0.0, simd_dot(n, fill)), 1.15)
+                        return min(1.0, max(0.02, 0.02 + 0.64 * diffuse + 0.22 * fillDiffuse + 0.34 * ggxSpec + 0.28 * fresnel))
+                    }
+
+                    let primary = shading(key: localLight, fill: localFill, half: halfVec)
                     let lit: Float
-                    if isText {
-                        lit = Float(min(1.0, max(0.42, 0.46 + 0.34 * diffuse + 0.20 * ggxSpec + 0.22 * fresnel)))
+                    if balanceSidewalls[li] && abs(n.z) < 0.7 {
+                        let key = oriented(light, mirrored: true)
+                        let mirrored = shading(key: key, fill: oriented(fillLight, mirrored: true),
+                                               half: simd_normalize(key + viewDir))
+                        // Fade from the two clamped values' mean to directional front lighting.
+                        let t = max(0.0, (abs(n.z) - 0.3) / 0.4)
+                        let sidewall = 1.0 - t * t * (3.0 - 2.0 * t)
+                        lit = Float(primary + 0.5 * sidewall * (mirrored - primary))
                     } else {
-                        // Crisp 0.02 shadow floor keeps recessed creases dark while the soft opposing
-                        // fill prevents side-lit faces/sculpts from collapsing into 1-bit shadow noise.
-                        lit = Float(min(1.0, max(0.02, 0.02 + 0.64 * diffuse + 0.22 * fillDiffuse + 0.34 * ggxSpec + 0.28 * fresnel)))
+                        lit = Float(primary)
                     }
 
                     let invArea = 1.0 / area
@@ -959,7 +975,6 @@ public enum MultiviewProjector {
         }
 
         let isDirectStraightOnPair = (preset == .ultraBrightPair && kViews == 2)
-        let isDirectFullBand8 = (preset == .continuousFullBand8 && kViews == 8)
 
         // Quantize per-view luminance with dark-BD-R calibrated tone mapping:
         // direct stereo modes skip pow(2.2) midtone crushing so bright surfaces pack dense
@@ -1210,7 +1225,10 @@ public enum MultiviewProjector {
                 weights.append(row.map(Float.init))
             }
             patternWeights = weights
-            let stereoResp = GratingCodebook.continuousFullBandStereoResponse(illuminant: project.animation.illuminant)
+            let stereoResp = GratingCodebook.continuousFullBandStereoResponse(
+                illuminant: project.animation.illuminant,
+                lampAngleDeg: centeredFullBand ? GratingCodebook.fullBandLampAngleDeg : GratingCodebook.straightOnLampAngleDeg
+            )
             var peak: Float = 0
             for w in patternWeights.dropFirst() {
                 for row in stereoResp.response {

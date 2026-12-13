@@ -1537,6 +1537,9 @@ public struct DiscProject: Sendable, Hashable {
         if renderStyle == .stereoParallax3D && animation.mode == .static3D {
             switch stereoViewPreset {
             case .continuousFullBand8:
+                if discFormat == .bdr25 {
+                    return "Hold the disc about 35 cm away and look straight at it. Put one small white LED about 55° to the left of your line of sight. Rotate the logo to the top of the disc. If edges look doubled, try moving the disc closer."
+                }
                 return "Hold straight on at ~35 cm with a single white LED ~40° to the side, or bring a phone LED closer to your head/disc axis to widen the bright sweet spot across 11°–50°."
             case .ultraBrightPair:
                 return "Hold the disc straight on at ~35 cm with a single compact white light ~40° to the left."

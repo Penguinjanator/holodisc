@@ -26,6 +26,7 @@ import {
   type HostPlatformInfo,
   type OpticalDrive,
 } from "../tauriBridge";
+import { fullCoverageLabel, fullCoverageMm } from "../lib/burnCoverage";
 import { formatBurnEta, formatDriveRates } from "../lib/burnRates";
 import { formatElapsedClock } from "./ActivityQueueDrawer";
 import {
@@ -511,6 +512,7 @@ export function BurnSheetModal({
   }, [open, sessionActive]);
 
   const selectedDrive = drives.find((d) => d.id === selectedDriveId);
+  const fullCoverage = fullCoverageLabel(format);
   const advertised = format === "bdr" && !selectedDrive?.isVirtual ? probe?.advertisedBdSpeeds ?? [] : undefined;
   const speedOpts = writeSpeedOptions(probe?.maxWriteSpeedX, speed, advertised);
   const effectiveSpeed = effectiveWriteSpeed(speed, speedOpts);
@@ -544,7 +546,7 @@ export function BurnSheetModal({
   const laserPct = Math.max(0, Math.min(100, ((currentRadius - 24) / 34) * 100));
   const etaText = formatBurnEta(burnProgress);
   const rates = !selectedDrive?.isVirtual && formatDriveRates(burnProgress);
-  const holoWidthPct = Math.max(10, Math.min(76, (coveredWidthMm / 34) * 76));
+  const holoWidthPct = Math.max(10, Math.min(76, (coveredWidthMm / fullCoverageMm[format]) * 76));
 
   const estSeconds = isoPlan ? estimateBurnSeconds(isoPlan.totalBytes, format, effectiveSpeed, probe) : 0;
   const estDuration = isoPlan ? formatDuration(estSeconds) : "—";
@@ -1143,7 +1145,7 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {/* 4. Burn Coverage Segmented Row (Quick 7 mm | Half 20 mm | Full 34 mm) */}
+            {/* 4. Burn Coverage Segmented Row */}
             <div className="field-row hover-tools-container">
               <div className="field-header">
                 <span className="field-label-group">
@@ -1151,7 +1153,7 @@ export function BurnSheetModal({
                   <button
                     type="button"
                     className="icon-ghost hover-only-tool"
-                    title="How wide a ring of the disc gets written. Full 34 mm gives true 1:1 proportions."
+                    title={`How wide a ring of the disc gets written. ${fullCoverage} gives true 1:1 proportions.`}
                     aria-label="Help: Burn Coverage"
                   >
                     <IconHelp size={12} />
@@ -1163,7 +1165,7 @@ export function BurnSheetModal({
                   [
                     ["quickRing", "Quick 7 mm"],
                     ["halfDisc", "Half 20 mm"],
-                    ["full", "Full 34 mm"],
+                    ["full", fullCoverage],
                   ] as const
                 ).map(([opt, label]) => (
                   <button
@@ -1179,7 +1181,7 @@ export function BurnSheetModal({
               {span === "quickRing" && (
                 <div className="burn-caption">
                   Fits the full disc design radially into a {coveredWidthMm.toFixed(1)} mm test ring
-                  ({estDuration}). Choose Full 34 mm for true 1:1 proportions.
+                  ({estDuration}). Choose {fullCoverage} for true 1:1 proportions.
                 </div>
               )}
             </div>
@@ -1217,7 +1219,7 @@ export function BurnSheetModal({
               <div className="banner-row banner-warn">
                 <span>
                   Written band is only {coveredWidthMm.toFixed(2)} mm wide — choose Quick 7 mm, Half
-                  20 mm, or Full 34 mm for a visible hologram.
+                  20 mm, or {fullCoverage} for a wider band.
                 </span>
               </div>
             )}

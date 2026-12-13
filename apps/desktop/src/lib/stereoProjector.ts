@@ -987,6 +987,32 @@ export interface RasterizedViewSurface {
   owner: Uint8Array;
 }
 
+/** Static eight-view BD relief only. Flat art and the other optical presets retain their own lighting. */
+export function usesFullBandLighting(doc: StudioDocument): boolean {
+  return doc.format === "bdr" && doc.renderStyle === "stereoParallax3D" &&
+    doc.stereoViewPreset === "continuousFullBand8";
+}
+
+const GGX_ALPHA2 = 0.28 * 0.28;
+const GGX_SCALE = GGX_ALPHA2 * (1 / Math.PI);
+
+function shadeSurface(
+  key: number, fill: number, half: number, fresnel: number, isText: boolean,
+): number {
+  const ndotl = Math.max(0, Math.min(1, key));
+  const ndoth = Math.max(0, Math.min(1, half));
+  const denom = ndoth * ndoth * (GGX_ALPHA2 - 1) + 1;
+  const ggxD = GGX_SCALE / (denom * denom + 1e-9);
+  const ggxSpec = Math.min(1, ggxD * 0.28 * (0.25 + 0.75 * ndotl));
+  const diffuse = POW_DIFFUSE_LUT[(ndotl * POW_LUT_N + 0.5) | 0];
+  if (isText) {
+    return Math.min(1, Math.max(0.42, 0.46 + 0.34 * diffuse + 0.20 * ggxSpec + 0.22 * fresnel));
+  }
+  const ndotFill = Math.max(0, Math.min(1, fill));
+  const fillDiffuse = POW_FILL_LUT[(ndotFill * POW_LUT_N + 0.5) | 0];
+  return Math.min(1, Math.max(0.02, 0.02 + 0.64 * diffuse + 0.22 * fillDiffuse + 0.34 * ggxSpec + 0.28 * fresnel));
+}
+
 /**
  * Rasterize all placed 3D meshes into a single stereo camera view at `tauDeg` tilt angle.
  * Uses per-pixel smooth normal interpolation, per-view rotating `viewDir`, Cook-Torrance GGX
@@ -1002,6 +1028,7 @@ export function rasterizePlacedMeshesForView(
   stereoSectorCount = 6,
   stereoParallaxGain = MACOS_STEREO_PARALLAX_GAIN,
   viewIdx = -1,
+  balanceSidewalls = false,
 ): RasterizedViewSurface {
   const G = Math.max(64, rasterSize);
   const extent = DISC_RIM_MM;
@@ -1050,10 +1077,9 @@ export function rasterizePlacedMeshesForView(
   const sectorCount = Math.max(1, Math.round(stereoSectorCount));
   const sectorStep = (Math.PI * 2) / sectorCount;
 
-  const alpha = 0.28;
-  const alpha2 = alpha * alpha;
-  const invPi = 1.0 / Math.PI;
-  const alpha2Minus1 = alpha2 - 1.0;
+  // Reflect the key in each copy's local horizontal axis. Rotation preserves
+  // the half-vector length, so its normalization is shared by the whole view.
+  const mirrorHalfInv = 1 / (Math.hypot(-Lx - sinTau, Ly, Lz + cosTau) || 1);
 
   for (let li = 0; li < placed.length && li < 255; li++) {
     const pm = placed[li];
@@ -1063,6 +1089,8 @@ export function rasterizePlacedMeshesForView(
     const triCount = pm.triCount;
     const tintByte = pm.tintCode;
     const isText = pm.isText;
+    // Prism Motion uses view-specific highlights even inside a static project.
+    const balanceLayer = balanceSidewalls && tintByte !== TINT_CODE_MAP.prismMotion;
 
     for (let t = 0; t < triCount; t++) {
       const b0 = t * 9;
@@ -1071,6 +1099,7 @@ export function rasterizePlacedMeshesForView(
       const pcx = tp[b0 + 6], pcy = tp[b0 + 7], pcz = tp[b0 + 8];
 
       let ax: number, ay: number, bx: number, by: number, cx: number, cy: number;
+      let axisX = 1, axisY = 0;
       let Vx = uprightVx, Vy = uprightVy, Vz = uprightVz;
       let tLx = Lx, tLy = Ly, tLz = Lz;
       let tFx = Fx, tFy = Fy, tFz = Fz;
@@ -1092,6 +1121,7 @@ export function rasterizePlacedMeshesForView(
         const angleC = anchor + Math.round((phi - anchor) / sectorStep) * sectorStep;
         const hx = Math.sin(angleC);
         const hy = -Math.cos(angleC);
+        axisX = hx; axisY = hy;
         const ux = -hy;
         const uy = hx;
         const shx = hx * tanTauGain;
@@ -1153,6 +1183,7 @@ export function rasterizePlacedMeshesForView(
           cy = (pcy + tcy * pcz * tanTauGain + extent) * pxScale;
         }
 
+        axisX = chx; axisY = chy;
         const ux = -chy;
         const uy = chx;
         tLx = Lx * chx + Ly * ux;
@@ -1237,24 +1268,26 @@ export function rasterizePlacedMeshesForView(
                 }
               }
 
-              const ndotl = Math.max(0, Math.min(1, nx * tLx + ny * tLy + nz * tLz));
-              const ndotFill = Math.max(0, Math.min(1, nx * tFx + ny * tFy + nz * tFz));
-              const ndotv = Math.max(0, Math.min(1, nx * Vx + ny * Vy + nz * Vz));
-              const ndoth = Math.max(0, Math.min(1, nx * Hx + ny * Hy + nz * Hz));
-
-              const denom = ndoth * ndoth * alpha2Minus1 + 1.0;
-              const ggxD = (alpha2 * invPi) / (denom * denom + 1e-9);
-              const ggxSpec = Math.min(1.0, ggxD * 0.28 * (0.25 + 0.75 * ndotl));
+              const key = nx * tLx + ny * tLy + nz * tLz;
+              const fill = nx * tFx + ny * tFy + nz * tFz;
+              const view = nx * Vx + ny * Vy + nz * Vz;
+              const half = nx * Hx + ny * Hy + nz * Hz;
+              const ndotv = Math.max(0, Math.min(1, view));
               const fresnel = POW_FRESNEL_LUT[(ndotv * POW_LUT_N + 0.5) | 0];
-              const diffuse = POW_DIFFUSE_LUT[(ndotl * POW_LUT_N + 0.5) | 0];
-              const fillDiffuse = POW_FILL_LUT[(ndotFill * POW_LUT_N + 0.5) | 0];
-
-              const lit = isText
-                ? Math.min(1.0, Math.max(0.42, 0.46 + 0.34 * diffuse + 0.20 * ggxSpec + 0.22 * fresnel))
-                : Math.min(
-                    1.0,
-                    Math.max(0.02, 0.02 + 0.64 * diffuse + 0.22 * fillDiffuse + 0.34 * ggxSpec + 0.28 * fresnel),
-                  );
+              let lit = shadeSurface(key, fill, half, fresnel, isText);
+              if (balanceLayer && Math.abs(nz) < 0.7) {
+                // A raking key can make equal-depth walls look twice as deep on one side.
+                // Reflect both lights, keeping the same eye and the same visible surface.
+                // Average *after* the nonlinear response, fully at grazing angles, then
+                // taper smoothly to the authored lighting on the face of the object.
+                const twiceHorizontal = 2 * (nx * axisX + ny * axisY);
+                const mirrorKey = key - Lx * twiceHorizontal;
+                const mirrorFill = fill - Fx * twiceHorizontal;
+                const mirrorHalf = (mirrorKey + view) * mirrorHalfInv;
+                const mirror = shadeSurface(mirrorKey, mirrorFill, mirrorHalf, fresnel, isText);
+                const t = Math.max(0, (Math.abs(nz) - 0.3) / 0.4);
+                lit += 0.5 * (1 - t * t * (3 - 2 * t)) * (mirror - lit);
+              }
 
               depth[k] = z;
               shade[k] = lit;
@@ -1408,6 +1441,7 @@ export function projectStereoParallaxViews(
     projectionMode?: ProjectorStereoMode;
     stereoSectorCount?: number;
     stereoParallaxGain?: number;
+    balanceSidewalls?: boolean;
     /** Optional pre-composed non-3D layer field (curvedText3D / image2D) to overlay with stereo shift. */
     nonModelField?: {
       field: Float32Array;
@@ -1481,6 +1515,7 @@ export function projectStereoParallaxViews(
       stereoSectorCount,
       stereoParallaxGain,
       v,
+      options.balanceSidewalls ?? (kViews === 8 && usesFullBandLighting(doc)),
     );
     const sampled = sampleViewSurfaceToPolar(
       surf,

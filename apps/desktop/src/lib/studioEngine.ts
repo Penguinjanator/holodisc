@@ -27,7 +27,11 @@ import {
   animationFrameCount,
   animationFrameDocument,
   buildExtendedShapeMesh,
+  FULL_BAND_VIEW_ANGLES_DEG,
+  fullBandEyeResponse,
+  type IlluminantKind,
   type AnimationConfig,
+  type AnimationMode,
   type ImportedFlipbookFrame,
 } from "./opticalParity";
 import {
@@ -38,6 +42,8 @@ import {
   placeModelLayersMm,
   rasterizePlacedMeshesForView,
   sampleViewSurfaceToPolar,
+  usesFullBandLighting,
+  type PlacedMeshMm,
   type ProjectorStereoMode,
 } from "./stereoProjector";
 import {
@@ -805,6 +811,7 @@ export interface WallOverviewSurface {
 export function composeWallOverviewSurface(
   doc: StudioDocument,
   rasterSize = 448,
+  staticStereo = true,
 ): WallOverviewSurface {
   const visible = doc.layers.filter((l) => l.isVisible);
   const modelMeshes = placeModelLayersMm(
@@ -819,6 +826,8 @@ export function composeWallOverviewSurface(
     0,
     doc.lightElevationDeg,
     doc.lightAzimuthDeg,
+    "uprightTopArc", 6, MACOS_STEREO_PARALLAX_GAIN, -1,
+    staticStereo && usesFullBandLighting(doc),
   );
   const brightness = new Float32Array(surf.shade);
   const depth = new Float32Array(surf.depth);
@@ -905,8 +914,7 @@ export function composeWallOverviewSurface(
  * L/R eye previews; Motion frames preview the etched frame doc via `composeStudioFramePreviewField` instead): it
  * is forwarded as `tauDeg` to `rasterizePlacedMeshesForView` for 3D models + 3D text (with the burn's
  * `doc.stereoProjection` axis), and 2D image / 2D curved-text layers get the matching `z·tan(τ)·1.6` parallax
- * shift along that same axis (+x̂ for Top Arc, the sector axis, or the clockwise tangent). 0 keeps the burn/ISO
- * composition byte-identical.
+ * shift along that same axis (+x̂ for Top Arc, the sector axis, or the clockwise tangent).
  */
 export function composeStudioField(
   doc: StudioDocument,
@@ -920,6 +928,9 @@ export function composeStudioField(
     ignoreTileWall?: boolean;
     /** Horizontal stereo view tilt (deg) for live Stereo / Motion previews. 0 (default) = straight-on burn view. */
     viewTiltDeg?: number;
+    /** Match sidewall lighting and local axes on the static BD stereo canvas. */
+    staticStereo?: boolean;
+    illuminant?: IlluminantKind;
   } = {},
 ): ComposedStudioField {
   const radialBins = options.radialBins ?? 96;
@@ -945,12 +956,13 @@ export function composeStudioField(
   const effectiveLight = wallGrid
     ? tileEffectiveLight(wallGrid, tileCol, tileRow, doc.lightAzimuthDeg, doc.lightElevationDeg)
     : { lightAzimuthDeg: doc.lightAzimuthDeg, lightElevationDeg: doc.lightElevationDeg };
+  const balanceSidewalls = (options.staticStereo ?? options.viewTiltDeg !== undefined) && usesFullBandLighting(doc);
   // Tilted previews of a 3D Stereo doc project along the same axis the burn uses for `doc.stereoProjection`
   // (opticalParity `buildOpticalLutPayload` → `projectStereoParallaxViews`, 6 sectors), so every radial copy
   // shows the eye view the disc encodes there. Tile Walls stay upright Top-Arc (`projectStereoParallaxViews`,
-  // macOS `TileWall.prepareForActiveTile`); tilt 0 keeps "uprightTopArc" so the burn/ISO field stays byte-identical.
+  // macOS `TileWall.prepareForActiveTile`). Keep the local lighting axis at zero tilt for full-band previews.
   const previewProjection: ProjectorStereoMode =
-    viewTiltDeg === 0 || wallGrid || doc.renderStyle !== "stereoParallax3D"
+    (viewTiltDeg === 0 && !balanceSidewalls) || wallGrid || doc.renderStyle !== "stereoParallax3D"
       ? "uprightTopArc"
       : doc.stereoProjection === "tangential"
         ? "tangential"
@@ -1000,15 +1012,6 @@ export function composeStudioField(
     }
     if (placed.length > 0) {
       const rasterSize = options.rasterSize ?? Math.max(320, Math.min(512, Math.round(radialBins * 1.6)));
-      const surf = rasterizePlacedMeshesForView(
-        placed,
-        rasterSize,
-        viewTiltDeg,
-        effectiveLight.lightElevationDeg,
-        effectiveLight.lightAzimuthDeg,
-        previewProjection,
-        PREVIEW_STEREO_SECTOR_COUNT,
-      );
       const cosTable = new Float64Array(angularBins);
       const sinTable = new Float64Array(angularBins);
       const twoPi = Math.PI * 2;
@@ -1017,18 +1020,37 @@ export function composeStudioField(
         cosTable[ai] = Math.cos(th);
         sinTable[ai] = Math.sin(th);
       }
-      const sampled = sampleViewSurfaceToPolar(
-        surf,
-        radialBins,
-        angularBins,
-        cosTable,
-        sinTable,
-        rMinMm,
-        rMaxMm,
-      );
-      for (let i = 0; i < total; i++) {
-        if (sampled.owner[i] !== 255) {
-          brightness[i] = sampled.brightness[i];
+      const passes = balanceSidewalls && viewTiltDeg !== 0
+        ? eyeMaskPasses(placed, viewTiltDeg, options.illuminant ?? "whiteFlashlight")
+        : [{ viewIdx: -1, weight: 1 }];
+      const dominant = passes.length > 1 ? new Float32Array(total) : null;
+      for (const { viewIdx, weight } of passes) {
+        const surf = rasterizePlacedMeshesForView(
+          placed,
+          rasterSize,
+          viewTiltDeg,
+          effectiveLight.lightElevationDeg,
+          effectiveLight.lightAzimuthDeg,
+          previewProjection,
+          PREVIEW_STEREO_SECTOR_COUNT,
+          MACOS_STEREO_PARALLAX_GAIN, viewIdx, balanceSidewalls,
+        );
+        const sampled = sampleViewSurfaceToPolar(
+          surf,
+          radialBins,
+          angularBins,
+          cosTable,
+          sinTable,
+          rMinMm,
+          rMaxMm,
+        );
+        for (let i = 0; i < total; i++) {
+          if (sampled.owner[i] === 255) continue;
+          const contribution = sampled.brightness[i] * weight;
+          brightness[i] += contribution;
+          // The canvas can show just one tint and depth per cell.
+          if (dominant && dominant[i] >= contribution) continue;
+          if (dominant) dominant[i] = contribution;
           tintMap[i] = sampled.tint[i];
           depthMap[i] = sampled.depth[i];
         }
@@ -1394,44 +1416,61 @@ function clampViewTiltDeg(tiltDeg: number | undefined): number {
  */
 export const STEREO_EYE_HALF_ANGLE_DEG = 5.3;
 
-/**
- * Stereo view angle (deg) each eye resolves on the burned disc for a preset, in the same `tauDeg` space the
- * stereo projector rasterizes (`StereoViewPreset.viewAnglesDeg`):
- * - `continuousFullBand8` (default) — continuous overlapping views, so each eye sees its own ±5.3° pose.
- * - `ultraBrightPair` — the eye-matched pair views `[−6°, +6°]` that the ±5.3° eye poses isolate.
- * - `balancedStereo4` — the central windows of `[−12°, −4°, +4°, +12°]` (macOS picks windows mid−1 / mid).
- * - `narrowband532` — the central windows of the 8-view `−14°…+14°` narrowband light field.
- */
-function stereoEyeViewHalfAngleDeg(preset: StereoViewPreset | null | undefined): number {
-  switch (preset) {
-    case "ultraBrightPair":
-      return 6.0;
-    case "balancedStereo4":
-      return 4.0;
-    case "narrowband532":
-      return 2.0;
-    default:
-      return STEREO_EYE_HALF_ANGLE_DEG;
+// Keep one centroid pose per eye. Cache the two fixed responses for each light source.
+interface EyeResponse { tilt: number; weights: number[] }
+const eyeViews = new Map<IlluminantKind, { left: EyeResponse; right: EyeResponse }>();
+
+function fullBandEyeViews(illuminant: IlluminantKind) {
+  let views = eyeViews.get(illuminant);
+  if (!views) {
+    const response = (eyeDeg: number) => {
+      const weights = fullBandEyeResponse(eyeDeg, illuminant);
+      const tilt = weights.reduce((angle, w, i) => angle + w * FULL_BAND_VIEW_ANGLES_DEG[i], 0);
+      return { tilt, weights };
+    };
+    views = { left: response(STEREO_EYE_HALF_ANGLE_DEG), right: response(-STEREO_EYE_HALF_ANGLE_DEG) };
+    eyeViews.set(illuminant, views);
   }
+  return views;
 }
 
-/**
- * Preview view tilt (deg) for a binocular stereo eye on the live Studio canvas: pass the result to
- * `composeStudioPreviewField` so Left / Right visibly change the etched geometry (3D parallax), like the
- * macOS Metal bench (`DiscComposition.stereoEyePreviewTiltDeg` → `field.evaluated(atTiltDeg:)`).
- *
- * Sign and size follow the macOS preset data rather than the old Desktop color hack (±11°):
- * Left Eye = τ > 0 and Right Eye = τ < 0 (macOS `StereoViewPreset.eyePreviewTiltDeg`; the projector shifts
- * raised geometry toward +x for τ > 0, i.e. the view from the left), 5.3° for the default
- * `continuousFullBand8` preset (see `stereoEyeViewHalfAngleDeg` for the other presets). Center is 0°.
- */
+// Only views with different layer visibility need independent depth buffers. This
+// lets an unmasked layer show through when the foreground is absent in one eye.
+function eyeMaskPasses(placed: PlacedMeshMm[], tilt: number, light: IlluminantKind) {
+  if (placed.every(mesh => mesh.stereoViewMask === 0xff)) return [{ viewIdx: -1, weight: 1 }];
+  const { weights } = fullBandEyeViews(light)[tilt > 0 ? "left" : "right"];
+  const passes: { viewIdx: number; weight: number }[] = [];
+  let remaining = placed.reduce((bits, mesh) => bits | mesh.stereoViewMask, 0);
+  for (let viewIdx = 0; viewIdx < weights.length; viewIdx++) {
+    const bit = 1 << viewIdx;
+    if (!(remaining & bit)) continue;
+    let group = remaining;
+    // Keep only views where every mesh agrees with this bit on visibility.
+    for (const { stereoViewMask: mask } of placed) {
+      group &= (mask & bit) ? mask : ~mask;
+    }
+    const weight = weights.reduce((sum, w, i) => sum + ((group & (1 << i)) ? w : 0), 0);
+    if (weight > 0) passes.push({ viewIdx, weight });
+    remaining &= ~group;
+  }
+  return passes;
+}
+
+/** Left Eye = positive projected tilt. Center stays on the design plane. */
 export function stereoEyePreviewTiltDeg(
   eye: StereoEyePreview,
   preset?: StereoViewPreset | null,
+  illuminant: IlluminantKind = "whiteFlashlight",
 ): number {
   if (eye === "center") return 0;
-  const half = stereoEyeViewHalfAngleDeg(preset);
-  return eye === "left" ? half : -half;
+  const sign = eye === "left" ? 1 : -1;
+  switch (preset) {
+    case "continuousFullBand8": return fullBandEyeViews(illuminant)[eye].tilt;
+    case "ultraBrightPair": return sign * 6;
+    case "balancedStereo4": return sign * 4;
+    case "narrowband532": return sign * 2;
+    default: return sign * STEREO_EYE_HALF_ANGLE_DEG;
+  }
 }
 
 /** Physical tilt range (deg) of the tilt-response model (macOS `TiltResponseModel.tiltRangeDeg`). */
@@ -1514,25 +1553,24 @@ function roundPreviewTiltDeg(tiltDeg: number): number {
 }
 
 /**
- * Cached preview composition: same result as `composeStudioField(doc, { ...options, viewTiltDeg })` with the
- * tilt rounded to 0.1°. Caches only the most recent document object (identity) + rounded tilt + bins (max 16
- * entries, least recently used evicted first; a new document object drops the previous one's entries), so
+ * Use the same lighting mode as the encoder and round preview tilt to 0.1°. Cache the latest document
+ * by tilt, bins, stereo mode and illuminant (max 16 entries, least recently used evicted first), so
  * toggling stereo eyes is cheap while undo/redo history documents keep no preview compositions alive.
  * Returns the base (straight-on) composition when `viewTiltDeg` is 0.
  */
 export function composeStudioPreviewField(
   doc: StudioDocument,
   viewTiltDeg: number,
-  options: StudioPreviewFieldOptions = {},
+  options: StudioPreviewFieldOptions & { mode?: AnimationMode; illuminant?: IlluminantKind } = {},
 ): ComposedStudioField {
   const radialBins = options.radialBins ?? 96;
   const angularBins = options.angularBins ?? 384;
+  const staticStereo = (options.mode ?? "static3D") === "static3D";
+  const illuminant = options.illuminant ?? "whiteFlashlight";
   const tilt = roundPreviewTiltDeg(viewTiltDeg);
-  const key = `${tilt.toFixed(1)}|${radialBins}|${angularBins}`;
+  const key = `${tilt.toFixed(1)}|${radialBins}|${angularBins}|${staticStereo}|${illuminant}`;
   return cachedPreviewField(doc, key, () =>
-    tilt === 0
-      ? composeStudioField(doc, { radialBins, angularBins })
-      : composeStudioField(doc, { radialBins, angularBins, viewTiltDeg: tilt }),
+    composeStudioField(doc, { radialBins, angularBins, viewTiltDeg: tilt, staticStereo, illuminant }),
   );
 }
 

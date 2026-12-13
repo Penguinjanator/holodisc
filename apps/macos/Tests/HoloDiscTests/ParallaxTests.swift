@@ -24,6 +24,22 @@ struct ParallaxTests {
         let layer = try #require(project.layers.first)
         #expect(layer.stereoViewMask == 255)
         #expect(layer.spectralTint == .neutral)
+        let focused = project.focusingFrontFace(layer)
+        let originalBounds = layer.placedMesh().bounds
+        let focusedBounds = focused.placedMesh().bounds
+        #expect(abs(focusedBounds.max.z) < 0.0001)
+        let span = originalBounds.max.z - originalBounds.min.z
+        #expect(abs(focusedBounds.max.z - focusedBounds.min.z - span) < 0.0001)
+        #expect(focused.depthScale == layer.depthScale)
+        #expect(focused.spectralTint == layer.spectralTint)
+        #expect(focused.stereoViewMask == layer.stereoViewMask)
+        #expect(project.focusingFrontFace(focused).zOffsetMm == focused.zOffsetMm)
+        #expect(project.layers[0].zOffsetMm == 0)
+        var pair = project
+        pair.stereoViewPreset = .ultraBrightPair
+        #expect(pair.focusingFrontFace(layer).zOffsetMm == layer.zOffsetMm)
+        #expect(project.viewingInstruction.contains("55°"))
+        #expect(pair.viewingInstruction.contains("40°"))
         let meshes = MultiviewProjector.placedMeshes(project)
         let center = FullParallax.render(meshes, horizontal: 0, vertical: 0)
         let left = FullParallax.render(meshes, horizontal: -8, vertical: 0)

@@ -1,6 +1,23 @@
 import Foundation
 
 extension DiscProject {
+    /// Place the front at the disc plane, where adjacent carriers produce no
+    /// lateral displacement. This is a one-time adjustment of Float Depth.
+    public func focusingFrontFace(_ source: DiscLayer) -> DiscLayer {
+        guard discFormat == .bdr25, renderStyle == .stereoParallax3D,
+              stereoViewPreset == .continuousFullBand8, animation.mode == .static3D,
+              source.isVisible, case .model3D(let mesh) = source.content, !mesh.isEmpty else { return source }
+        var layer = source
+        layer.zOffsetMm = 0
+        let placed = layer.placedSingle(local: mesh)
+        guard !placed.isEmpty else { return source }
+        let front = Double(placed.bounds.max.z)
+        guard front.isFinite else { return source }
+        // Keep focused values inside both the inspector and portable v1 ranges.
+        layer.zOffsetMm = max(-30, min(DiscLayer.zOffsetRange.upperBound, -front))
+        return abs(layer.zOffsetMm - source.zOffsetMm) < 1e-6 ? source : layer
+    }
+
     /// Fit a new model after orientation and placement. Never refit a decoded project.
     public func fittingParallax(_ source: DiscLayer) -> DiscLayer {
         guard discFormat == .bdr25, renderStyle == .stereoParallax3D, animation.mode == .static3D,

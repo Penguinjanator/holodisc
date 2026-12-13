@@ -1,5 +1,6 @@
 import { CD_EFFECT_DESCRIPTION } from "@holodisc/optical/cd";
 import type { DiscFormat } from "@holodisc/optical/dvd";
+import type { AnimationMode } from "./opticalParity";
 import type { Mesh } from "@holodisc/optical/multiview";
 
 export type ShapeId =
@@ -21,6 +22,22 @@ export type ShapeId =
 export type RenderStyle = "stereoParallax3D" | "sculpted3D" | "crispHologram";
 export type MediaPreset = "cmcmagBA5" | "verbatimHTL" | "verbatimMKM" | "ritekHTL" | "sonyBD" | "dvdR47" | "cdR700";
 export type StereoViewPreset = "continuousFullBand8" | "ultraBrightPair" | "balancedStereo4" | "narrowband532";
+// The project format names the number of views. The Studio control names the light.
+export function parseStereoViewPreset(value: unknown): StereoViewPreset | undefined {
+  switch (value) {
+    case "continuousFullBand8":
+    case "ultraBrightPair":
+    case "balancedStereo4":
+    case "narrowband532": return value;
+    case "narrowband8": return "narrowband532";
+    default: return undefined;
+  }
+}
+
+export function serializeStereoViewPreset(preset: StereoViewPreset) {
+  return preset === "narrowband532" ? "narrowband8" : preset;
+}
+
 export type StereoProjectionMode = "uprightTopArc" | "sector6" | "tangential";
 export type SpanOption = "lab" | "band" | "track" | "quickRing" | "halfDisc" | "full";
 export type LayerKind = "model3D" | "curvedText3D" | "design2D";
@@ -322,13 +339,22 @@ export const STUDIO_TEMPLATES: readonly TemplateMeta[] = [
   },
 ];
 
-export function viewingInstructionFor(doc: StudioDocument): string {
+export function viewingInstructionFor(doc: StudioDocument, mode: AnimationMode = "static3D"): string {
   if (doc.format === "cdr700") return CD_EFFECT_DESCRIPTION;
   if (doc.format === "dvdr") {
     return "Hold a single point LED ~30° off normal (or close to your head) and tilt gently; DVD-R shows a rainbow carrier shimmer behind the hologram.";
   }
-  if (doc.renderStyle === "stereoParallax3D") {
-    return "Hold straight on at ~35 cm with a single white LED ~40° to the side, or bring a phone LED closer to your head/disc axis to widen the bright sweet spot.";
+  if (mode === "static3D" && doc.renderStyle === "stereoParallax3D") {
+    switch (doc.stereoViewPreset) {
+      case "continuousFullBand8":
+        return "Hold the disc about 35 cm away and look straight at it. Put one small white LED about 55° to the left of your line of sight. Rotate the logo to the top of the disc. If edges look doubled, try moving the disc closer.";
+      case "ultraBrightPair":
+        return "Hold the disc about 35 cm away. Use one small white light about 40° to the left.";
+      case "balancedStereo4":
+        return "Use one white point light and tilt the disc slowly.";
+      case "narrowband532":
+        return "Use a 532 nm light and tilt the disc slowly.";
+    }
   }
   return "Shine a single point light (phone LED held close to your head/disc axis) onto the data side and tilt slowly.";
 }

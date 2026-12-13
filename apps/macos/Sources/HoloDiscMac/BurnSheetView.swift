@@ -17,14 +17,12 @@ struct BurnSheetView: View {
     private var sessionActive: Bool { model.hasBurnSession }
     /// Preserve the requested speed while the final probe clears after ejection.
     private var speed: BurnSpeed { sessionActive ? model.burnSpeed : effectiveBurnSpeed(probe: model.driveProbe) }
-    /// DVD-R burns use the 650 nm laser (Desktop BurnSheetModal `format === "dvdr"` parity). During a burn session this
-    /// reads the format snapshotted at burn start (like `burnedMap` / `burnProjectTitle`), not the live project.
-    private var isDVDBurn: Bool {
-        ((sessionActive ? model.burnedDiscFormat : nil) ?? model.project.discFormat) == .dvdr47
+    /// A background job keeps the medium it started with when the user switches projects.
+    private var burnFormat: DiscFormat {
+        (sessionActive ? model.burnedDiscFormat : nil) ?? model.project.discFormat
     }
-    /// Chamber corner readout, e.g. "405 nm Laser · 4×" or "650 nm Dry-Run · Max (8×)".
     private var laserReadoutText: String {
-        let wavelength = isDVDBurn ? "650 nm" : "405 nm"
+        let wavelength = "\(burnFormat.laserWavelengthNm) nm"
         let mode = drive.isVirtual ? "Dry-Run" : "Laser"
         return "\(wavelength) \(mode) · \(speedDisplayLabel(speed))"
     }
@@ -191,7 +189,7 @@ struct BurnSheetView: View {
                         radialMap: map,
                         isPreparing: model.burnPreparing,
                         isVirtual: drive.isVirtual,
-                        isDVD: isDVDBurn
+                        format: burnFormat
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -593,11 +591,11 @@ struct BurnSheetView: View {
         return presets.contains(model.project.discSpan) ? presets : presets + [model.project.discSpan]
     }
 
-    static func coverageLabel(_ span: DiscSpan) -> String {
+    static func coverageLabel(_ span: DiscSpan, format: DiscFormat) -> String {
         switch span {
         case .quickRing: "Quick 7 mm"
         case .halfDisc: "Half 20 mm"
-        case .full: "Full 34 mm"
+        case .full: format.fullCoverageLabel
         case .band: "Lab 0.15 mm"
         default: span.label
         }
@@ -620,8 +618,8 @@ struct BurnSheetView: View {
         return halves == halves.rounded() ? "~\(Int(halves)) min" : String(format: "~%.1f min", halves)
     }
 
-    static func quickRingCaption(_ map: DiscRadialMap, speed: BurnSpeed, probe: DiscProbe? = nil) -> String {
-        String(format: "Fits the full disc design radially into a %.1f mm test ring (%@). Choose Full 34 mm for true 1:1 proportions.",
+    static func quickRingCaption(_ map: DiscRadialMap, format: DiscFormat, speed: BurnSpeed, probe: DiscProbe? = nil) -> String {
+        String(format: "Fits the full disc design radially into a %.1f mm test ring (%@). Choose \(format.fullCoverageLabel) for true 1:1 proportions.",
                map.coveredWidthMm, durationText(map.estimatedBurnSeconds(speed: speed, probe: probe)))
     }
 
@@ -669,19 +667,19 @@ struct BurnSheetView: View {
     @ViewBuilder
     private func coverageAndMapSection(map: DiscRadialMap, probe: DiscProbe?) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            FieldGroup("Burn Coverage", help: "How wide a ring of the disc gets written. Full 34 mm gives true 1:1 proportions.") {
+            FieldGroup("Burn Coverage", help: "How wide a ring of the disc gets written. \(burnFormat.fullCoverageLabel) gives true 1:1 proportions.") {
                 SegmentedRow(
                     title: "Burn Coverage",
                     selection: Binding(
                         get: { model.project.discSpan },
                         set: { model.setDiscSpan($0) }
                     ),
-                    options: coverageOptions.map { ($0, Self.coverageLabel($0)) }
+                    options: coverageOptions.map { ($0, Self.coverageLabel($0, format: burnFormat)) }
                 )
                 .disabled(burning)
 
                 if model.project.discSpan == .quickRing {
-                    Text(Self.quickRingCaption(map, speed: speed, probe: probe))
+                    Text(Self.quickRingCaption(map, format: burnFormat, speed: speed, probe: probe))
                         .font(Theme.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -706,7 +704,7 @@ struct BurnSheetView: View {
 
             if map.coveredWidthMm < 3.0 && !drive.isVirtual {
                 NativeBanner(
-                    text: "Written band is only \(String(format: "%.2f", map.coveredWidthMm)) mm wide — too narrow to spot cleanly on a real BD-R. Pick Quick 7 mm, Half 20 mm, or Full 34 mm.",
+                    text: "Written band is only \(String(format: "%.2f", map.coveredWidthMm)) mm wide — too narrow to spot cleanly on the disc. Pick Quick 7 mm, Half 20 mm, or \(burnFormat.fullCoverageLabel).",
                     symbol: "exclamationmark.triangle.fill",
                     tone: .warn
                 )

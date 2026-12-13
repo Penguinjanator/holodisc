@@ -38,7 +38,7 @@ holodisc/
 
 ## Download
 
-- **macOS 14 or later:** Check the architecture in [GitHub Releases](https://github.com/blosmo/holodisc/releases). Version 2.1.0 is Apple Silicon only. For Intel, use a build marked Universal or build this source with `--arch x86_64`.
+- **Intel and Apple silicon Macs:** The [universal Mac download](https://github.com/blosmo/holodisc/releases/latest/download/HoloDisc-macOS.dmg) works on both with macOS 14 or later.
   - On-device Depth Anything V2 (Core ML) needs Apple Silicon and macOS 15+. On Intel Macs, use cloud BYOK depth instead.
 - **Windows & Linux:** Download `.msi` / `.exe` (Windows) and `.deb` / `.rpm` / `.AppImage` (Linux) builds from [GitHub Releases](https://github.com/blosmo/holodisc/releases).
 
@@ -152,7 +152,9 @@ serial numbers and personal files.
 
 ### Viewing & Lighting Guide
 
-- **Handheld 3D stereo:** Hold a phone LED or 5000K penlight ~40° off-axis for crisp 12:00 / 6:00 horizontal-track binocular parallax, or bring the LED closer to your head and the disc's rotation axis (small off-axis angle) to widen the bright viewing sweet spot across more of the disc.
+- **Eight-view Blu-ray stereo.** Hold the disc about 35 cm away and look straight at it. Put one small white LED about 55° to the left of your line of sight. Rotate the logo to the top of the disc. If edges look doubled, try moving the disc closer.
+- **Two-view stereo.** Hold the disc about 35 cm away. Use one small white light about 40° to the left.
+- **Sharper edges on flat logos.** In the eight-view Blu-ray preset, select the 3D model and choose **3D Depth → Focus front face**. This moves the model toward the disc surface and keeps its thickness. It can reduce colored edges. Repeat after changing the model’s rotation or depth, or moving the project between Mac and Windows or Linux.
 - **Full-disc 360° turntable display:** Place a disc on a slow motorized USB-C turntable beneath a near-axis overhead pin LED. A small angle between the light and rotation axis lets the bright diffraction window sweep around the full 360° disc (planned dedicated 360° motorized display mode; binocular 3D stereo still peaks where tracks run horizontally at 12:00 and 6:00).
 
 ---

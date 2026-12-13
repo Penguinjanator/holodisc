@@ -449,6 +449,9 @@ public struct GratingCodebook: Sendable, Hashable {
     public static let fullBandStereoMinT: Double = 5.60
     public static let fullBandStereoDarkT: Double = 4.45
 
+    /// Centers the two weighted views about zero at 35 cm under white and phone LEDs.
+    public static let fullBandLampAngleDeg: Double = 55.1
+
     /// 8 geometrically spaced continuous-trellis carriers for `.continuousFullBand8`:
     /// `k = 0` (`15.20T`, `-15.75°`) down to `k = 7` (`5.60T`, `+15.75°`).
     public static let continuousFullBandStereo8: GratingCodebook = {
@@ -476,12 +479,13 @@ public struct GratingCodebook: Sendable, Hashable {
         return GratingCodebook(entries: entries, isContinuousTrellis: true)
     }()
 
-    /// Diffraction response across `posesDeg ∈ [-20°, +28°]` (under a lamp at `straightOnLampAngleDeg`)
+    /// Diffraction response across `posesDeg ∈ [-20°, +28°]` (under a lamp at `fullBandLampAngleDeg`)
     /// for `.continuousFullBand8`, used for live Metal bench eye preview and optical verification.
     public static func continuousFullBandStereoResponse(
         illuminant: Illuminant = .whiteFlashlight,
         poses: Int = 97,
-        rangeDeg: ClosedRange<Double> = -20.0...28.0
+        rangeDeg: ClosedRange<Double> = -20.0...28.0,
+        lampAngleDeg: Double = fullBandLampAngleDeg
     ) -> (posesDeg: [Double], response: [[Float]], separation: TiltSeparationReport) {
         let periods = continuousFullBandStereo8.entries.map(\.periodUm)
         let poseAngles = (0..<max(2, poses)).map { i in
@@ -489,7 +493,7 @@ public struct GratingCodebook: Sendable, Hashable {
         }
         let lambdas = stride(from: 400.0, through: 700.0, by: 2.0).map { $0 }
         let weights = lambdas.map { illuminant.power($0) * cie1931($0).y }
-        let lampSin = sin(straightOnLampAngleDeg * .pi / 180.0)
+        let lampSin = sin(lampAngleDeg * .pi / 180.0)
         let fwhmFrac = 0.042
 
         func evalRow(eyeAngleDeg: Double) -> [Double] {
@@ -516,7 +520,7 @@ public struct GratingCodebook: Sendable, Hashable {
         }
         let responseF = raw.map { $0.map(Float.init) }
 
-        // Measure straight-on binocular eye isolation & total luminance flatness across [-5°, +20°].
+        // Measure binocular parallax and luminance at the two physical eye angles.
         let eyeLo = evalRow(eyeAngleDeg: -straightOnEyeHalfAngleDeg)
         let eyeHi = evalRow(eyeAngleDeg: +straightOnEyeHalfAngleDeg)
         let taus = StereoViewPreset.continuousFullBand8.viewAnglesDeg
@@ -1146,7 +1150,9 @@ public enum AnimationComposer {
             // Reuse already-placed meshes (from the live 3-D preview) when given.
             return MultiviewProjector.project(project, placed: placed, options: options)
         case .turntable:
-            let frames = frameProjects(project).map { MultiviewProjector.project($0, options: options) }
+            var frameOptions = options
+            frameOptions.isTurntableFrame = true
+            let frames = frameProjects(project).map { MultiviewProjector.project($0, options: frameOptions) }
             guard var out = frames.first else { return MultiviewProjector.project(project, options: options) }
             let k = frames.count
             let hasNormalT = !out.normalTangential.isEmpty

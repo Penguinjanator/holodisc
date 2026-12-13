@@ -30,7 +30,6 @@ export function FullParallax({ doc }: { doc: StudioDocument }) {
     const meshes = placeModelLayersMm(
       doc,
       (l) => l.customMesh ?? getBuiltInShapeMesh(l.modelId ?? "star"),
-      true,
     ).map(({ triPositions }) => ({ triPositions }));
     renderer.postMessage(
       { meshes },

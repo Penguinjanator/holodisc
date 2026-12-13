@@ -558,6 +558,17 @@ struct DesignInspector: View {
                 ) {
                     String(format: "%+.1f mm", $0)
                 }
+                if model.project.discFormat == .bdr25 && model.project.animation.mode == .static3D &&
+                    model.project.stereoViewPreset == .continuousFullBand8 &&
+                    layer.wrappedValue.kind == .model3D && layer.wrappedValue.isVisible {
+                    Button("Focus front face") {
+                        let focused = model.project.focusingFrontFace(layer.wrappedValue)
+                        if focused.zOffsetMm != layer.wrappedValue.zOffsetMm {
+                            layer.wrappedValue = focused
+                        }
+                    }
+                    .help("Move the front of the model toward the disc surface. This can reduce colored edges on flat logos. The model stays just as thick.")
+                }
                 if model.project.stereoViewPreset == .continuousFullBand8 {
                     HoverResetRow(
                         isModified: layer.wrappedValue.spectralTint != .neutral,

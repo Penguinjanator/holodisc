@@ -20,7 +20,45 @@ permissions:
   contents: write
 
 jobs:
+  # Publishing a verified draft also pushes its tag. Never replace those
+  # downloads or request a second signing approval for the same release.
+  check-release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      publish: ${{ steps.check.outputs.publish }}
+      sign: ${{ steps.check.outputs.sign }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_PUBLISH: ${{ inputs.publish_release == true }}
+          MANUAL_SIGN: ${{ inputs.sign_windows == true }}
+        run: |
+          set -euo pipefail
+          publish="$MANUAL_PUBLISH"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            publish=true
+            status=$(curl --silent --show-error --globoff --max-time 30 --retry 2 \
+              -H "Authorization: Bearer $GH_TOKEN" -o /dev/null -w '%{http_code}' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")
+            case "$status" in
+              200) echo "build=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              404) ;;
+              *) echo "Release lookup failed (HTTP $status)" >&2; exit 1 ;;
+            esac
+          fi
+          sign="$MANUAL_SIGN"
+          if [[ "$publish" == true ]]; then sign=true; fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
+
   build-linux:
+    needs: check-release
+    if: ${{ needs.check-release.outputs.build == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -42,14 +80,14 @@ jobs:
         working-directory: apps/desktop
         run: cargo test --release --manifest-path src-tauri/Cargo.toml
       - name: Build Linux deb, rpm, and AppImage packages (verification)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') && inputs.publish_release != true }}
+        if: ${{ needs.check-release.outputs.publish == 'false' }}
         working-directory: apps/desktop
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
         run: npx tauri build --bundles deb,rpm,appimage
       - name: Upload Linux E2E package artifacts
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') && inputs.publish_release != true }}
+        if: ${{ needs.check-release.outputs.publish == 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: holodisc-linux-packages
@@ -59,7 +97,7 @@ jobs:
             apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
           retention-days: 7
       - name: Build & publish Linux packages
-        if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true }}
+        if: ${{ needs.check-release.outputs.publish == 'true' }}
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -73,11 +111,13 @@ jobs:
           prerelease: false
 
   build-windows:
+    needs: check-release
+    if: ${{ needs.check-release.outputs.build == 'true' }}
     runs-on: windows-latest
     permissions:
       contents: read
       id-token: write
-    environment: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true || inputs.sign_windows == true) && 'windows-signing' || 'windows-test' }}
+    environment: ${{ (needs.check-release.outputs.sign == 'true') && 'windows-signing' || 'windows-test' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -96,7 +136,7 @@ jobs:
       - name: Package Windows installers
         uses: ./apps/desktop/packaging/windows
         with:
-          signed: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true || inputs.sign_windows == true }}
+          signed: ${{ needs.check-release.outputs.sign == 'true' }}
         env:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
@@ -108,7 +148,7 @@ jobs:
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true || inputs.sign_windows == true) && 'holodisc-windows-installers' || 'holodisc-windows-unsigned-test' }}
+          name: ${{ (needs.check-release.outputs.sign == 'true') && 'holodisc-windows-installers' || 'holodisc-windows-unsigned-test' }}
           if-no-files-found: error
           path: |
             apps/desktop/src-tauri/target/release/bundle/msi/*.msi
@@ -116,8 +156,8 @@ jobs:
           retention-days: 7
 
   publish-windows:
-    needs: [build-linux, build-windows]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true }}
+    needs: [check-release, build-linux, build-windows]
+    if: ${{ needs.check-release.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

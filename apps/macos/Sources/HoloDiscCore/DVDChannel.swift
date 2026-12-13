@@ -26,6 +26,24 @@ public enum DiscFormat: String, Sendable, Hashable, Codable, CaseIterable, Ident
         }
     }
 
+    /// Full medium width, even when the current test ring or smart trim is narrower.
+    public var fullCoverageLabel: String {
+        let width: Double = switch self {
+        case .bdr25: BD.outerRadiusMm - BD.innerRadiusMm
+        case .dvdr47: DVD.outerRadiusMm - DVD.innerRadiusMm
+        case .cdr700: CD.outerRadiusMm - CD.innerRadiusMm
+        }
+        return "Full \(Int(width.rounded())) mm"
+    }
+
+    public var laserWavelengthNm: Int {
+        switch self {
+        case .bdr25: 405
+        case .dvdr47: 650
+        case .cdr700: 780
+        }
+    }
+
     public var trackPitchUm: Double {
         switch self {
         case .bdr25: BD.trackPitchUm

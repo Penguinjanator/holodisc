@@ -3,10 +3,10 @@ import HoloDiscCore
 import MetalKit
 import SwiftUI
 
-// MARK: - Real-Time Metal 405 nm Laser-Scan Burn Visualizer
+// MARK: - Real-Time Metal Laser-Scan Burn Visualizer
 
 /// Dedicated 60 FPS Metal optical renderer that visualizes the hologram being written in real
-/// time by a 405 nm Blu-ray (BD-R) or 650 nm DVD-R laser optical pickup head.
+/// time on Blu-ray, DVD or CD media.
 struct LaserBurnMetalView: NSViewRepresentable {
     var field: HologramField
     var fieldVersion: Int
@@ -14,15 +14,17 @@ struct LaserBurnMetalView: NSViewRepresentable {
     var radialMap: DiscRadialMap
     var isPreparing: Bool
     var isVirtual: Bool
-    /// DVD-R burn: 650 nm ruby-red laser and DVD dye instead of the 405 nm BD-R look.
-    var isDVD: Bool = false
+    var format: DiscFormat
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    private static func voiceOverLabel(isDVD: Bool) -> String {
-        isDVD
-            ? "Real-time 650 nm DVD-R laser burn visualizer"
-            : "Real-time 405 nm Blu-ray laser burn visualizer"
+    private var voiceOverLabel: String {
+        let medium = switch format {
+        case .bdr25: "Blu-ray"
+        case .dvdr47: "DVD-R"
+        case .cdr700: "CD-R / CD-RW"
+        }
+        return "Real-time \(format.laserWavelengthNm) nm \(medium) laser burn visualizer"
     }
 
     func makeNSView(context: Context) -> MTKView {
@@ -33,7 +35,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.layer?.isOpaque = true
-        view.setAccessibilityLabel(Self.voiceOverLabel(isDVD: isDVD))
+        view.setAccessibilityLabel(voiceOverLabel)
         if let device = view.device {
             context.coordinator.setup(device: device, pixelFormat: view.colorPixelFormat)
         }
@@ -49,7 +51,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
-        let label = Self.voiceOverLabel(isDVD: isDVD)
+        let label = voiceOverLabel
         if nsView.accessibilityLabel() != label {
             nsView.setAccessibilityLabel(label)
         }
@@ -64,7 +66,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
             radialMap: radialMap,
             isPreparing: isPreparing,
             isVirtual: isVirtual,
-            isDVD: isDVD
+            useRedLaser: format != .bdr25
         )
     }
 
@@ -84,7 +86,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
         var headAngleRad: Float
         var stageCode: Int32      // 0 = preparing/calibrating, 1 = writing, 2 = finalizing, 3 = completed, 4 = stopped
         var reduceMotion: Int32
-        var isDvd: Int32          // 1 = 650 nm DVD-R laser & dye, 0 = 405 nm BD-R (MSL: int isDvd at the same offset)
+        var isDvd: Int32          // Red DVD/CD simulation or blue Blu-ray. Keep the existing MSL layout.
         var cameraYaw: Float      // azimuth orbit around +Z (radians)
         var cameraPitch: Float    // tilt away from top-down +Z, strictly clamped [0, 68°] (no underside)
     }
@@ -257,12 +259,12 @@ struct LaserBurnMetalView: NSViewRepresentable {
             radialMap: DiscRadialMap,
             isPreparing: Bool,
             isVirtual: Bool,
-            isDVD: Bool
+            useRedLaser: Bool
         ) {
             if fieldVersion != uploadedFieldVersion {
                 uploadField(field, version: fieldVersion)
             }
-            isDvd = isDVD ? 1 : 0
+            isDvd = useRedLaser ? 1 : 0
             innerRadiusMm = Float(radialMap.coveredRadiusMm.lowerBound)
             outerRadiusMm = Float(max(radialMap.coveredRadiusMm.upperBound, radialMap.coveredRadiusMm.lowerBound + 0.1))
 
