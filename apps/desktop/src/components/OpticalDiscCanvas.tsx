@@ -12,6 +12,7 @@ import {
   unprojectDiscClientOffset,
 } from "../lib/discCameraOrbit";
 import { tintWaveShiftNm, wavelengthToRgb } from "../lib/spectralTint";
+import type { LayerMove } from "../lib/documentHistory";
 import type { ComposedStudioField } from "../lib/studioEngine";
 import type { CameraAxisLock, StereoEyePreview, StudioLayer } from "../lib/studioTypes";
 
@@ -42,7 +43,7 @@ interface OpticalDiscCanvasProps {
   /** Committed at end of a camera orbit drag (matches macOS `cameraYawDeg` & `cameraPitchDeg`). */
   onCameraOrbitChange?: (cameraYawDeg: number, cameraPitchDeg: number) => void;
   onSelectLayer?: (id: string | null, multi?: boolean) => void;
-  onMoveLayerPolar?: (id: string, radiusMm: number, angleDeg: number) => void;
+  onLayerMove?: (action: LayerMove) => void;
   /** Studio lamp azimuth (deg), `doc.lightAzimuthDeg`. Default 225 reproduces the classic bench look. */
   lightAzimuthDeg?: number;
   /** Studio lamp elevation (deg, 5…85), `doc.lightElevationDeg`. Default 35 reproduces the classic bench look. */
@@ -587,7 +588,7 @@ export function OpticalDiscCanvas({
   onCameraChange,
   onCameraOrbitChange,
   onSelectLayer,
-  onMoveLayerPolar,
+  onLayerMove,
   lightAzimuthDeg = DEFAULT_LAMP_AZIMUTH_DEG,
   lightElevationDeg = DEFAULT_LAMP_ELEVATION_DEG,
   onLampChange,
@@ -607,6 +608,7 @@ export function OpticalDiscCanvas({
   const dragRef = useRef<
     | {
         mode: "camera";
+        pointerId: number;
         x: number;
         y: number;
         yaw: number;
@@ -618,13 +620,16 @@ export function OpticalDiscCanvas({
     | {
         mode: "layer";
         layerId: string;
-        moved: boolean;
+        pointerId: number;
+        x: number;
+        y: number;
         pendingClientX?: number;
         pendingClientY?: number;
         targetEl?: HTMLCanvasElement;
       }
     | {
         mode: "lamp";
+        pointerId: number;
         x: number;
         y: number;
         az: number;
@@ -641,8 +646,9 @@ export function OpticalDiscCanvas({
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = 0;
       }
+      if (dragRef.current?.mode === "layer") onLayerMove?.({ type: "cancelMove" });
     };
-  }, []);
+  }, [onLayerMove]);
 
   // WebView2 can discard the 2D backing store while Studio is hidden or suspended.
   // Replay the cached raster and guides even when the artwork has not changed.
@@ -948,6 +954,21 @@ export function OpticalDiscCanvas({
     }
   };
 
+  const movePosition = (x: number, y: number, target: HTMLCanvasElement) => {
+    const pt = clientToDiscMm(x, y, target);
+    let r = Math.max(25, Math.min(55, pt.rMm));
+    let a = pt.angleDeg;
+    if (snapEnabled) {
+      for (const ring of [28, 34, 41, 48, 52]) {
+        if (Math.abs(r - ring) < 1.3) r = ring;
+      }
+      for (const card of [0, 45, 90, 135, 180, 225, 270, 315, 360]) {
+        if (Math.abs(a - card) < 3.5) a = card % 360;
+      }
+    }
+    return { radiusMm: Number(r.toFixed(1)), angleDeg: Math.round(a) };
+  };
+
   const endLampDrag = () => {
     setLampDragActive(false);
     onLampChangeEnd?.();
@@ -965,6 +986,16 @@ export function OpticalDiscCanvas({
         onCameraChange(tiltDeg, azimuthDeg, drag.curPitch);
       }
     }
+  };
+
+  const cancelDrag = (pointerId: number) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== pointerId) return;
+    if (drag.mode === "camera") finishCameraDrag(true);
+    else cancelPendingDragRaf();
+    dragRef.current = null;
+    if (drag.mode === "layer") onLayerMove?.({ type: "cancelMove" });
+    if (drag.mode === "lamp") endLampDrag();
   };
 
   return (
@@ -996,6 +1027,7 @@ export function OpticalDiscCanvas({
           ...(lampDragActive ? { cursor: "crosshair" } : {}),
         }}
         onPointerDown={(e) => {
+          if (dragRef.current) return;
           const el = e.currentTarget;
           // Alt+drag anywhere on the canvas moves the studio lamp (macOS Option+drag). Middle-button drag does the
           // same, because Xfce, Cinnamon, MATE and KDE Plasma 5 bind Alt+drag to window moves and the press never
@@ -1008,6 +1040,7 @@ export function OpticalDiscCanvas({
             el.setPointerCapture(e.pointerId);
             dragRef.current = {
               mode: "lamp",
+              pointerId: e.pointerId,
               x: e.clientX,
               y: e.clientY,
               az: lampAzimuthDeg,
@@ -1020,9 +1053,10 @@ export function OpticalDiscCanvas({
           const hit = !e.altKey ? hitTestRingLayer(pt.xMm, pt.yMm) : null;
           if (hit && onSelectLayer) {
             onSelectLayer(hit.id, e.ctrlKey || e.metaKey || e.shiftKey);
-            if (onMoveLayerPolar) {
+            if (onLayerMove) {
               el.setPointerCapture(e.pointerId);
-              dragRef.current = { mode: "layer", layerId: hit.id, moved: false };
+              dragRef.current = { mode: "layer", layerId: hit.id, pointerId: e.pointerId, x: e.clientX, y: e.clientY };
+              onLayerMove({ type: "beginMove", id: hit.id });
               return;
             }
           }
@@ -1034,6 +1068,7 @@ export function OpticalDiscCanvas({
           setDraggingVisual(true);
           dragRef.current = {
             mode: "camera",
+            pointerId: e.pointerId,
             x: e.clientX,
             y: e.clientY,
             yaw: safeYaw,
@@ -1045,7 +1080,7 @@ export function OpticalDiscCanvas({
         }}
         onPointerMove={(e) => {
           const drag = dragRef.current;
-          if (!drag) return;
+          if (!drag || drag.pointerId !== e.pointerId) return;
           if (drag.mode === "lamp") {
             if (!onLampChange) return;
             const dx = e.clientX - drag.x;
@@ -1064,7 +1099,8 @@ export function OpticalDiscCanvas({
             }
             return;
           }
-          if (drag.mode === "layer" && onMoveLayerPolar) {
+          if (drag.mode === "layer" && onLayerMove) {
+            if (drag.pendingClientX === undefined && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) <= 3) return;
             drag.pendingClientX = e.clientX;
             drag.pendingClientY = e.clientY;
             drag.targetEl = e.currentTarget;
@@ -1081,19 +1117,10 @@ export function OpticalDiscCanvas({
                 ) {
                   return;
                 }
-                const pt = clientToDiscMm(d.pendingClientX, d.pendingClientY, d.targetEl);
-                let r = Math.max(25, Math.min(55, pt.rMm));
-                let a = pt.angleDeg;
-                if (snapEnabled) {
-                  for (const ring of [28, 34, 41, 48, 52]) {
-                    if (Math.abs(r - ring) < 1.3) r = ring;
-                  }
-                  for (const card of [0, 45, 90, 135, 180, 225, 270, 315, 360]) {
-                    if (Math.abs(a - card) < 3.5) a = card % 360;
-                  }
-                }
-                d.moved = true;
-                onMoveLayerPolar(d.layerId, Number(r.toFixed(1)), Math.round(a));
+                onLayerMove({
+                  type: "previewMove", id: d.layerId,
+                  ...movePosition(d.pendingClientX, d.pendingClientY, d.targetEl),
+                });
               });
             }
             return;
@@ -1124,6 +1151,7 @@ export function OpticalDiscCanvas({
         }}
         onPointerUp={(e) => {
           const drag = dragRef.current;
+          if (!drag || drag.pointerId !== e.pointerId) return;
           if (drag && drag.mode === "lamp") {
             cancelPendingDragRaf();
             if (drag.pendingAz !== undefined && drag.pendingEl !== undefined && onLampChange) {
@@ -1136,7 +1164,18 @@ export function OpticalDiscCanvas({
             endLampDrag();
             return;
           }
-          if (drag && drag.mode === "camera") {
+          if (drag?.mode === "layer") {
+            cancelPendingDragRaf();
+            // The final move can still be queued when the button is released.
+            if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 3) {
+              onLayerMove?.({
+                type: "finishMove", id: drag.layerId,
+                ...movePosition(e.clientX, e.clientY, e.currentTarget),
+              });
+            } else {
+              onLayerMove?.({ type: "cancelMove" });
+            }
+          } else if (drag && drag.mode === "camera") {
             const wasMoved = drag.moved;
             finishCameraDrag(true);
             if (!wasMoved && onSelectLayer) {
@@ -1152,20 +1191,12 @@ export function OpticalDiscCanvas({
           }
           dragRef.current = null;
         }}
+        onLostPointerCapture={(e) => cancelDrag(e.pointerId)}
         onPointerCancel={(e) => {
-          // A cancelled pointer (OS gesture, focus loss) ends any drag without click side effects.
-          const drag = dragRef.current;
-          if (drag && drag.mode === "camera") {
-            finishCameraDrag(true);
-          } else {
-            cancelPendingDragRaf();
-            setDraggingVisual(false);
-          }
+          cancelDrag(e.pointerId);
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
-          dragRef.current = null;
-          if (drag && drag.mode === "lamp") endLampDrag();
         }}
       />
       {zoom !== 1 && (

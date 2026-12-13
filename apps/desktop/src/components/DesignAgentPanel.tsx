@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   applyDesignAgentOperations,
   DESIGN_AGENT_FOLLOW_UP_ACTIONS,
@@ -73,6 +73,13 @@ export function DesignAgentPanel({
   const [messages, setMessages] = useState<DesignAgentTurnMessage[]>([]);
   const [busy, setBusy] = useState(false);
 
+  // A result computed for a previous project must never replace a newly opened one.
+  const currentDoc = useRef<StudioDocument | null>(doc);
+  useLayoutEffect(() => {
+    currentDoc.current = doc;
+    return () => { currentDoc.current = null; };
+  }, [doc]);
+
   // Auto-select a newly configured provider as soon as keys are saved in Settings
   useEffect(() => {
     const currentHasKey =
@@ -124,10 +131,12 @@ export function DesignAgentPanel({
           meshy3D: meshyApiKey.trim().length > 0,
         },
       });
+      if (currentDoc.current !== doc) return;
       const { nextDoc, appliedCount, deferred } = await applyDesignAgentOperations(
         doc,
         response.operations,
       );
+      if (currentDoc.current !== doc) return;
       if (appliedCount > 0) {
         onCommitDoc(nextDoc);
       }

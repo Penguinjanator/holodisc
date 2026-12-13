@@ -1,10 +1,11 @@
 import { canGroup, duplicateMembers, groupEligible, groupFields, normalizeGroups, setGroup, withoutGroup } from "./lib/layerGroups";
+import { documentHistory, newHistory } from "./lib/documentHistory";
 import { isTextEntry } from "./lib/textEntry";
 import { NightlyBadge } from "./components/NightlyBadge";
 import { fitParallax } from "./lib/parallax";
 import { driveForFormat } from "./lib/virtualDrive";
 import { CD_EFFECT_DESCRIPTION, CD_EFFECT_LABEL } from "@holodisc/optical/cd";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import {
   FULL_DISC_CLUSTERS,
@@ -198,6 +199,7 @@ import {
   burnIsoFile,
   cancelBurn,
   closeIsoStream,
+  confirmDiscardProject,
   createIsoStream,
   deleteSavedProject,
   detectInitialPlatform,
@@ -496,13 +498,18 @@ function serializeDocument(doc: StudioDocument): HoloDiscProjectPayload {
 }
 
 export function App() {
-  const [doc, setDoc] = useState<StudioDocument>(() => {
+  const [{ doc, undoStack, redoStack }, dispatchDoc] = useReducer(documentHistory, undefined, () => {
     const initial = withDriveSmartTrimDefault(createDocumentFromTemplate("starter"));
-    return { ...initial, views: 8, layers: initial.layers.map(layer => fitParallax(initial, layer)) };
-  },
-  );
-  const [undoStack, setUndoStack] = useState<StudioDocument[]>([]);
-  const [redoStack, setRedoStack] = useState<StudioDocument[]>([]);
+    return newHistory({ ...initial, views: 8, layers: initial.layers.map(layer => fitParallax(initial, layer)) });
+  });
+  const setDoc = useCallback((edit: (prev: StudioDocument) => StudioDocument) => {
+    dispatchDoc({ type: "update", edit });
+  }, []);
+  const commitDoc = useCallback((edit: (prev: StudioDocument) => StudioDocument) => {
+    dispatchDoc({ type: "edit", edit });
+  }, []);
+  const handleUndo = useCallback(() => dispatchDoc({ type: "undo" }), []);
+  const handleRedo = useCallback(() => dispatchDoc({ type: "redo" }), []);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(
     () => doc.layers[0]?.id ?? null,
   );
@@ -901,39 +908,6 @@ export function App() {
     setShowDriveMenu(false);
     setShowMixtapePresets(false);
     setLayerContextMenu(null);
-  }, []);
-
-  const commitDoc = useCallback((updater: (prev: StudioDocument) => StudioDocument) => {
-    setDoc((prev) => {
-      const next = updater(prev);
-      setUndoStack((hist) => [...hist.slice(-29), prev]);
-      setRedoStack([]);
-      return next;
-    });
-  }, []);
-
-  const handleUndo = useCallback(() => {
-    setUndoStack((hist) => {
-      if (hist.length === 0) return hist;
-      const previous = hist[hist.length - 1];
-      setDoc((curr) => {
-        setRedoStack((r) => [curr, ...r.slice(0, 29)]);
-        return previous;
-      });
-      return hist.slice(0, -1);
-    });
-  }, []);
-
-  const handleRedo = useCallback(() => {
-    setRedoStack((hist) => {
-      if (hist.length === 0) return hist;
-      const next = hist[0];
-      setDoc((curr) => {
-        setUndoStack((u) => [...u.slice(-29), curr]);
-        return next;
-      });
-      return hist.slice(1);
-    });
   }, []);
 
   // Explicitly allow null selection so "< Disc Settings" reveals Disc Settings cleanly
@@ -1764,6 +1738,25 @@ export function App() {
     [addLayer, enqueueJob, updateJob],
   );
 
+  const savedDocument = useRef(doc);
+  const activeDocument = useRef(doc);
+  useLayoutEffect(() => { activeDocument.current = doc; }, [doc]);
+
+  const switchProject = useCallback(async (nextDoc: StudioDocument) => {
+    const current = activeDocument.current;
+    try {
+      if (savedDocument.current !== current && !(await confirmDiscardProject(current.title))) return false;
+      // Do not discard a newer edit or switch while a confirmation was open.
+      if (activeDocument.current !== current) return false;
+      savedDocument.current = nextDoc;
+      dispatchDoc({ type: "open", doc: nextDoc });
+      return true;
+    } catch (error) {
+      setStatusNotice({ kind: "error", text: String(error) });
+      return false;
+    }
+  }, []);
+
   const handleOpenProject = useCallback(
     async (pickFolder = false) => {
       closePopovers();
@@ -1874,7 +1867,7 @@ export function App() {
               : "full",
           layers: normalizeGroups(restoredLayers),
         };
-        commitDoc(() => nextDoc);
+        if (!(await switchProject(nextDoc))) return;
         setSelectedLayerId(restoredLayers[0]?.id ?? null);
         setSelectedLayerIds(restoredLayers[0] ? [restoredLayers[0].id] : []);
         setShowHome(false);
@@ -1886,7 +1879,7 @@ export function App() {
         setStatusNotice({ kind: "error", text: String(err) });
       }
     },
-    [commitDoc, closePopovers],
+    [closePopovers, switchProject],
   );
 
   const handleSaveProject = useCallback(async () => {
@@ -1897,6 +1890,7 @@ export function App() {
       );
       if (!path) return;
       const savedPath = await saveProject(path, serializeDocument(doc));
+      if (activeDocument.current === doc) savedDocument.current = doc;
       setStatusNotice({ kind: "ok", text: `Saved project to ${savedPath}` });
     } catch (err) {
       setStatusNotice({ kind: "error", text: String(err) });
@@ -1907,6 +1901,7 @@ export function App() {
     closePopovers();
     try {
       const saved = await saveProjectToLibrary(serializeDocument(doc));
+      if (activeDocument.current === doc) savedDocument.current = doc;
       await refreshSavedProjects();
       setStatusNotice({ kind: "ok", text: `Saved "${saved.title}" to Projects Library.` });
     } catch (err) {
@@ -2020,7 +2015,7 @@ export function App() {
               : "full",
           layers: normalizeGroups(restoredLayers),
         };
-        commitDoc(() => nextDoc);
+        if (!(await switchProject(nextDoc))) return;
         selectLayer(restoredLayers[0]?.id ?? null, false);
         setShowHome(false);
         setStatusNotice({ kind: "ok", text: `Opened ${nextDoc.title}.` });
@@ -2028,7 +2023,7 @@ export function App() {
         setStatusNotice({ kind: "error", text: String(err) });
       }
     },
-    [commitDoc, selectLayer],
+    [selectLayer, switchProject],
   );
 
   const buildNativeStreamSpec = useCallback(async (overrideClusters?: number, profile?: DriveProfile): Promise<HologramStreamSpec> => {
@@ -2649,8 +2644,7 @@ export function App() {
       if (mod && lower === "n" && !editing && !anyModalOpen) {
         e.preventDefault();
         const blank = withDriveSmartTrimDefault(createDocumentFromTemplate("blank"));
-        commitDoc(() => blank);
-        selectLayer(null, false);
+        void switchProject(blank).then(opened => { if (opened) selectLayer(null, false); });
         return;
       }
       if (mod && e.shiftKey && lower === "h" && !editing) {
@@ -2765,6 +2759,7 @@ export function App() {
     handleRedo,
     handleSaveProject,
     handleOpenProject,
+    switchProject,
     handleExportIso,
     commitDoc,
     selectLayer,
@@ -2803,8 +2798,13 @@ export function App() {
     closeReviewModal,
   ]);
 
-  const handleSelectMacosTemplate = (nextDoc: StudioDocument) => {
-    commitDoc(() => withDriveSmartTrimDefault(nextDoc));
+  const handleSelectMacosTemplate = async (nextDoc: StudioDocument) => {
+    const template = withDriveSmartTrimDefault(nextDoc);
+    if (showHome) {
+      if (!(await switchProject(template))) return;
+    } else {
+      commitDoc(() => template);
+    }
     selectLayer(nextDoc.layers[0]?.id ?? null, false);
     setWorkspaceMode("design");
     setInspectorTab("inspector");
@@ -4040,14 +4040,7 @@ export function App() {
                 setCameraPitchDeg(pitch);
               }}
               onSelectLayer={(id, multi) => selectLayer(id, multi)}
-              onMoveLayerPolar={(id, radiusMm, angleDeg) => {
-                setDoc((prev) => ({
-                  ...prev,
-                  layers: prev.layers.map((item) =>
-                    item.id === id ? { ...item, radiusMm, angleDeg } : item,
-                  ),
-                }));
-              }}
+              onLayerMove={dispatchDoc}
               lightAzimuthDeg={lampDraft?.az ?? doc.lightAzimuthDeg}
               lightElevationDeg={lampDraft?.el ?? doc.lightElevationDeg}
               onLampChange={(az, el) => {

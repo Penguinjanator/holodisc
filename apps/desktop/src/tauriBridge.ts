@@ -352,6 +352,13 @@ export async function pickSaveIsoPath(defaultName: string): Promise<string | nul
   });
 }
 
+export async function confirmDiscardProject(title: string): Promise<boolean> {
+  const message = 'Discard unsaved changes to “' + (title.trim() || "Untitled Disc") + '”?';
+  if (!isTauriRuntime()) return window.confirm(message);
+  const { confirm } = await import("@tauri-apps/plugin-dialog");
+  return confirm(message, { title: "HoloDisc", kind: "warning", okLabel: "Discard", cancelLabel: "Cancel" });
+}
+
 export async function pickOpenProjectPath(pickFolder = false): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
