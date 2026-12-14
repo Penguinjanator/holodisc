@@ -15,7 +15,7 @@ The [Linux downloads](https://github.com/blosmo/holodisc/releases) are for 64-bi
 If Linux reports a FUSE error, open a terminal in the download folder. Replace the filename below with the name of your download. This [AppImage option](https://docs.appimage.org/user-guide/troubleshooting/fuse.html) extracts temporary files and removes them when you close the app.
 
 ```bash
-./HoloDisc_2.2.2_amd64.AppImage --appimage-extract-and-run
+./HoloDisc_2.2.3_amd64.AppImage --appimage-extract-and-run
 ```
 
 ## Native Linux UI & Workflow Parity

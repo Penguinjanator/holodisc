@@ -276,7 +276,7 @@ async function encode(flags: Flags): Promise<void> {
 const HELP = `HoloDisc — BD-R and DVD-R holograms, CD-R and CD-RW 2D Reflective Etching
 
 Usage:
-  holodisc drive-test --stock cmcmagBA5 --plan | --out test.iso
+  holodisc drive-test --stock cmcmagBA5 [--verify-shear DEG] (--plan | --out test.iso)
   holodisc analyze-photo --input disc.jpg
   holodisc full-parallax --calibration --out controls.iso
   holodisc full-parallax --input recipe.json --slip-um-per-turn N [--shear DEG] --out full.iso
@@ -309,7 +309,9 @@ async function main(): Promise<void> {
     if (typeof flags.input !== "string" || Object.keys(flags).length !== 1)
       throw new Error("Use analyze-photo --input disc.jpg");
     const { readDrivePhoto } = await import("./readDrivePhoto");
-    console.log(JSON.stringify(await readDrivePhoto(flags.input)));
+    const report = await readDrivePhoto(flags.input);
+    console.log(JSON.stringify(report));
+    if ("status" in report) process.exitCode = 1; // No usable calibration to pipe to an encoder.
   } else if (command === "create") {
     if (Object.keys(flags).some(key => key !== "input" && key !== "out")) throw new Error("Unexpected create flag");
     writeSolid(str(flags, "input", ""), str(flags, "out", ""), modelMesh);

@@ -80,6 +80,32 @@ extension ParallaxTests {
         #expect(image.result(after: .cancelled, bars: 2) == nil)
         #expect(image.result(after: .failed("cancelled"), bars: 2) == nil)
         #expect(image.result(after: .completed, bars: 0) == nil)
+        #expect(image.result(after: .completed, bars: 6) == nil)
+        // The extra check must belong to this completed image, even after ejection.
+        func marker(_ bytes: [UInt8]) throws {
+            try file.seek(toOffset: 32768 + 883)
+            try file.write(contentsOf: Data(bytes))
+        }
+        try marker([72, 68, 54, 1, 4, 251])
+        #expect(throws: BurnError.self) { try image.validate() }
+        let check = try DriveTestImage(url: url, key: key, driveID: 8)
+        #expect(check.verificationTrim == -56)
+        #expect(check.result(after: .cancelled, bars: 6) == nil)
+        #expect(check.result(after: .failed("cancelled"), bars: 6) == nil)
+        let profile = try #require(check.result(after: .completed, bars: 6))
+        #expect(profile.trim == -56)
+        #expect(check.result(after: .completed, bars: 2)?.trim == -6)
+        #expect(DriveCalibration.lookup(key, in: profile.updating(Data(), confirmedVisible: false)) == nil)
+        let saved = profile.updating(Data(), confirmedVisible: true)
+        #expect(DriveCalibration.lookup(key, in: saved) == profile)
+        #expect(DriveCalibration.lookup(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x4), in: saved) == nil)
+        try verifySixBarProfile(profile)
+        for invalid: [UInt8] in [[72, 68, 54, 1, 4, 250], [72, 68, 54, 1, 121, 134]] {
+            try marker(invalid)
+            #expect(throws: BurnError.self) { _ = try DriveTestImage(url: url, key: key, driveID: 8) }
+        }
+        try marker([0, 0, 0, 0, 0, 0])
+        try image.validate()
         transport.mediaID = "VERBAT IMe"
         let oldResult = try #require(image.result(after: .completed, bars: 2))
         #expect(oldResult.key.mediaID == "CMCMAG BA5" && oldResult.trim == -6)
@@ -94,6 +120,50 @@ extension ParallaxTests {
         #expect(throws: BurnError.self) { try image.validate() }
         try file.truncate(atOffset: 8_589_934_591)
         #expect(throws: BurnError.self) { try image.validate() }
+    }
+
+    private func verifySixBarProfile(_ profile: DriveCalibration) throws {
+        var project = DiscProject.starter()
+        project.mediaPreset = .cmcmagBA5
+        let preview = project.calibrationProject()
+        #expect(profile.applying(to: preview).spiralShearTrimDeg == -56)
+        #expect(preview.spiralShearTrimDeg == project.spiralShearTrimDeg)
+        // The writer must recheck the selected drive even though the
+        // profile cannot be recreated from ordinary project settings.
+        project = profile.applying(to: project)
+        #expect(DriveCalibration(key: profile.key, project: project) == nil)
+        let changed = ScriptedTransport(VirtualBurnerTransport(maxWriteSpeedKBs: 17_980, mediaID: "CMCMAG BA5"))
+        let approved = try BurnSession(transport: changed).probe()
+        let captured = try #require(DriveCalibrationKey(probe: approved, isVirtual: false, speed: .x2))
+        #expect(captured == profile.key)
+        project.discSpan = .lab
+        let field = MultiviewProjector.project(project, options: .init(radialBins: 32, angularBins: 128, rasterSize: 128))
+        var writer = try HybridISOWriter(project: project, field: field)
+        writer.calibrationKey = captured
+        writer.selectedDisc = approved.selection
+        changed.rewrite = { cdb, buffer, result in
+            if cdb[0] == 0xAC, cdb[10] == 3, let buffer {
+                buffer[3] = 20 // Only the first descriptor (4×) is now advertised.
+            }
+            return result
+        }
+        let outcome = runBurn(changed, .writer(writer), speed: .x2)
+        #expect(outcome.error == .notReady("Drive or media changed. Check the calibration before burning."))
+        #expect(changed.writes.isEmpty)
+        for corrupt in [false, true] {
+            let device = ScriptedTransport(VirtualBurnerTransport(maxWriteSpeedKBs: 17_980, mediaID: "CMCMAG BA5"))
+            device.rewrite = { cdb, buffer, result in
+                if corrupt, cdb[0] == 0x28, MMCCDB.be32(cdb, 2) == 1024, let buffer { buffer[0] ^= 1 }
+                return result
+            }
+            let check = runBurn(device, .writer(writer), speed: .x2)
+            #expect(check.isFailure == corrupt)
+            #expect(check.last?.verifiedSectorCount == (corrupt ? 1 : 3))
+            if !corrupt {
+                let readbacks = device.log.filter { $0[0] == 0x28 }.map { MMCCDB.be32($0, 2) }
+                #expect(readbacks == [0, 1024, 2047])
+            }
+        }
     }
 }
 
@@ -232,27 +302,49 @@ extension ParallaxTests {
 
     @Test func bundledCameraAnalyzerRejectsFlatImagesAndResolvesKnownTrim() throws {
         let size = 800
-        var pixels = [UInt8](repeating: 40, count: size * size)
+        let pixels = [UInt8](repeating: 40, count: size * size)
         #expect(throws: BurnError.self) { _ = try DrivePhoto.analyze(pixels, side: size) }
         let trims = DriveCalibration.groupTrims.map { tan(Double($0) * .pi / 180) }
         let turn = 2 * Double.pi
-        for i in pixels.indices {
-            let x = (Double(i % size) - 399.5) * 0.15
-            let y = (Double(i / size) - 399.5) * 0.15
-            let r = hypot(x, y)
-            guard (30.4...39.14).contains(r) else { continue }
-            let angle = atan2(y, x)
-            for group in 0..<5 {
-                let drift = (0.132 + 0.153 * (r - 34.75) / 7.5) * (trims[group] - trims[2])
-                let relative = angle - Double(group) * turn / 5 - drift
-                let delta = relative - turn * (relative / turn).rounded()
-                for bar in 0...group {
-                    let center = (Double(bar) - Double(group) / 2) * 0.075
-                    if abs(delta - center) < 0.013875 { pixels[i] = 230 }
+        func photographed(_ trim: Double) -> [UInt8] {
+            var pixels = [UInt8](repeating: 40, count: size * size)
+            for i in pixels.indices {
+                let x = (Double(i % size) - 399.5) * 0.15
+                let y = (Double(i / size) - 399.5) * 0.15
+                let r = hypot(x, y)
+                guard (30.4...39.14).contains(r) else { continue }
+                let angle = atan2(y, x)
+                for group in 0..<5 {
+                    let drift = (0.132 + 0.153 * (r - 34.75) / 7.5) * (trims[group] - tan(trim * .pi / 180))
+                    let relative = angle - Double(group) * turn / 5 - drift
+                    let delta = relative - turn * (relative / turn).rounded()
+                    for bar in 0...group {
+                        let center = (Double(bar) - Double(group) / 2) * 0.075
+                        if abs(delta - center) < 0.013875 { pixels[i] = 230 }
+                    }
                 }
             }
+            return pixels
         }
-        let result = try DrivePhoto.analyze(pixels, side: size)
+        do {
+            _ = try DrivePhoto.analyze(photographed(-56), side: size)
+            Issue.record("Wide fit must not be a printed group")
+        } catch let report as DrivePhoto.OutsideSweep {
+            let trial = try #require(report.trial)
+            // The fixture uses a linear approximation to the actual spiral.
+            #expect(abs(trial.degrees + 56) <= 1)
+            let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "CMCMAG BA5"))
+            let probe = try session.probe()
+            let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+            #expect(DriveCalibration(key: key, stock: .verbatimHTL, trial: trial) == nil)
+            let fit = try #require(DriveCalibration(key: key, stock: .cmcmagBA5, trial: trial))
+            let project = DiscProject.calibrationSpokes(preset: .cmcmagBA5)
+            #expect(fit.applying(to: project).spiralShearTrimDeg == Double(trial.degrees))
+            #expect(project.spiralShearTrimDeg == 0)
+            #expect(DriveCalibration.lookup(key, in: fit.updating(Data(), confirmedVisible: false)) == nil)
+            #expect(DriveCalibration.lookup(key, in: fit.updating(Data(), confirmedVisible: true)) == fit)
+        }
+        let result = try DrivePhoto.analyze(photographed(-3), side: size)
         #expect(result.bars == 3 && result.confidence > 0.8)
     }
 }

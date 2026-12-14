@@ -167,7 +167,7 @@ fn cancel_burn(state: State<'_, AppState>) {
 
 #[tauri::command]
 fn inspect_drive_test(path: String) -> Result<String, String> {
-    drive_test::open(std::path::Path::new(&path)).map(|(_, preset, _)| preset.to_string())
+    drive_test::open(std::path::Path::new(&path)).map(|(_, tag, _)| tag)
 }
 
 #[tauri::command]
@@ -208,7 +208,7 @@ async fn burn_iso_file(
                 return Err("The image changed. Choose it again.".into());
             }
             // The final exclusive probe must match the captured hardware and BA5 stock.
-            if drive_test::requires_ba5(preset) &&
+            if drive_test::requires_ba5(&preset) &&
                 !expected_drive.as_ref().is_some_and(|identity| identity.3 == "CMCMAG BA5") {
                 return Err("This image needs CMCMAG BA5 media.".into());
             }

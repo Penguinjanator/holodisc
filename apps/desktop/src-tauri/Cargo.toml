@@ -1,6 +1,6 @@
 [package]
 name = "holodisc-desktop"
-version = "2.2.2"
+version = "2.2.3"
 description = "HoloDisc Studio for Windows and Linux — direct Win32 SPTI and Linux SG_IO BD-R & DVD-R hologram burner"
 authors = ["Cosmo Scharf"]
 license = "Apache-2.0"

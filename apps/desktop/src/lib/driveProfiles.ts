@@ -4,7 +4,7 @@ import type { MediaPreset } from "./studioTypes";
 type Hardware = Pick<OpticalDrive, "vendor" | "product" | "revision" | "isVirtual">;
 type Medium = Pick<DiscProbe, "ready" | "isBlank" | "profile" | "detectedFormat" | "mediaId" | "vendor" | "product" | "revision" | "maxWriteSpeedX">;
 type Settings = { mediaPreset: MediaPreset; spiralShearTrimDeg: number };
-export type DriveProfile = Settings & { key: string };
+export type DriveProfile = Settings & { key: string; photoTrial?: true };
 const prefix = import.meta.env.MODE === "nightly"
   ? "org.holodisc.nightly.visible.v1." : "org.holodisc.visible.v1.";
 // Only keys created by profileKey are passed to the native burn session.
@@ -26,15 +26,19 @@ export function profileKey(drive: Hardware | undefined, probe: Medium | null, sp
   return prefix + JSON.stringify([...fields, speed]);
 }
 
-export function validSettings(settings: Settings): boolean {
+export function validSettings(settings: Settings, verificationTrim?: number): boolean {
   return ["sonyBD", "cmcmagBA5", "verbatimHTL", "verbatimMKM", "ritekHTL"].includes(settings.mediaPreset)
-    && Number.isFinite(settings.spiralShearTrimDeg) && Math.abs(settings.spiralShearTrimDeg) <= 45;
+    && Number.isFinite(settings.spiralShearTrimDeg)
+    && (verificationTrim === undefined
+      ? Math.abs(settings.spiralShearTrimDeg) <= 45
+      : Number.isInteger(verificationTrim) && Math.abs(verificationTrim) <= 60 &&
+        verificationTrim === settings.spiralShearTrimDeg);
 }
 
 export function readProfile(store: Pick<Storage, "getItem">, key: string): DriveProfile | null {
   try {
     const record = JSON.parse(store.getItem(key) ?? "null");
-    if (record?.visible !== true || record.key !== key || !validSettings(record)) return null;
+    if (record?.visible !== true || record.key !== key || !validSettings(record, record.verificationTrim)) return null;
     return { key, mediaPreset: record.mediaPreset, spiralShearTrimDeg: record.spiralShearTrimDeg };
   } catch {
     return null;
@@ -60,10 +64,10 @@ export function snapshotDriveProfiles(drive: Hardware, speed: BurnSpeed) {
   return profiles;
 }
 
-export function saveProfile(store: Pick<Storage, "setItem">, key: string, settings: Settings, visible: boolean) {
-  if (!visible || !validSettings(settings)) throw new Error("Unconfirmed calibration");
+export function saveProfile(store: Pick<Storage, "setItem">, key: string, settings: Settings, visible: boolean, verificationTrim?: number) {
+  if (!visible || !validSettings(settings, verificationTrim)) throw new Error("Unconfirmed calibration");
   store.setItem(key, JSON.stringify({
-    key, visible, mediaPreset: settings.mediaPreset, spiralShearTrimDeg: settings.spiralShearTrimDeg,
+    key, visible, verificationTrim, mediaPreset: settings.mediaPreset, spiralShearTrimDeg: settings.spiralShearTrimDeg,
   }));
 }
 

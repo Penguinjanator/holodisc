@@ -5262,3 +5262,42 @@ input[type="range"]::-webkit-slider-thumb {
     flex-wrap: wrap;
   }
 }
+
+.burn-cal-card {
+  min-width: 0;
+  padding: 12px;
+  gap: 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--panel-2);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.burn-cal-card .field-header,
+.burn-cal-btns {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.burn-cal-card .field-header strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.burn-cal-card p { margin: 0; }
+.burn-cal-card p:empty { display: none; }
+.burn-cal-card summary { cursor: pointer; color: var(--text); }
+.burn-cal-card code { display: block; margin-top: 6px; overflow-wrap: anywhere; user-select: text; }
+.burn-cal-card .btn { min-height: 30px; }
+.burn-cal-card .field-header span { color: var(--accent); }
+.burn-cal-block input[hidden] { display: none; }
+.burn-cal-guide, .burn-cal-result { display: grid; gap: 8px; justify-items: start; min-width: 0; }
+.burn-cal-result {
+  background: var(--accent-soft);
+  border-radius: var(--radius-control);
+  padding: 10px;
+}
+.burn-cal-result strong { color: var(--text); font-variant-numeric: tabular-nums; }

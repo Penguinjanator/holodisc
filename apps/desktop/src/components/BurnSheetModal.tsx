@@ -1,7 +1,7 @@
 import { effectiveWriteSpeed, writeSpeedOptions, type PrintQueueControls } from "../lib/printQueue";
 import { profileKey, type DriveProfile } from "../lib/driveProfiles";
 import { driveReadiness } from "../lib/driveReadiness";
-import { useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
+import { ConfirmPhotoTrial, useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
 import { parallaxSummary, type ParallaxReport } from "../lib/parallax";
 import { bdGeometry, matchMediaId } from "@holodisc/optical/bdStock";
 import { CD_CALIBRATION_SPOKE, CD_EFFECT_LABEL } from "@holodisc/optical/cd";
@@ -92,7 +92,8 @@ interface BurnSheetModalProps {
   onMediaPresetChange?: (preset: MediaPreset) => void;
   onSpiralShearChange?: (deg: number) => void;
   onSmartTrimChange?: (enabled: boolean) => void;
-  onPreviewCalibrationSpokes?: (profile?: DriveProfile) => void;
+  onPreviewCalibrationSpokes?: () => void;
+  completedPhotoTrial?: DriveProfile | null;
   driveTest?: DriveTestResult | null;
   onDriveTest?: (speed: BurnSpeed, key: string | null) => void;
   onBurnCalibrationRing?: (speed: BurnSpeed, profile?: DriveProfile) => void;
@@ -403,6 +404,7 @@ export function BurnSheetModal({
   onPreviewCalibrationSpokes,
   onBurnCalibrationRing,
   onDriveTest,
+  completedPhotoTrial,
   driveTest: pendingTest,
   onOpenReview,
   onUseStereo3D,
@@ -489,6 +491,7 @@ export function BurnSheetModal({
   }, [open, sessionActive]);
 
   const selectedDrive = drives.find((d) => d.id === selectedDriveId);
+  const isVirtual = burnProgress?.isVirtual ?? selectedDrive?.isVirtual ?? selectedDriveId.startsWith("virtual://");
   const readiness = driveReadiness(selectedDrive, probe, format, probeError);
   const fullCoverage = fullCoverageLabel(format);
   const speedProbe = probe?.detectedFormat === format ? probe : null;
@@ -500,15 +503,17 @@ export function BurnSheetModal({
   const image = driveTest ? opticalImageInfo(driveTest.tag ?? driveTest.mediaPreset) : null;
   const viewingTip = image?.viewing ?? viewingInstruction;
   const calibration = useDriveCalibration(
-    allowCalibration ? profileKey(selectedDrive, probe, effectiveSpeed) : null,
+    allowCalibration && readiness.canStart ? profileKey(selectedDrive, probe, effectiveSpeed) : null,
     projectPreset, projectTrim, span === "full" && renderStyle === "stereoParallax3D",
+    allowCalibration && readiness.canStart && !isVirtual && onDriveTest && probe?.profile === 0x41 && effectiveSpeed !== "max"
+      ? () => onDriveTest(effectiveSpeed, profileKey(selectedDrive, probe, effectiveSpeed)) : undefined,
+    effectiveSpeed === "max" ? "Choose a fixed write speed." : "Select your burner and load a matching blank BD-R.",
   );
   const profile = calibration.active ?? undefined;
   const mediaPreset = profile?.mediaPreset ?? projectPreset;
   const spiralShearTrimDeg = profile?.spiralShearTrimDeg ?? projectTrim;
   if (!open) return null;
 
-  const isVirtual = burnProgress?.isVirtual ?? selectedDrive?.isVirtual ?? selectedDriveId.startsWith("virtual://");
 
   const { preparing, percent: progressPct } = burnPhase(burnProgress);
 
@@ -763,7 +768,13 @@ export function BurnSheetModal({
                     <strong>{burnProgress.message}</strong>
                   </div>
                   {!isVirtual && (
-                    <div style={{ marginTop: 4 }}>{driveTest && !image?.parallax ? <RecordDriveTest result={driveTest} /> : viewingTip}</div>
+                    <div style={{ marginTop: 4 }}>
+                      {driveTest && !image?.parallax
+                        ? <RecordDriveTest key={JSON.stringify([driveTest.key, driveTest.tag])}
+                            result={driveTest} verificationTrim={image?.verificationTrim} />
+                        : viewingTip}
+                      {completedPhotoTrial && <ConfirmPhotoTrial profile={completedPhotoTrial} />}
+                    </div>
                   )}
                 </div>
                 <div className="burn-complete-telemetry">
@@ -921,16 +932,7 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {allowCalibration && readiness.canStart && !isVirtual && onDriveTest && probe?.profile === 0x41 && (
-              <button type="button" className="btn btn-compact" disabled={effectiveSpeed === "max"}
-                onClick={() => onDriveTest(effectiveSpeed, profileKey(selectedDrive, probe, effectiveSpeed))}>
-                Choose a drive test or full parallax ISO…
-              </button>
-            )}
-            {calibration.panel}
-            {allowCalibration && !isVirtual && probe?.ready && effectiveSpeed === "max" && (
-              <span>Choose a fixed write speed to use a saved profile.</span>
-            )}
+            {allowCalibration && calibration.panel}
             {/* BD-R Media ID Stock Mismatch Banner (matches macOS BurnSheetView) */}
             {!isVirtual && !profile &&
               format === "bdr" &&
@@ -1314,8 +1316,8 @@ export function BurnSheetModal({
                       </div>
                       <input
                         type="range"
-                        min={-45}
-                        max={45}
+                        min={Math.min(-45, profile?.spiralShearTrimDeg ?? 0)}
+                        max={Math.max(45, profile?.spiralShearTrimDeg ?? 0)}
                         step={1}
                         value={spiralShearTrimDeg}
                         aria-label="Spiral Straightness Trim"
@@ -1336,7 +1338,7 @@ export function BurnSheetModal({
                           <button
                             type="button"
                             className="btn btn-compact"
-                            onClick={() => onPreviewCalibrationSpokes(profile)}
+                            onClick={onPreviewCalibrationSpokes}
                           >
                             {format === "cdr700" ? CD_CALIBRATION_SPOKE : "Preview Spokes"}
                           </button>
@@ -1504,7 +1506,7 @@ export function BurnSheetModal({
                 <button
                   type="button"
                   className="btn"
-                  disabled={!printQueue.canAdd || !isoPlan || emptyDvd}
+                  disabled={calibration.temporary || !printQueue.canAdd || !isoPlan || emptyDvd}
                   title={printQueue.addHint}
                   onClick={() => {
                     if (printQueue.add(effectiveSpeed, profile)) onClose();

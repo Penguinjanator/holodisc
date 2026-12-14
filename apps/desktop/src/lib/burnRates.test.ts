@@ -140,6 +140,18 @@ test("the drive test records only a completed test with the captured identity, e
   expect(render("completed", "captured")).toContain("straightest group");
   expect(render("completed", "captured")).toContain('type="file"');
   expect(render("completed", null)).not.toContain("straightest group");
+  expect(render("completed", "captured")).not.toContain('value="verify"');
+  const verification = render("completed", "captured", "cmcmagBA5#-56");
+  expect(verification).toContain("6 · -56°");
+  expect(verification).not.toContain('type="file"');
+  expect(verification).not.toContain("Save profile");
+  for (const stage of ["failed", "cancelled", "writing"] as const)
+    expect(render(stage, "captured", "cmcmagBA5#-56")).not.toContain('value="verify"');
+  for (const invalid of ["cmcmagBA5#61", "cmcmagBA5#-56.2", "cmcmagBA5#-56#", "cmcmagBA5#", "dvdR47#-56"])
+    expect(() => opticalImageInfo(invalid as Parameters<typeof opticalImageInfo>[0])).toThrow();
+  expect(opticalImageInfo("cmcmagBA5#-56")).toMatchObject({
+    verificationTrim: -56, mediaPreset: "cmcmagBA5", clusters: 131072, parallax: false,
+  });
   for (const stage of ["failed", "cancelled", "writing"] as const)
     expect(render(stage, "captured")).not.toContain("straightest group");
   for (const id of ["HD_FP_EXPERIMENT", "HD_FP_CAL"]) {

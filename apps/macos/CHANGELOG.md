@@ -2,6 +2,12 @@
 
 All notable changes to HoloDisc are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.3] - 2026-12-14
+
+- **Windows and Linux** · HoloDisc now closes the DVD track before closing the session. This addresses the `5/72/03` error some drives reported at 100%. The fix passed simulated burns. We have not tested it on a physical Pioneer drive.
+- **Mac, Windows and Linux** · Open **Burn Disc → Drive calibration → Import photo** to analyze a photo of an existing five-ring BD-R test. You don’t need to load a blank disc.
+- If the spokes curve beyond the test range, HoloDisc can suggest a correction for one burn. Check the print before saving the correction for that drive, firmware, media and speed. Your project stays unchanged.
+
 ## [2.2.2] - 2026-12-14
 
 ### Fixed

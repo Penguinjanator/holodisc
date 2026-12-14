@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { analyzeDrivePhoto } from "./photo";
+import { analyzeDrivePhoto, inspectDrivePhoto } from "./photo";
 import { bdGeometry } from "./bdStock";
 
 // Reference mask measured in radians. Keep the fixture independent of the
@@ -26,6 +26,8 @@ function photograph(
     missing = -1,
     straight = false,
     blur = false,
+    measured = [] as number[],
+    bow = 1,
   } = {},
 ) {
   const pixels = new Uint8Array(size ** 2);
@@ -47,7 +49,12 @@ function photograph(
       const theta = physical.locateArc(arc).thetaRad;
       const lit = nominal.some((g, j) => {
         if (j === missing) return false;
-        const drift = straight ? 0 : g.locateArc(arc).thetaRad - theta;
+        // Independent, photographed angular changes between 31.5 and 38.5 mm.
+        // Include a little bow so a constant pitch fit differs between halves.
+        const x = (r - 35) / 7;
+        const drift = measured.length
+          ? (measured[j] * x - bow * x * x) * Math.PI / 180
+          : straight ? 0 : g.locateArc(arc).thetaRad - theta;
         return isSpoke(angle - drift, j);
       });
       if (lit) value += signal * (1 + x / 180);
@@ -116,6 +123,17 @@ test("decodes the photographed target after JPEG compression", async () => {
     });
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toMatchObject({ bars: 2, trimDegrees: -6 });
+    await sharp(photograph(-56).pixels, { raw: { width: 800, height: 800, channels: 1 } })
+      .jpeg({ quality: 85 })
+      .toFile(path);
+    const check = spawnSync(process.execPath, ["--import", "tsx", entry, "analyze-photo", "--input", path], {
+      encoding: "utf8",
+    });
+    expect(check.status, check.stderr).toBe(1);
+    const report = JSON.parse(check.stdout);
+    expect(report).toMatchObject({ status: "outside-sweep", estimatedTrimDegrees: -56 });
+    expect(report).not.toHaveProperty("fittedTrimDegrees");
+    expect(report).not.toHaveProperty("bars");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -124,4 +142,46 @@ test("decodes the photographed target after JPEG compression", async () => {
 test.each([-10, -5, 2])("fits %d° between printed spokes without snapping to a test band", (degrees) => {
   const result = photograph(degrees)();
   expect(result.fittedTrimDegrees).toBe(degrees);
+});
+
+test("reports the five measured Pioneer drifts separately from a usable profile", () => {
+  // Public issue #2. The numerical observations are sufficient, no photo required.
+  const measured = [10.8, 11.3, 12.2, 11.9, 12.6];
+  const photo = photograph(0, { measured, direction: -1, phase: 4.6, blur: true });
+  const report = inspectDrivePhoto(photo.pixels, 800, 800);
+  if (!("status" in report)) throw new Error("Expected a diagnostic without a group to save");
+  expect(report.status).toBe("outside-sweep");
+  expect(report.measuredRadiusMm).toEqual([31.5, 38.5]);
+  report.groupDriftDegrees.forEach((value, i) => expect(Math.abs(value - measured[i])).toBeLessThan(0.25));
+  expect(report.estimatedTrimDegrees).toBe(-56);
+  expect(report.trial?.trimDegrees).toBe(-56);
+  expect(report.trial!.beforeDegrees).toBeGreaterThan(11);
+  expect(report.trial!.afterDegrees).toBeLessThan(2);
+  expect(report.innerEstimateDegrees).toBeLessThan(report.outerEstimateDegrees - 3);
+  expect(report).not.toHaveProperty("bars");
+  expect(report).not.toHaveProperty("fittedTrimDegrees");
+  expect(photo).toThrow(/--verify-shear -56/);
+});
+
+test.each([-60, -56, -13, 7, 56, 60])("keeps a %d° trial separate from printed groups", (trim) => {
+  const size = 640;
+  const { pixels } = photograph(trim, { size, phase: 0.02, direction: -1, signal: -110, offset: 1.5 });
+  expect(inspectDrivePhoto(pixels, size, size)).toMatchObject({
+    status: "outside-sweep", estimatedTrimDegrees: trim,
+    innerEstimateDegrees: trim, outerEstimateDegrees: trim,
+  });
+});
+
+test("rejects incomplete or inconsistent targets and never clamps to an encoder limit", () => {
+  expect(photograph(-56, { missing: 2 })).toThrow(/Cannot identify/);
+  expect(photograph(-56, { signal: 6 })).toThrow(/Cannot identify/);
+  expect(photograph(0, { measured: [11, 12, 9, 11, 15] })).toThrow(/Cannot identify/);
+  // A composite can give every group the same bow. Do not prescribe a
+  // single trim if the local correction reverses across the measured band.
+  expect(photograph(0, { measured: [2.5, 3.8, 4.2, 4.8, 5.6], bow: 17 })).toThrow(/Cannot identify/);
+  const extreme = photograph(0, { measured: [15.2, 16.1, 16.6, 17, 17.9] });
+  expect(inspectDrivePhoto(extreme.pixels, 800, 800)).toMatchObject({
+    status: "outside-sweep", estimatedTrimDegrees: null, trial: null,
+  });
+  expect(extreme).toThrow(/encoder range/);
 });

@@ -91,6 +91,63 @@ photo. A photo cannot measure submicron slip. For a full-parallax ISO pass the
 confirmed trim as `--shear` when generating the file. The app cannot change
 an ISO after generation.
 
+### All five groups curve together
+
+Keep the disc. Use the original test photo before burning another blank.
+The five groups cover −12° to +6°. A clear pattern outside that range can
+still tell you how much the spokes turn. It does not establish a working
+profile or rule out your drive.
+
+Open **Burn Disc** in a Blu-ray project. Under **Drive calibration**,
+choose **Import photo**. You can check a photo without a blank disc.
+Use a square crop of the five-ring test with the rim touching all four edges.
+If you need a test disc, choose **New test** for instructions and the test ISO picker.
+The separate **Burn Spokes** shortcut makes a different pattern.
+
+To try the result, select the same burner, firmware, media preset and fixed
+speed as the test. Load a matching blank BD-R. Check the drive details beside
+the suggestion, then choose **Use … for this burn**. Importing the photo and
+selecting the correction do not start a write.
+
+For a bend outside the printed range, the app checks that each group improves
+and that fits to four groups at a time agree within 2° of the suggested trim.
+The preview estimates the angular spread before and after the correction.
+It covers 31.5–38.5 mm only. The app applies one trim to the whole burn.
+It cannot measure the outer rim from this test.
+
+Choose the one-time correction to try it on spokes or artwork. It replaces
+the trim for that manual burn only. It does not change the project or enter
+the print queue. Changing speed clears the trial. After a successful write,
+inspect the result under a small white light. Save the profile only if the
+image looks right. If the estimate is unstable, check the crop and lighting.
+
+When the CLI can follow all five groups outside the sweep, it reports `outside-sweep`
+and exits with status 1. The report has no group to save. The angles in
+`groupDriftDegrees` cover 31.5–38.5 mm. The analyzer subtracts the known
+tilt of each group and estimates one correction for the band. It also
+fits the inner and outer halves separately. If they differ, check the
+crop and compare individual frames before trying a full image. A composite
+can shift the strokes. The test stops near 39 mm and cannot verify the rim.
+
+If `estimatedTrimDegrees` is null, the estimate exceeds the encoder’s ±60°
+range. Check the stock and photo. Do not round it to the nearest limit.
+
+To check one estimate with a separate six-bar test, use the same drive, firmware, stock and speed as the
+original test. Replace `-56` with your own estimate. The first command only
+shows the layout. The second makes an 8 GiB ISO. Neither writes to the drive.
+
+```sh
+npm run holodisc -- drive-test --stock cmcmagBA5 --verify-shear -56 --plan
+npm run holodisc -- drive-test --stock cmcmagBA5 --verify-shear -56 --out check.iso
+```
+
+Burning this optional test consumes one new blank BD-R. It keeps the five
+original groups and adds six bars between groups 1 and 2. Only those six
+bars use your chosen correction. Check them under a small white light.
+If all six run straight from end to end, choose **6** after the burn and
+confirm what you saw. If they bend, leave the profile unsaved. Older app
+versions only list groups 1–5. Do not choose one of those for the extra bars.
+
 ## Experimental BA5 images
 
 This offline command writes a new ISO file. It cannot select a drive or start a

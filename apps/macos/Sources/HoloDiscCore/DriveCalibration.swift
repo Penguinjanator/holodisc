@@ -31,10 +31,13 @@ public struct DriveCalibration: Codable, Equatable, Sendable {
     public let key: DriveCalibrationKey
     public let preset: BluRayMediaPreset
     public let trim: Double
+    // Older profiles lack this field and keep the original ±45° limit.
+    private let verificationTrim: Int?
 
     public init?(key: DriveCalibrationKey, project: DiscProject) {
         self.key = key
         preset = project.mediaPreset
+        verificationTrim = nil
         trim = project.spiralShearTrimDeg
         guard isValid else { return nil }
     }
@@ -57,10 +60,30 @@ public struct DriveCalibration: Codable, Equatable, Sendable {
         guard stock.discFormat == .bdr25, (1...5).contains(bars) else { return nil }
         self.key = key
         preset = stock
+        verificationTrim = nil
         trim = Double(photo?.fittedTrimDegrees ?? Self.groupTrims[bars - 1])
     }
 
-    private var isValid: Bool { preset.discFormat == .bdr25 && (-45...45).contains(trim) }
+    public init?(key: DriveCalibrationKey, stock: BluRayMediaPreset, trial: DrivePhoto.Trial) {
+        guard BluRayMediaPreset.matching(mediaID: key.mediaID) == stock else { return nil }
+        self.init(key: key, stock: stock, verificationTrim: trial.degrees)
+    }
+
+    fileprivate init?(key: DriveCalibrationKey, stock: BluRayMediaPreset, verificationTrim: Int) {
+        self.key = key
+        preset = stock
+        self.verificationTrim = verificationTrim
+        trim = Double(verificationTrim)
+        guard isValid else { return nil }
+    }
+
+    private var isValid: Bool {
+        guard preset.discFormat == .bdr25 else { return false }
+        if let verificationTrim {
+            return (-60...60).contains(verificationTrim) && trim == Double(verificationTrim)
+        }
+        return (-45...45).contains(trim)
+    }
 
     public func applying(to project: DiscProject) -> DiscProject {
         guard project.discFormat == .bdr25, isValid else { return project }
@@ -127,6 +150,7 @@ public struct DriveTestImage: Sendable {
     public let key: DriveCalibrationKey
     public let driveID: UInt64
     public let stock: BluRayMediaPreset
+    public let verificationTrim: Int?
 
     public init(url: URL, key: DriveCalibrationKey, driveID: UInt64, fullParallax: Bool = false) throws {
         self.url = url
@@ -139,13 +163,14 @@ public struct DriveTestImage: Sendable {
         }
         kind = descriptor.kind
         stock = descriptor.stock
+        verificationTrim = descriptor.verificationTrim
     }
 
     public func validate() throws {
-        guard try Self.readDescriptor(url) == (kind, stock) else { throw Self.invalidImage }
+        guard try Self.readDescriptor(url) == (kind, stock, verificationTrim) else { throw Self.invalidImage }
     }
 
-    private static func readDescriptor(_ url: URL) throws -> (kind: Kind, stock: BluRayMediaPreset) {
+    private static func readDescriptor(_ url: URL) throws -> (kind: Kind, stock: BluRayMediaPreset, verificationTrim: Int?) {
         guard url.isFileURL, try BurnSource.isoFile(url).validatedClusterCount() > 0 else {
             throw Self.invalidImage
         }
@@ -157,10 +182,10 @@ public struct DriveTestImage: Sendable {
     private static let invalidImage = BurnError.sourceUnreadable("Choose a matching HoloDisc optical ISO.")
 
     func validate(_ file: FileHandle) throws {
-        guard try Self.readDescriptor(file) == (kind, stock) else { throw Self.invalidImage }
+        guard try Self.readDescriptor(file) == (kind, stock, verificationTrim) else { throw Self.invalidImage }
     }
 
-    private static func readDescriptor(_ file: FileHandle) throws -> (kind: Kind, stock: BluRayMediaPreset) {
+    private static func readDescriptor(_ file: FileHandle) throws -> (kind: Kind, stock: BluRayMediaPreset, verificationTrim: Int?) {
         let bytes = try file.seekToEnd()
         try file.seek(toOffset: 16 * 2048)
         guard let pvd = try file.read(upToCount: 2048), pvd.count == 2048 else { throw Self.invalidImage }
@@ -180,22 +205,33 @@ public struct DriveTestImage: Sendable {
         #if HOLODISC_NIGHTLY
         if kind == .radial {
             guard systemID == "HD_BA5_532NM_R0_Z530" else { throw Self.invalidImage }
-            return (kind, .cmcmagBA5)
+            return (kind, .cmcmagBA5, nil)
         }
         #endif
         if kind != .calibration {
             guard systemID == "MACOS" else { throw Self.invalidImage }
-            return (kind, .cmcmagBA5)
+            return (kind, .cmcmagBA5, nil)
         }
         guard let stock = BluRayMediaPreset.allCases.first(where: {
             $0.discFormat == .bdr25 && systemID == "HD_STOCK_" + $0.rawValue.uppercased()
         }) else { throw Self.invalidImage }
-        return (kind, stock)
+        // The ISO 9660 Application Use field is blank on a standard test.
+        let marker = Array(pvd[883..<889])
+        if marker.allSatisfy({ $0 == 0 }) || marker.allSatisfy({ $0 == 32 }) {
+            return (kind, stock, nil)
+        }
+        guard marker.prefix(4).elementsEqual([72, 68, 54, 1]),
+              marker[4] <= 120, marker[5] == ~marker[4] else { throw Self.invalidImage }
+        return (kind, stock, Int(marker[4]) - 60)
     }
 
     /// Ejection clears the live probe. A result always belongs to the confirmed image.
     public func result(after stage: BurnStage, bars: Int, photo: DrivePhoto? = nil) -> DriveCalibration? {
         guard kind == .calibration, stage == .completed else { return nil }
+        guard verificationTrim == nil || photo == nil else { return nil }
+        if bars == 6, let verificationTrim {
+            return DriveCalibration(key: key, stock: stock, verificationTrim: verificationTrim)
+        }
         return DriveCalibration(key: key, stock: stock, bars: bars, photo: photo)
     }
 

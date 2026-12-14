@@ -1238,6 +1238,20 @@ impl<'a> BurnSession<'a> {
             )?;
             None
         } else if is_dvdr_profile(probe.profile) {
+            // Match macOS. Some writers reject CLOSE SESSION with 5/72/03
+            // (incomplete track) unless track 1 has been explicitly closed.
+            emit(
+                BurnStage::ClosingTrack,
+                clusters_written,
+                used_write10_fallback,
+                format,
+                "Closing Track",
+                &mut on_progress,
+            );
+            let track_rejection = self.run_close_deferring_illegal_request(
+                "CLOSE TRACK",
+                &close_track_session(CloseFunction::CloseTrack, 1, false),
+            )?;
             emit(
                 BurnStage::Finalizing,
                 clusters_written,
@@ -1254,14 +1268,15 @@ impl<'a> BurnSession<'a> {
                 300_000,
                 600,
             )?;
-            if probe.profile == PROFILE_DVD_PLUS_R {
+            let finalize_rejection = if probe.profile == PROFILE_DVD_PLUS_R {
                 self.run_close_deferring_illegal_request(
                     "FINALIZE",
                     &close_track_session(CloseFunction::Finalize, 0, false),
                 )?
             } else {
                 None
-            }
+            };
+            finalize_rejection.or(track_rejection)
         } else {
             emit(
                 BurnStage::ClosingTrack,
@@ -1916,6 +1931,101 @@ mod tests {
             transport.recorded_log().iter().filter(|c| c[0] == 0x2A).count(),
             8
         );
+    }
+
+    #[test]
+    fn dvd_drive_requires_track_one_closed_before_session() {
+        struct StrictDvd(VirtualBurnerTransport, bool);
+        impl MmcTransport for StrictDvd {
+            fn execute(&mut self, cdb: &[u8], dir: TransferDirection,
+                       buf: Option<&mut [u8]>, ms: u32) -> ScsiResult {
+                if cdb == close_track_session(CloseFunction::CloseTrack, 1, false) {
+                    self.1 = true;
+                }
+                if cdb.starts_with(&[0x5B, 0, 2]) && !self.1 {
+                    return ScsiResult::check_condition(sense(5, 0x72, 3));
+                }
+                self.0.execute(cdb, dir, buf, ms)
+            }
+        }
+        for profile in [PROFILE_DVD_R_SEQ, PROFILE_DVD_PLUS_R] {
+            let mut drive = StrictDvd(VirtualBurnerTransport::new(profile), false);
+            let bytes = 8 * PAYLOAD_BYTES_PER_CLUSTER as u64;
+            let result = BurnSession::new(&mut drive)
+                .with_poll_interval(Duration::from_millis(1))
+                .burn_iso_reader(&mut std::io::repeat(0x33), bytes, BurnSpeed::X2, true, None, |_| {})
+                .unwrap();
+            assert!(result.ejected);
+            assert_eq!(drive.0.bytes_written, bytes);
+            let ops: Vec<_> = drive.0.recorded_log().iter().filter_map(|cmd| match cmd[0] {
+                0x35 => Some(0), // SYNCHRONIZE CACHE
+                0x5B => Some(cmd[2]),
+                _ => None,
+            }).collect();
+            if profile == PROFILE_DVD_PLUS_R {
+                assert_eq!(ops, [0, 1, 2, 6]);
+            } else {
+                assert_eq!(ops, [0, 1, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn dvd_incomplete_after_successful_close_never_ejects_or_reports_completion() {
+        // Issue #4: 100% data transfer alone cannot establish fixation.
+        struct IncompleteDvd(VirtualBurnerTransport);
+        impl MmcTransport for IncompleteDvd {
+            fn execute(
+                &mut self,
+                cdb: &[u8],
+                dir: TransferDirection,
+                buf: Option<&mut [u8]>,
+                ms: u32,
+            ) -> ScsiResult {
+                if cdb[0] == 0x51 && self.0.finalized {
+                    let info = buf.unwrap();
+                    info.fill(0);
+                    info[2] = 1; // Disc still incomplete after CLOSE SESSION.
+                    return ScsiResult::success(info.len());
+                }
+                self.0.execute(cdb, dir, buf, ms)
+            }
+        }
+        let mut drive = IncompleteDvd(VirtualBurnerTransport::new(PROFILE_DVD_R_SEQ));
+        let bytes = 8 * PAYLOAD_BYTES_PER_CLUSTER as u64;
+        let err = BurnSession::new(&mut drive)
+            .with_poll_interval(Duration::from_millis(1))
+            .burn_iso_reader(
+                &mut std::io::repeat(0x33),
+                bytes,
+                BurnSpeed::X2,
+                true,
+                None,
+                |progress| assert_ne!(progress.stage, BurnStage::Completed),
+            )
+            .unwrap_err();
+        assert_eq!(drive.0.bytes_written, bytes);
+        assert!(err.contains("disc_status=1"), "{err}");
+        assert!(!drive.0.ejected);
+    }
+
+    #[test]
+    fn dvd_close_does_not_hide_session_or_medium_errors() {
+        for profile in [PROFILE_DVD_R_SEQ, PROFILE_DVD_PLUS_R] {
+            let mut closed = VirtualBurnerTransport::new(profile);
+            closed.forced_check_conditions.push((vec![0x5B, 0, 1], sense(5, 0x2C, 0)));
+            assert_eq!(burn_clusters(&mut closed, 8).unwrap().stage, BurnStage::Completed);
+            for (function, error, command) in [
+                (1, sense(3, 0x0C, 0), "CLOSE TRACK"),
+                (2, sense(5, 0x72, 3), "CLOSE SESSION"),
+            ] {
+                let mut drive = VirtualBurnerTransport::new(profile);
+                drive.forced_check_conditions.push((vec![0x5B, 0, function], error));
+                let err = burn_clusters(&mut drive, 8).unwrap_err();
+                assert!(err.contains(command), "{err}");
+                assert!(!drive.finalized && !drive.ejected);
+            }
+        }
     }
 
     #[test]

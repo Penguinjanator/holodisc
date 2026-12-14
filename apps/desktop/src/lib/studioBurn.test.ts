@@ -173,3 +173,32 @@ test("a full project blocks its own write but still permits a separate calibrate
   assert.equal(calibration?.diskMixtapeFiles.length, 0);
   assert.equal(calibration?.plan.clusters, 56000);
 }, 20_000);
+
+test("a confirmed six-bar trim only reaches the matching burn, never the editable preview", async () => {
+  const project = { ...createDocumentFromTemplate("starter"), format: "bdr" as const,
+    mediaPreset: "cmcmagBA5" as const, spiralShearTrimDeg: 0 };
+  const preview = createCalibrationDocument(project);
+  const match = { mediaPreset: "cmcmagBA5" as const, spiralShearTrimDeg: -56 };
+  const selected = imageForSubmission(preview, null, true, match)!;
+  assert.equal((await buildNativeStreamSpec(selected)).spiralShearTrimDeg, -56);
+  assert.equal(preview.spiralShearTrimDeg, 0);
+  const otherSpeed = imageForSubmission(preview, null, true)!;
+  assert.equal((await buildNativeStreamSpec(otherSpeed)).spiralShearTrimDeg, 0);
+  assert.equal(project.spiralShearTrimDeg, 0);
+}, 20_000);
+
+test("a photo trial replaces the project trim for one artwork stream without editing the source", async () => {
+  const doc = { ...createDocumentFromTemplate("starter"), format: "bdr" as const,
+    mediaPreset: "cmcmagBA5" as const, spiralShearTrimDeg: -3 };
+  const current = planStudioImage({
+    doc, field: composeStudioField(doc, { radialBins: 32, angularBins: 64 }),
+    clusters: studioTargetClusters(doc), mediaPosition: "outer", mediaFiles: [], diskMixtapeFiles: [],
+  });
+  const trial = { mediaPreset: doc.mediaPreset, spiralShearTrimDeg: -56, photoTrial: true };
+  const corrected = imageForSubmission(doc, current, false, trial)!;
+  assert.equal((await buildNativeStreamSpec(corrected)).spiralShearTrimDeg, -56);
+  assert.equal(corrected.field, current.field);
+  assert.equal(doc.spiralShearTrimDeg, -3);
+  assert.equal(imageForSubmission(doc, current, false), current);
+  assert.equal((await buildNativeStreamSpec(current)).spiralShearTrimDeg, -3);
+});

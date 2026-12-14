@@ -13,12 +13,12 @@ pub fn requires_ba5(tag: &str) -> bool {
         || (cfg!(feature = "nightly") && tag == "HD_FP_RADIAL")
 }
 
-fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<&'static str, String> {
+fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<String, String> {
     let invalid = "Choose a complete HoloDisc drive test or full parallax ISO.";
     if !matches!(bytes, SIZE | FULL_SIZE | TARGET_SIZE) {
         return Err(invalid.into());
     }
-    let mut pvd = [0u8; 132];
+    let mut pvd = [0u8; 889];
     reader.seek(SeekFrom::Start(16 * 2048))
         .and_then(|_| reader.read_exact(&mut pvd))
         .map_err(|e| e.to_string())?;
@@ -47,11 +47,24 @@ fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<&'static str,
         },
         _ => return Err(invalid.into()),
     };
+    // ISO 9660 PVD Application Use. The opaque tag is checked again on the
+    // file handle held for writing. A changed check value invalidates consent.
+    let tag = if id == "HD_DRIVE_TEST" {
+        match &pvd[883..889] {
+            [0, 0, 0, 0, 0, 0] | [32, 32, 32, 32, 32, 32] => preset.to_owned(),
+            [b'H', b'D', b'6', 1, v, inverse] if *v <= 120 && *inverse == !*v => {
+                format!("{preset}#{}", i16::from(*v) - 60)
+            }
+            _ => return Err(invalid.into()),
+        }
+    } else {
+        preset.to_owned()
+    };
     reader.rewind().map_err(|e| e.to_string())?;
-    Ok(preset)
+    Ok(tag)
 }
 
-pub fn open(path: &Path) -> Result<(File, &'static str, u64), String> {
+pub fn open(path: &Path) -> Result<(File, String, u64), String> {
     if !path.is_file() {
         return Err("Select a regular ISO file.".into());
     }
@@ -86,6 +99,17 @@ mod tests {
         assert!(validate(&mut file, SIZE - 2048).is_err());
         assert_eq!(validate(&mut file, SIZE).unwrap(), "cmcmagBA5");
         assert_eq!(file.position(), 0);
+        let start = 16 * 2048 + 883;
+        for (v, trim) in [(0u8, -60), (4, -56), (60, 0), (120, 60)] {
+            file.get_mut()[start..start + 6].copy_from_slice(&[72, 68, 54, 1, v, !v]);
+            assert_eq!(validate(&mut file, SIZE).unwrap(), format!("cmcmagBA5#{trim}"));
+            assert_eq!(file.position(), 0);
+        }
+        for marker in [[72, 68, 54, 1, 121, !121u8], [72, 68, 54, 1, 4, 0], [72, 68, 54, 2, 4, !4u8]] {
+            file.get_mut()[start..start + 6].copy_from_slice(&marker);
+            assert!(validate(&mut file, SIZE).is_err());
+        }
+        file.get_mut()[start..start + 6].fill(0);
         for at in [1, 8, 40, 53, 80, 128] {
             file.get_mut()[16 * 2048 + at] ^= 1;
             assert!(validate(&mut file, SIZE).is_err());
@@ -126,7 +150,7 @@ mod tests {
             }
             let tag = validate(&mut file, size).unwrap();
             assert_eq!(tag, id);
-            assert!(requires_ba5(tag));
+            assert!(requires_ba5(&tag));
             assert_eq!(file.position(), 0);
             file.get_mut()[16 * 2048 + 8] = b'X';
             assert!(validate(&mut file, size).is_err());

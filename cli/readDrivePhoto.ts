@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import sharp from "sharp";
-import { analyzeDrivePhoto } from "../core/optical/photo";
+import { inspectDrivePhoto } from "../core/optical/photo";
 
 export async function readDrivePhoto(path: string) {
   const file = statSync(path);
@@ -16,5 +16,5 @@ export async function readDrivePhoto(path: string) {
     .greyscale()
     .raw({ depth: "uchar" })
     .toBuffer({ resolveWithObject: true });
-  return analyzeDrivePhoto(data, info.width, info.height);
+  return inspectDrivePhoto(data, info.width, info.height);
 }

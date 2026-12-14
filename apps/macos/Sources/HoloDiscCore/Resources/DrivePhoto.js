@@ -22,13 +22,19 @@ var HoloDiscPhoto = (() => {
   // src/bd/photo.ts
   var photo_exports = {};
   __export(photo_exports, {
-    analyzeDrivePhoto: () => analyzeDrivePhoto
+    analyzeDrivePhoto: () => analyzeDrivePhoto,
+    inspectDrivePhoto: () => inspectDrivePhoto
   });
-  var trims = [-12, -6, -3, 0, 6];
+
+  // src/bd/drivePattern.ts
+  var driveTestTrims = [-12, -6, -3, 0, 6];
+  var spokeSpacing = 0.075;
+  var spokeHalfWidth = spokeSpacing * 0.185;
+
+  // src/bd/photo.ts
   var tau = 2 * Math.PI;
   var bins = 2048;
   var samples = 21;
-  var spacing = 0.075;
   var index = (angle) => Math.round(angle * bins / tau) & bins - 1;
   var rad = tau / bins;
   var mean = (v) => v.reduce((sum, n) => sum + n, 0) / v.length;
@@ -53,14 +59,14 @@ var HoloDiscPhoto = (() => {
   }
   function groupValue(row, angle, group) {
     let total = 0;
-    for (let j = 0; j <= group; j++) total += row[index(angle + (j - group / 2) * spacing)];
-    const flank = spacing * (1 + group / 2);
+    for (let j = 0; j <= group; j++) total += row[index(angle + (j - group / 2) * spokeSpacing)];
+    const flank = spokeSpacing * (1 + group / 2);
     return total / (group + 1) - 0.5 * (row[index(angle + flank)] + row[index(angle - flank)]);
   }
   function locate(profile) {
     let best = -Infinity, phase = 0, direction = 1, polarity = 1;
     for (const sign of [-1, 1]) {
-      const offsets = trims.map((t, i) => sign * (i * tau / 5 + 0.132 * Math.tan(t * Math.PI / 180)));
+      const offsets = driveTestTrims.map((t, i) => sign * (i * tau / 5 + 0.132 * Math.tan(t * Math.PI / 180)));
       for (let i = 0; i < bins; i++) {
         let score = 0;
         for (let g = 0; g < 5; g++) score += groupValue(profile, i * rad + offsets[g], g);
@@ -97,8 +103,16 @@ var HoloDiscPhoto = (() => {
     );
   }
   function analyzeDrivePhoto(pixels, width, height) {
+    const result = inspectDrivePhoto(pixels, width, height);
+    if ("status" in result) throw new Error(result.message);
+    return result;
+  }
+  function inspectDrivePhoto(pixels, width, height) {
     if (!Number.isSafeInteger(width) || width !== height || width < 640 || pixels.length !== width * height)
       throw new Error("Use a square crop of the full disc at least 640 pixels wide.");
+    return fitPrintedGroups(pixels, width) ?? measureWideDrift(pixels, width);
+  }
+  function fitPrintedGroups(pixels, width) {
     const rows = Array.from(
       { length: samples },
       (_, i) => polar(pixels, width, 31 + 7.5 * i / (samples - 1))
@@ -106,22 +120,24 @@ var HoloDiscPhoto = (() => {
     const profile = new Float32Array(bins);
     for (const row of rows) for (let i = 0; i < bins; i++) profile[i] += row[i] / samples;
     const { direction, phase, polarity } = locate(profile);
-    const expected = trims.map((t) => 0.153 * Math.tan(t * Math.PI / 180));
-    const angles = trims.map(
+    const expected = driveTestTrims.map((t) => 0.153 * Math.tan(t * Math.PI / 180));
+    const angles = driveTestTrims.map(
       (t, g) => phase + direction * (g * tau / 5 + 0.132 * Math.tan(t * Math.PI / 180))
     );
     const x = rows.map((_, i) => i / (samples - 1) - 0.5);
     const variance = mean(x.map((n) => n * n));
+    let valid = true;
     const groups = angles.map((angle, g) => {
       const traces = rows.map((row) => track(row, angle, g, polarity));
       const shifts = traces.map((t) => direction * t.shift);
       const intercept = mean(shifts);
-      const slope = mean(shifts.map((s, i) => x[i] * s)) / variance;
-      const error = Math.sqrt(mean(shifts.map((s, i) => (s - intercept - slope * x[i]) ** 2)));
+      const slope2 = mean(shifts.map((s, i) => x[i] * s)) / variance;
+      const error = Math.sqrt(mean(shifts.map((s, i) => (s - intercept - slope2 * x[i]) ** 2)));
       const peaks = traces.map((t) => t.peak).sort((a, b) => a - b);
-      if (peaks[4] < 18 || error > 4e-3 || Math.abs(intercept) > 0.019) unreliable();
-      return { slope, contrast: peaks[10] / 255, error };
+      if (peaks[4] < 18 || error > 4e-3 || Math.abs(intercept) > 0.019) valid = false;
+      return { slope: slope2, contrast: peaks[10] / 255, error };
     });
+    if (!valid) return null;
     const residuals = groups.map((group, i) => group.slope - expected[i]);
     const common = mean(residuals);
     const corrected = residuals.map(
@@ -129,18 +145,146 @@ var HoloDiscPhoto = (() => {
     );
     const fit = Math.sqrt(mean(corrected.map((v) => (v - common) ** 2)));
     const noise = mean(groups.map((g) => g.error));
-    if (fit > 25e-4 || Math.abs(common) > 0.04) unreliable();
+    if (fit > 25e-4 || Math.abs(common) > 0.04) return null;
     const ranking = corrected.map((v, i) => ({ i, drift: Math.abs(v + expected[i]) })).sort((a, b) => a.drift - b.drift);
     const margin = ranking[1].drift - ranking[0].drift;
-    if (margin < Math.max(2e-3, 2 * fit, 2 * noise) || ranking[0].drift > 9e-3) unreliable();
+    if (margin < Math.max(2e-3, 2 * fit, 2 * noise) || ranking[0].drift > 9e-3) return null;
     const winner = ranking[0].i;
     const contrast = Math.min(1, groups[winner].contrast);
     const confidence = Math.min(1, contrast / 0.25, margin / 6e-3) * (1 - (fit + noise) / 8e-3);
-    if (confidence < 0.3) unreliable();
+    if (confidence < 0.3) return null;
     const degrees = Math.round(Math.atan(-common / 0.153) * 180 / Math.PI);
-    const fittedTrimDegrees = Math.max(trims[0], Math.min(trims[4], degrees)) || 0;
-    return { bars: winner + 1, trimDegrees: trims[winner], fittedTrimDegrees, confidence, contrast };
+    if (degrees < driveTestTrims[0] || degrees > driveTestTrims[4]) return null;
+    const fittedTrimDegrees = degrees || 0;
+    return { bars: winner + 1, trimDegrees: driveTestTrims[winner], fittedTrimDegrees, confidence, contrast };
+  }
+  function register(template, row, start, count, near) {
+    const first = Math.round(near) - 9;
+    const scores = [];
+    let best = 0;
+    for (let d = first; d <= first + 18; d++) {
+      let cross = 0, left = 0, right = 0;
+      for (let j = start; j < start + count; j++) {
+        const a = template[j & bins - 1];
+        const b = row[j + d & bins - 1];
+        cross += a * b;
+        left += a * a;
+        right += b * b;
+      }
+      const score = cross / Math.sqrt(1 + left * right);
+      if (!scores.length || score > scores[best]) best = scores.length;
+      scores.push(score);
+    }
+    const peak = scores[best], before = scores[best - 1] ?? peak, after = scores[best + 1] ?? peak;
+    const offset = (after - before) / (2 * peak - before - after + 1e-8) / 2;
+    return { shift: first + best + offset, peak };
+  }
+  function slope(x, y) {
+    const center = mean(x);
+    return mean(x.map((v, i) => (v - center) * y[i])) / mean(x.map((v) => (v - center) ** 2));
+  }
+  function pitchResponse(radius) {
+    const shape = (r) => (r - 24) ** 2 / r;
+    return 0.25 * shape(radius) / (shape(45) - shape(35));
+  }
+  var toDegrees = (value) => value * 180 / Math.PI;
+  var tangent = (trim) => Math.tan(trim * Math.PI / 180);
+  function measureWideDrift(pixels, size) {
+    const mid = (samples - 1) / 2;
+    const radii = Array.from({ length: samples }, (_, i) => 31.5 + 7 * i / (samples - 1));
+    const rows = radii.map((radius) => polar(pixels, size, radius));
+    for (const row of rows)
+      for (let i = 0; i < bins; i++) row[i] = Math.max(-45, Math.min(45, row[i]));
+    const shifts = rows.map(() => 0);
+    for (const step of [-1, 1]) {
+      for (let i = mid + step; i >= 0 && i < samples; i += step) {
+        const match = register(rows[mid], rows[i], 0, bins, shifts[i - step]);
+        if (match.peak < 0.35) unreliable();
+        shifts[i] = match.shift;
+      }
+    }
+    const profile = new Float32Array(bins);
+    let cos = 0, sin = 0;
+    for (let i = 0; i < bins; i++) {
+      for (let j = 0; j < samples; j++)
+        profile[i] += rows[j][i + Math.round(shifts[j]) & bins - 1] / samples;
+      const w = Math.max(0, Math.abs(profile[i]) - 7);
+      cos += w * Math.cos(5 * i * rad);
+      sin += w * Math.sin(5 * i * rad);
+    }
+    const phase = Math.atan2(sin, cos) / 5;
+    const sectors = driveTestTrims.map((_, g) => {
+      const center = index(phase + g * tau / 5);
+      const half = Math.round(14 * bins / 360);
+      let mass = 0, moment = 0, second = 0, peak = 0;
+      for (let j = -half; j <= half; j++) {
+        const value = Math.abs(profile[center + j & bins - 1]);
+        const w = Math.max(0, value - 7);
+        mass += w;
+        moment += j * w;
+        second += j * j * w;
+        peak = Math.max(peak, value);
+      }
+      if (peak < 18 || mass < 100 || Math.abs(moment / mass) * rad > 0.09) unreliable();
+      const width = Math.sqrt(Math.max(0, second / mass - (moment / mass) ** 2)) * rad;
+      return { center, width };
+    });
+    const orders = sectors.flatMap((_, first) => [-1, 1].map((direction2) => {
+      const ordered2 = sectors.map((_2, i) => sectors[(first + direction2 * i + 5) % 5]);
+      const error2 = mean(ordered2.map(({ width }, i) => {
+        const expected = Math.sqrt(spokeSpacing ** 2 * ((i + 1) ** 2 - 1) / 12 + 0.024 ** 2);
+        return (width - expected) ** 2;
+      }));
+      return { ordered: ordered2, direction: direction2, error: error2 };
+    })).sort((a, b) => a.error - b.error);
+    const { ordered, direction, error } = orders[0];
+    if (Math.sqrt(error) > 0.022 || orders[1].error - error < 45e-5) unreliable();
+    const response = radii.map(pitchResponse);
+    const curves = ordered.map(({ center }, group) => {
+      const trace = rows.map((row, i) => register(profile, row, center - 80, 160, shifts[i]));
+      if (trace.filter(({ peak }) => peak >= 0.6).length < samples - 3) unreliable();
+      return trace.map(({ shift }, i) => direction * shift * rad - response[i] * tangent(driveTestTrims[group]));
+    });
+    const common = radii.map((_, i) => mean(curves.map((curve) => curve[i])));
+    const residuals = curves.map((curve) => 7 * slope(radii, curve.map((v, i) => v - common[i])));
+    if (Math.sqrt(mean(residuals.map((v) => v * v))) > 0.012) unreliable();
+    const estimate = (start, end) => Math.round(toDegrees(Math.atan(-slope(response.slice(start, end), common.slice(start, end)))));
+    const degrees = estimate(0, samples);
+    if (degrees >= driveTestTrims[0] && degrees <= driveTestTrims[4]) unreliable();
+    const innerEstimateDegrees = estimate(0, mid + 1);
+    const outerEstimateDegrees = estimate(mid, samples);
+    const fitted = slope(response, common);
+    const errors = common.map((value, i) => value - fitted * response[i]);
+    const intercept = mean(errors);
+    const noise = Math.sqrt(mean(errors.map((value) => (value - intercept) ** 2)));
+    if (innerEstimateDegrees * outerEstimateDegrees <= 0 || noise > spokeHalfWidth) unreliable();
+    const candidate = Math.abs(degrees) <= 60 ? degrees : null;
+    const span = (values) => toDegrees(Math.max(...values) - Math.min(...values));
+    const before = span(common);
+    const corrected = (curve, trim) => curve.map((value, i) => value + response[i] * tangent(trim));
+    const after = candidate === null ? null : span(corrected(common, candidate));
+    const stable = candidate !== null && after !== null && after < before / 2 && curves.every((curve) => {
+      const others = common.map((value, i) => (5 * value - curve[i]) / 4);
+      const fit = toDegrees(Math.atan(-slope(response, others)));
+      return Math.abs(fit - candidate) <= 2 && span(corrected(curve, candidate)) < span(curve);
+    });
+    const trial = stable && after !== null ? {
+      trimDegrees: degrees,
+      beforeDegrees: +before.toFixed(2),
+      afterDegrees: +after.toFixed(2)
+    } : null;
+    const message = candidate === null ? "The spokes curve beyond the \xB160\xB0 encoder range. Leave the profile unsaved. Check the media preset before another burn." : `All five groups curve together. The measured band suggests about ${candidate}\xB0, outside the \u221212\xB0 to +6\xB0 test. Leave the profile unsaved. Check six bars with --verify-shear ${candidate} before a full burn.`;
+    return {
+      status: "outside-sweep",
+      measuredRadiusMm: [radii[0], radii[samples - 1]],
+      groupDriftDegrees: curves.map((curve, g) => Math.round(toDegrees(7 * slope(radii, curve.map((v, i) => v + response[i] * tangent(driveTestTrims[g])))) * 10) / 10),
+      estimatedTrimDegrees: candidate,
+      trial,
+      innerEstimateDegrees,
+      outerEstimateDegrees,
+      message
+    };
   }
   return __toCommonJS(photo_exports);
 })();
-function analyzeDrivePhoto(pixels, width, height) { return HoloDiscPhoto.analyzeDrivePhoto(new Uint8Array(pixels), width, height); }
+function analyzeDrivePhoto(pixels, width, height) { return HoloDiscPhoto.inspectDrivePhoto(new Uint8Array(pixels), width, height); }

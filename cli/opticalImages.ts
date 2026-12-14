@@ -74,11 +74,16 @@ export function driveTestImage(flags: Flags) {
   const plan = flags.plan === true;
   const output = str(flags, "out", "");
   if (
-    Object.keys(flags).some((key) => !["stock", plan ? "plan" : "out"].includes(key)) ||
+    Object.keys(flags).some((key) => !["stock", "verify-shear", plan ? "plan" : "out"].includes(key)) ||
     (!plan && !output.endsWith(".iso"))
   )
-    throw new Error("Specify --stock NAME and either --plan or a new --out file.iso");
-  const { guide, generate } = driveTest(parseStock(str(flags, "stock", "")));
+    throw new Error("Specify --stock NAME, optional --verify-shear DEG and either --plan or a new --out file.iso");
+  const check = flags["verify-shear"];
+  if (check !== undefined && (typeof check !== "string" || !/^[+-]?\d+$/.test(check)))
+    throw new Error("Use a whole number from −60 to +60 for --verify-shear.");
+  const { guide, generate } = driveTest(
+    parseStock(str(flags, "stock", "")), check === undefined ? undefined : Number(check),
+  );
   const scratch = new Uint8Array(65536);
   const image = plan ? {} : stageExperimentalImage(output, driveTestClusters, (i) => generate(i, scratch));
   console.log(JSON.stringify({ ...guide, ...image }, null, 2));

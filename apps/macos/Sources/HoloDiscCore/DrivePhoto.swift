@@ -37,6 +37,30 @@ public struct DrivePhoto: Sendable {
         return try analyze(pixels, side: side)
     }
 
+    // A readable target outside the printed sweep has no group to save.
+    public struct Trial: Sendable {
+        public let degrees: Int
+        public let summary: String
+    }
+
+    /// Keep a trial distinct from a measured group. It has no bars to save.
+    public static func trial(_ url: URL) throws -> Trial {
+        do {
+            let photo = try analyze(url)
+            return Trial(degrees: photo.fittedTrimDegrees,
+                         summary: "Check group \(photo.bars) under a small white light. The rim is unverified.")
+        } catch let report as OutsideSweep {
+            guard let trial = report.trial else { throw report }
+            return trial
+        }
+    }
+
+    public struct OutsideSweep: LocalizedError {
+        public let trial: Trial?
+        public let message: String
+        public var errorDescription: String? { message }
+    }
+
     static func analyze(_ pixels: [UInt8], side: Int) throws -> Self {
         guard (640...1024).contains(side), pixels.count == side * side,
               let script = Bundle.main.url(forResource: "DrivePhoto", withExtension: "js")
@@ -46,8 +70,22 @@ public struct DrivePhoto: Sendable {
         guard context.exception == nil,
               let function = context.objectForKeyedSubscript("analyzeDrivePhoto"),
               let result = function.call(withArguments: [pixels, side, side]),
-              context.exception == nil,
-              let values = result.toDictionary() as? [String: NSNumber],
+              context.exception == nil else {
+            throw BurnError.sourceUnreadable("Center the disc and show all five spoke groups under even light.")
+        }
+        let report = result.toDictionary()
+        if report?["status"] as? String == "outside-sweep", let message = report?["message"] as? String {
+            var trial: Trial?
+            if let values = report?["trial"] as? [String: NSNumber],
+               let degrees = values["trimDegrees"]?.intValue, (-60...60).contains(degrees),
+               let before = values["beforeDegrees"]?.doubleValue,
+               let after = values["afterDegrees"]?.doubleValue, after >= 0, after < before {
+                trial = Trial(degrees: degrees, summary: String(format:
+                    "Estimated bend from 31.5 to 38.5 mm · %.2f° → %.2f°. The rim is unverified.", before, after))
+            }
+            throw OutsideSweep(trial: trial, message: message)
+        }
+        guard let values = report as? [String: NSNumber],
               let bars = values["bars"]?.intValue, (1...5).contains(bars),
               values["trimDegrees"]?.intValue == DriveCalibration.groupTrims[bars - 1],
               let fitted = values["fittedTrimDegrees"]?.intValue, (-12...6).contains(fitted),

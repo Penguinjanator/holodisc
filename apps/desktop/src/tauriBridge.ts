@@ -4,7 +4,7 @@
  */
 
 import { expectedDrive } from "./lib/driveProfiles";
-import type { CurvedTextSpecPayload, ProjectRelief } from "./lib/studioTypes";
+import type { CurvedTextSpecPayload, MediaPreset, ProjectRelief } from "./lib/studioTypes";
 import type { AnimationMode, IlluminantKind, MotionPreset } from "./lib/opticalParity";
 
 export interface HostPlatformInfo {
@@ -412,7 +412,7 @@ export async function burnIsoFile(
 }
 
 type ParallaxTag = "HD_FP_EXPERIMENT" | "HD_FP_CAL" | "HD_FP_RADIAL";
-export type OpticalImageTag = import("./lib/studioTypes").MediaPreset | ParallaxTag;
+export type OpticalImageTag = MediaPreset | ParallaxTag | `${MediaPreset}#${number}`;
 
 function isParallaxTag(tag: OpticalImageTag): tag is ParallaxTag {
   return tag.startsWith("HD_FP_");
@@ -420,7 +420,8 @@ function isParallaxTag(tag: OpticalImageTag): tag is ParallaxTag {
 
 export function opticalImageInfo(tag: OpticalImageTag): {
   parallax: boolean;
-  mediaPreset: import("./lib/studioTypes").MediaPreset;
+  mediaPreset: MediaPreset;
+  verificationTrim?: number;
   label: string;
   clusters: number;
   viewing?: string;
@@ -437,7 +438,16 @@ export function opticalImageInfo(tag: OpticalImageTag): {
       viewing: import.meta.env.MODE === "nightly"
         ? "Place a 532 nm point light 530 mm above the disc, 60 mm to the right of center." : undefined };
   }
-  return { parallax: false, mediaPreset: tag, label: "HD_DRIVE_TEST · 8 GiB", clusters: 131072 };
+  // Native code retains the complete tag for a second check on the open ISO.
+  const [stock, check, extra] = tag.split("#");
+  if (extra !== undefined || !["sonyBD", "cmcmagBA5", "verbatimHTL", "verbatimMKM", "ritekHTL"].includes(stock))
+    throw new Error("Unsupported drive test.");
+  const base = { parallax: false, mediaPreset: stock as MediaPreset, label: "HD_DRIVE_TEST · 8 GiB", clusters: 131072 };
+  if (check === undefined) return base;
+  const verificationTrim = Number(check);
+  if (!Number.isInteger(verificationTrim) || Math.abs(verificationTrim) > 60 || String(verificationTrim) !== check)
+    throw new Error("Invalid six-bar trim.");
+  return { ...base, verificationTrim, label: `${base.label} · Six check bars at ${verificationTrim}°` };
 }
 
 export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: string | null) {

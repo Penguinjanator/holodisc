@@ -600,11 +600,13 @@ export function App() {
   const [submittedImage, setSubmittedImage] = useState<(StudioImage & {
     speed: BurnSpeed; eject: boolean; writer?: OpticalDrive; disc: DiscProbe | null;
   }) | null>(null);
+  const [completedPhotoTrial, setCompletedPhotoTrial] = useState<DriveProfile | null>(null);
   const [driveTest, setDriveTest] = useState<DriveTestResult | null>(null);
   const [completedTile, setCompletedTile] = useState<StudioDocument | null>(null);
   const clearBurnSession = useCallback(() => {
     setSubmittedImage(null);
     setDriveTest(null);
+    setCompletedPhotoTrial(null);
     setBurnProgress(null);
     setCompletedTile(null);
   }, []);
@@ -2037,6 +2039,8 @@ export function App() {
           );
         }
         setBurnProgress(result);
+        if (!queued && profile?.photoTrial && result.stage === "completed" && !result.isVirtual)
+          setCompletedPhotoTrial(profile);
         const tile = spokes ? null : completedTileUpdate(source, writer, result.stage);
         if (tile && activeDvdFrame.current === image.dvdFrame) {
           const current = activeDocument.current;
@@ -6835,10 +6839,13 @@ export function App() {
         onSmartTrimChange={(enabled) =>
           commitDoc((prev) => ({ ...prev, smartTrimOuterBlank: enabled }))
         }
-        onPreviewCalibrationSpokes={(profile) => {
+        onPreviewCalibrationSpokes={() => {
           setShowBurnSheet(false);
-          void handleSelectMacosTemplate(createCalibrationDocument(profile ? { ...profile, format: doc.format } : doc), "calibration");
+          // The editable preview can be used with another drive or speed.
+          // Apply a matching profile only when submitting a burn.
+          void handleSelectMacosTemplate(createCalibrationDocument(doc), "calibration");
         }}
+        completedPhotoTrial={completedPhotoTrial}
         driveTest={driveTest}
         onDriveTest={(burnSpeed, key) => {
           printQueue.setAuto(false);

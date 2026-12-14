@@ -56,3 +56,25 @@ test("the measured edge correction only applies to the matching full stereo setu
   expect(edgeCorrection(profileKey(hardware, medium, "x4"), input,true)).toBeNull();
   expect(input.spiralShearTrimDeg).toBe(0);
 });
+
+test("a wide correction requires the exact visually confirmed trim", () => {
+  const values = new Map<string, string>();
+  const store = { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => values.set(k, v) };
+  const settings = { mediaPreset: "cmcmagBA5", spiralShearTrimDeg: -56 } as const;
+  expect(() => saveProfile(store, key, settings, false, -56)).toThrow();
+  for (const trim of [undefined, -55, -56.5, 0, 61]) {
+    expect(() => saveProfile(store, key, settings, true, trim)).toThrow();
+  }
+  expect(() => saveProfile(store, key, { ...settings, spiralShearTrimDeg: 61 }, true, 61)).toThrow();
+  expect(values.size).toBe(0);
+  const trial = { ...settings, key, photoTrial: true } as const;
+  saveProfile(store, key, trial, true, -56);
+  expect(JSON.parse(values.get(key)!)).not.toHaveProperty("photoTrial");
+  expect(readProfile(store, key)).toEqual({ key, ...settings });
+  expect(readProfile(store, profileKey(drive, disc, "x4")!)).toBeNull();
+  const saved = JSON.parse(values.get(key)!);
+  for (const verificationTrim of [-55, -70, null, undefined]) {
+    store.setItem(key, JSON.stringify({ ...saved, verificationTrim }));
+    expect(readProfile(store, key)).toBeNull();
+  }
+});

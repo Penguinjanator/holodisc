@@ -47,10 +47,10 @@ describe("Drive readiness", () => {
   });
 });
 
-function sheet(probe: Partial<DiscProbe> | null, error?: string, os = "linux", drive = physical) {
+function sheet(probe: Partial<DiscProbe> | null, error?: string, os = "linux", drive = physical, format: DiscFormat = "bdr") {
   const props = {
     printQueue: { canAdd: true, add: () => true },
-    open: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D", span: "full",
+    open: true, title: "Test", format, renderStyle: "stereoParallax3D", span: "full",
     field: { rMinMm: 24, rMaxMm: 58 }, isoPlan: { totalBytes: 65536, coveredRadiusMm: [24, 58] },
     isTauri: true, hostPlatform: { os }, drives: [drive], selectedDriveId: drive.id,
     probe, probeError: error, speed: "x2", busyMessage: null, burnProgress: null, onDriveTest: () => {},
@@ -91,4 +91,19 @@ test("Linux offers an actual setup link and a working virtual option without a p
   expect(html).not.toContain("packaging/linux/install-udev-rules.sh");
   expect(html).toContain("Run Virtual Dry-Run");
   expect(html).not.toMatch(disabled);
+});
+
+test.each(["windows", "linux"])("%s makes photo analysis available before loading a blank BD-R", os => {
+  for (const drive of [physical, virtual("bdr")]) {
+    const html = sheet(null, undefined, os, drive);
+    expect(html).toContain("Drive calibration");
+    expect(html).toContain("Import photo…");
+    expect(html).toContain("New test");
+    expect(html).not.toContain("Choose test or parallax ISO");
+    expect(html).not.toContain("drive-test --stock");
+    expect(html).not.toContain("for this burn");
+  }
+  for (const format of ["dvdr", "cdr700"] as const) {
+    expect(sheet(null, undefined, os, physical, format)).not.toContain("Import photo…");
+  }
 });

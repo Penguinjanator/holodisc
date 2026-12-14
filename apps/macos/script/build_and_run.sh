@@ -85,7 +85,7 @@ if [ "$NIGHTLY" = 1 ]; then
   APP_BINARY="$APP_BUNDLE/Contents/MacOS/HoloDisc Nightly"
   SWIFTPM_ARCH_ARGS+=(--scratch-path "$ROOT_DIR/.build/nightly" -Xswiftc -DHOLODISC_NIGHTLY)
 fi
-HOLODISC_VERSION="${HOLODISC_VERSION:-2.2.2}"
+HOLODISC_VERSION="${HOLODISC_VERSION:-2.2.3}"
 WORK_DIR="$(mktemp -d /tmp/holodisc-mac-build.XXXXXX)"
 cleanup() { rm -rf "$WORK_DIR"; }
 trap cleanup EXIT
@@ -388,7 +388,7 @@ with open(sys.argv[1], "wb") as f:
         "CFBundlePackageType": "XPC!",
         "CFBundleShortVersionString": sys.argv[3],
         "CFBundleSupportedPlatforms": ["MacOSX"],
-        "CFBundleVersion": "5",
+        "CFBundleVersion": "6",
         "LSMinimumSystemVersion": "27.3",
         "NSExtension": {
             "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
@@ -458,7 +458,7 @@ info = {
     "CFBundleIconName": "HoloDisc",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": sys.argv[3],
-    "CFBundleVersion": "5",
+    "CFBundleVersion": "6",
     "LSMinimumSystemVersion": "14.0",
     "LSApplicationCategoryType": "public.app-category.graphics-design",
     "NSPrincipalClass": "NSApplication",

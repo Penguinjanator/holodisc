@@ -1543,8 +1543,9 @@ final class StudioModel {
         status = "Opened \(preview.title)" + departure.note
     }
 
-    func previewCalibrationSpokes(using settings: DiscProject? = nil) {
-        openPreview((settings ?? project).calibrationProject())
+    func previewCalibrationSpokes() {
+        // A saved correction belongs to the selected drive at burn time.
+        openPreview(project.calibrationProject())
     }
 
     func previewRotating3DShowcase(preset: BluRayMediaPreset? = nil, shearTrimDeg: Double? = nil) {
@@ -2843,7 +2844,7 @@ final class StudioModel {
     // MARK: Background-Capable Burn Orchestration
 
     func startBurn(overrideProject: DiscProject? = nil, expectedDrive: OpticalDrive? = nil,
-                   calibrationRing: Bool = false, queued: PrintQueueItem? = nil) {
+                   calibrationRing: Bool = false, queued: PrintQueueItem? = nil, photoTrial: DriveCalibration? = nil) {
         guard !isBurnActive, !isEjecting, expectedDrive == nil || expectedDrive == selectedDrive else { return }
         let speed = queued?.speed ?? burnSpeed
         let document = queued?.document ?? documentToken
@@ -2862,8 +2863,14 @@ final class StudioModel {
         burnedSpeed = speed
         let selectedDisc = drive.isVirtual ? nil : driveProbe?.selection
         let key = DriveCalibrationKey(probe: driveProbe, isVirtual: drive.isVirtual, speed: speed)
-        let candidate = key.flatMap { DriveCalibration(key: $0, project: snapshot) }
-        burnedCalibration = candidate
+        if let photoTrial {
+            guard queued == nil, key == photoTrial.key, photoTrial.trim == snapshot.spiralShearTrimDeg,
+                  photoTrial.preset == snapshot.mediaPreset else {
+                fail(BurnError.notReady("The drive or disc changed. Refresh the drive before burning."))
+                return
+            }
+        }
+        burnedCalibration = photoTrial ?? key.flatMap { DriveCalibration(key: $0, project: snapshot) }
         burnedDriveTest = nil
         burnedTileDocument = nil
         burnProgress = nil
@@ -2911,7 +2918,9 @@ final class StudioModel {
             var writer: HybridISOWriter
             do {
                 writer = try HybridISOWriter(project: snapshot, field: masterField)
-                writer.calibrationKey = candidate?.key
+                // Recheck the approved hardware and fixed speed even when a
+                // six-bar trim is outside the manual project's save range.
+                writer.calibrationKey = key
                 writer.selectedDisc = selectedDisc
             } catch {
                 self.fail(error)
