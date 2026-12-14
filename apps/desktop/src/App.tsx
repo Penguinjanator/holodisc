@@ -3,8 +3,12 @@ import { attachFrames, defaultMotion } from "./lib/projectArtwork";
 import { canGroup, duplicateMembers, groupEligible, groupFields, normalizeGroups, setGroup, withoutGroup } from "./lib/layerGroups";
 import { documentHistory, newHistory, type StudioMedia } from "./lib/documentHistory";
 import { isTextEntry } from "./lib/textEntry";
+import { SidebarTools, type FooterMenu } from "./components/SidebarTools";
 import { NightlyBadge } from "./components/NightlyBadge";
 import { fitParallax, focusFrontFace } from "./lib/parallax";
+import { queuedImage, type PrintJob } from "./lib/printQueue";
+import { usePrintQueue } from "./lib/printQueueController";
+import { UpdateButton, useAppUpdates } from "./components/AppUpdates";
 import { fullCoverageLabel } from "./lib/burnCoverage";
 import { burnPhase, formatBytes } from "./lib/burnRates";
 import { driveForFormat } from "./lib/virtualDrive";
@@ -23,7 +27,6 @@ import { DesignAgentModal } from "./components/DesignAgentModal";
 import { HomeView, type HomeProjectEntry } from "./components/HomeView";
 import {
   IconArrowUp,
-  IconArrowUpRight,
   IconArrowsDownUp,
   IconArrowsLeftRight,
   IconBowtie,
@@ -53,7 +56,6 @@ import {
   IconListChecks,
   IconLock,
   IconMagicWand,
-  IconMessageSquare,
   IconMirror,
   IconMoreCircle,
   IconPause,
@@ -84,7 +86,6 @@ import {
   IconVinylRecord,
   MotionStyleIcon,
   ShapeIcon,
-  TemplateIcon,
   ViewingPresetIcon,
 } from "./components/Icons";
 import { DesignAgentPanel } from "./components/DesignAgentPanel";
@@ -133,7 +134,6 @@ import {
   generateMixtapeBlueprint,
   GOOGLE_FONTS_CATALOG,
   loadGoogleFont,
-  STARTER_CATALOG,
   type MacosStarterTemplate,
   type MacosTemplateId,
   MIXTAPE_CURATOR_PRESETS,
@@ -449,7 +449,8 @@ export function App() {
 
   // Popovers
   const [showShapeMenu, setShowShapeMenu] = useState(false);
-  const [showTemplatesPopover, setShowTemplatesPopover] = useState(false);
+  const [footerMenu, setFooterMenu] = useState<FooterMenu>(null);
+  const showTemplatesPopover = footerMenu === "templates";
   const [showOverflowMenu, setShowOverflowMenu] = useState(false);
   const [showLightPopover, setShowLightPopover] = useState(false);
   const [showCameraLockMenu, setShowCameraLockMenu] = useState(false);
@@ -559,6 +560,7 @@ export function App() {
   const selectedDriveId = driveForFormat(driveChoice ?? "", doc.format);
   const selectedDrive = drives.find((d) => d.id === selectedDriveId);
   const driveScan = useRef(0);
+  const [ejecting, setEjecting] = useState(false);
   const activeBurn = useRef<AbortController | null>(null);
   const [probeResult, setProbeResult] = useState<{
     drive: OpticalDrive; probe: DiscProbe | null; error?: string;
@@ -595,7 +597,9 @@ export function App() {
     return true;
   });
   const [burnProgress, setBurnProgress] = useState<BurnProgress | null>(null);
-  const [submittedImage, setSubmittedImage] = useState<StudioImage | null>(null);
+  const [submittedImage, setSubmittedImage] = useState<(StudioImage & {
+    speed: BurnSpeed; eject: boolean; writer?: OpticalDrive; disc: DiscProbe | null;
+  }) | null>(null);
   const [driveTest, setDriveTest] = useState<DriveTestResult | null>(null);
   const [completedTile, setCompletedTile] = useState<StudioDocument | null>(null);
   const clearBurnSession = useCallback(() => {
@@ -607,19 +611,19 @@ export function App() {
   const [pendingTemplate, setPendingTemplate] = useState<MacosTemplateId | null>(null);
   const [templates, setTemplates] = useState<readonly MacosStarterTemplate[]>([]);
   useEffect(() => {
-    if ((!showHome && (!showTemplatesPopover || !pendingTemplate)) || templates.length) return;
+    if ((!showHome && !showTemplatesPopover) || templates.length) return;
     let active = true;
     void import("./lib/starterTemplates").then(
       (library) => { if (active) setTemplates(library.MACOS_STARTER_TEMPLATES); },
       (error) => {
         if (!active) return;
         setShowHome(false);
-        setShowTemplatesPopover(false);
+        setFooterMenu(null);
         setStatusNotice({ kind: "error", text: String(error) });
       },
     );
     return () => { active = false; };
-  }, [showHome, showTemplatesPopover, pendingTemplate, templates.length]);
+  }, [showHome, showTemplatesPopover, templates.length]);
   const [burnProjectTitle, setBurnProjectTitle] = useState<string>("");
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [queueJobs, setQueueJobs] = useState<StudioQueueJob[]>([]);
@@ -837,7 +841,7 @@ export function App() {
 
   const closePopovers = useCallback(() => {
     setShowShapeMenu(false);
-    setShowTemplatesPopover(false);
+    setFooterMenu(null);
     setShowOverflowMenu(false);
     setShowLightPopover(false);
     setShowCameraLockMenu(false);
@@ -1171,20 +1175,6 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [selectedDrive]);
-
-  const handleEjectDrive = useCallback(async () => {
-    if (!selectedDrive || selectedDrive.isVirtual || activeBurn.current) return;
-    const scan = ++driveScan.current;
-    setProbeResult(null);
-    try {
-      await ejectDrive(selectedDrive.id);
-      if (scan === driveScan.current) setProbeResult({ drive: selectedDrive, probe: null });
-    } catch (err) {
-      if (scan !== driveScan.current) return;
-      setProbeResult({ drive: selectedDrive, probe: null, error: String(err) });
-      setStatusNotice({ kind: "error", text: String(err) });
-    }
   }, [selectedDrive]);
 
   const addLayer = useCallback(
@@ -1915,6 +1905,7 @@ export function App() {
   function handleCancelBurn() {
     const controller = activeBurn.current;
     if (!controller || controller.signal.aborted) return;
+    printQueue.setAuto(false);
     controller.abort();
     void cancelBurn().catch((err) => setStatusNotice({ kind: "error", text: String(err) }));
   }
@@ -1961,8 +1952,14 @@ export function App() {
   // `burnSpeed` is the speed the Burn sheet shows for the selected drive (its effective speed), so
   // a speed the drive cannot use never rewrites the saved Settings default in `speed`.
   const handleStartBurn = useCallback(
-    async (burnSpeed: BurnSpeed, profile?: DriveProfile, spokes = false) => {
-      if (activeBurn.current || busyMessage || burnProgress || !readiness.canStart) return;
+    async (burnSpeed: BurnSpeed, profile?: DriveProfile, spokes = false,
+      queued?: { job: PrintJob; probe: DiscProbe | null }): Promise<BurnProgress | undefined> => {
+      if (activeBurn.current || busyMessage || ejecting || (!queued && (burnProgress || !readiness.canStart))) return;
+      const source = queued?.job.doc ?? doc;
+      const writer = queued?.job.drive ?? selectedDrive;
+      const driveId = writer?.id ?? selectedDriveId;
+      const disc = queued ? queued.probe : probe;
+      const eject = queued?.job.ejectAfter ?? ejectAfter;
       setStatusNotice(null);
       clearBurnSession();
 
@@ -1977,26 +1974,28 @@ export function App() {
       // Freeze the selected job before any asynchronous drive check. Studio can stay editable.
       let image: StudioImage | null;
       try {
-        image = imageForSubmission(doc, studioImage, spokes, profile);
+        image = queued ? queuedImage(queued.job) : imageForSubmission(doc, studioImage, spokes, profile);
       } catch (error) {
         setStatusNotice({ kind: "error", text: String(error) });
+        if (queued) throw error;
         return;
       }
       if (!image) return;
-      if (image.dvdFrame !== undefined) setAutoRock(false);
+      if (!queued && image.dvdFrame !== undefined) setAutoRock(false);
       const controller = new AbortController();
       activeBurn.current = controller;
       // Discard the old blank-disc status for every outcome, even a failed
       // partial burn. Keep the captured probe for the final native comparison.
+      driveScan.current++;
       if (selectedDrive && !selectedDrive.isVirtual) setProbeResult({ drive: selectedDrive, probe: null });
       const onProgress = (progress: BurnProgress) => {
         setBusyMessage(null);
         setBurnProgress(progress);
       };
       try {
-        setSubmittedImage(image);
+        setSubmittedImage({ ...image, speed: burnSpeed, eject, writer, disc });
         setBurnProjectTitle(image.doc.title || "HOLODISC");
-        if (profile) {
+        if (profile && !queued) {
           setBusyMessage("Checking the drive and disc…");
           const current = (await listDrives()).find((drive) => drive.id === selectedDriveId);
           const fresh = current ? await probeDrive(selectedDriveId) : null;
@@ -2011,45 +2010,50 @@ export function App() {
           setBusyMessage("Starting optical stream...");
           const spec = await buildNativeStreamSpec(image);
           result = await burnHologramStream(
-            selectedDriveId,
+            driveId,
             spec,
             burnSpeed,
-            ejectAfter,
+            eject,
             onProgress,
             profile?.key,
             controller.signal,
-            probe,
+            disc,
           );
         } else {
           setBusyMessage("Packing Hybrid Mixtape ISO stream...");
           const tempIso = await streamIsoToPath("", image);
           result = await burnIsoFile(
-            selectedDriveId,
+            driveId,
             tempIso,
             burnSpeed,
-            ejectAfter,
+            eject,
             onProgress,
             true,
             image.doc.format,
             undefined,
             profile?.key,
             controller.signal,
-            probe,
+            disc,
           );
         }
         setBurnProgress(result);
-        const tile = spokes ? null : completedTileUpdate(doc, selectedDrive, result.stage);
-        if (tile && activeDocument.current === doc && activeDvdFrame.current === image.dvdFrame) {
-          setDoc(tile.apply);
-          setCompletedTile(tile.written);
+        const tile = spokes ? null : completedTileUpdate(source, writer, result.stage);
+        if (tile && activeDvdFrame.current === image.dvdFrame) {
+          const current = activeDocument.current;
+          const completed = tile.apply(current);
+          if (completed !== current) {
+            setDoc(prev => prev === current ? completed : tile.apply(prev));
+            setCompletedTile(completed);
+          }
         }
         setStatusNotice({
           kind: result.stage === "completed" ? "ok" : "info",
           text: result.message,
         });
+        return result;
       } catch (err) {
         const cancelled = controller.signal.aborted && err === controller.signal.reason;
-        const isVirtual = selectedDriveId.startsWith("virtual://");
+        const isVirtual = driveId.startsWith("virtual://");
         const msg = !cancelled ? String(err) : isVirtual
           ? "Dry run cancelled. No disc was written."
           : "Cancelled before writing. The disc is unchanged.";
@@ -2067,6 +2071,7 @@ export function App() {
           message: msg,
         }));
         setStatusNotice({ kind: cancelled ? "info" : "error", text: msg });
+        if (queued) throw new Error(msg);
       } finally {
         activeBurn.current = null;
         setBusyMessage(null);
@@ -2074,6 +2079,7 @@ export function App() {
     },
     [
       studioImage,
+      ejecting,
       busyMessage,
       burnProgress,
       readiness.canStart,
@@ -2090,6 +2096,47 @@ export function App() {
 
   const isBurning =
     burnProgress !== null && !["completed", "cancelled", "failed"].includes(burnProgress.stage);
+
+  const printQueue = usePrintQueue({
+    drive: selectedDrive, image: studioImage, speed, probe, ejectAfter,
+    paused: showBurnSheet || showHome || showSettings || showZoetropeModal || showDepthModal ||
+      !!modelPanel || !!splatPrepTarget || showDesignAgent || showReviewModal,
+    busy: () => !!activeBurn.current || busyMessage !== null || isBurning || ejecting,
+    submit: (job, disc) => handleStartBurn(job.speed, job.profile, false, { job, probe: disc }),
+    report: error => setStatusNotice({ kind: "error", text: String(error) }),
+  });
+
+  const updates = useAppUpdates({
+    paused: () => !!activeBurn.current || busyMessage !== null || isBurning || ejecting ||
+      showBurnSheet || printQueue.auto || printQueue.activeId !== null,
+    openBlocker: () => {
+      if (printQueue.jobs.length) return "Finish the print queue and turn off Auto before opening the update.";
+      if (savedDocument.current !== activeDocument.current || mediaFiles.length || diskMixtapeFiles.length) {
+        return "Save your project and finish working with attached files before opening the update.";
+      }
+      return null;
+    },
+    notify: setStatusNotice,
+  });
+
+  const reportEjected = printQueue.ejected;
+  const handleEjectDrive = useCallback(async () => {
+    if (!selectedDrive || selectedDrive.isVirtual || activeBurn.current) return;
+    const scan = ++driveScan.current;
+    setProbeResult(null);
+    try {
+      setEjecting(true);
+      await ejectDrive(selectedDrive.id);
+      reportEjected(selectedDrive.id);
+      if (scan === driveScan.current) setProbeResult({ drive: selectedDrive, probe: null });
+    } catch (err) {
+      if (scan !== driveScan.current) return;
+      setProbeResult({ drive: selectedDrive, probe: null, error: String(err) });
+      setStatusNotice({ kind: "error", text: String(err) });
+    } finally {
+      setEjecting(false);
+    }
+  }, [selectedDrive, reportEjected]);
 
   // Recheck on entry and between tiles. Keep the drive untouched during a burn
   // and while the completion sheet is showing the result of the previous disc.
@@ -2215,7 +2262,7 @@ export function App() {
         setChoosingGroup(false);
         const transientUiOpen =
           showShapeMenu ||
-          showTemplatesPopover ||
+          footerMenu ||
           showOverflowMenu ||
           showLightPopover ||
           showCameraLockMenu ||
@@ -2459,7 +2506,7 @@ export function App() {
     showReviewModal,
     workspaceMode,
     showShapeMenu,
-    showTemplatesPopover,
+    footerMenu,
     showOverflowMenu,
     showLightPopover,
     showCameraLockMenu,
@@ -2487,7 +2534,7 @@ export function App() {
     setWorkspaceMode("design");
     setInspectorTab("inspector");
     setShowHome(false);
-    setShowTemplatesPopover(false);
+    setFooterMenu(null);
   };
 
   useEffect(() => {
@@ -2650,7 +2697,7 @@ export function App() {
       onClick={() => {
         if (
           showShapeMenu ||
-          showTemplatesPopover ||
+          footerMenu ||
           showOverflowMenu ||
           showLightPopover ||
           showCameraLockMenu ||
@@ -3333,7 +3380,8 @@ export function App() {
                   className="btn btn-compact"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setShowTemplatesPopover(true);
+                    closePopovers();
+                    setFooterMenu("templates");
                   }}
                 >
                   Browse Templates
@@ -3499,99 +3547,27 @@ export function App() {
           </div>
         </div>
 
-        {/* Pinned Sidebar Footer (exact 1:1 macOS SidebarView parity) */}
         <div className="sidebar-footer">
-          <div className="popover-anchor" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="sidebar-footer-btn"
-              onClick={() => {
-                setShowShapeMenu(false);
-                setShowOverflowMenu(false);
-                setShowTemplatesPopover((v) => !v);
-              }}
-              title="Load a ready-to-customize holographic disc template"
-            >
-              <span className="sidebar-footer-left">
-                <IconSparkles size={13} className="muted-icon" />
-                <span>Templates</span>
-              </span>
-              <IconChevronRight size={12} className="muted-icon" />
-            </button>
-            {showTemplatesPopover && (
-              <div className="menu-popover templates-popover-rich">
-                <div className="template-popover-header">Starter Templates</div>
-                {STARTER_CATALOG.map((tpl) => (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    className="template-popover-row"
-                    aria-busy={pendingTemplate === tpl.id}
-                    onClick={() => {
-                      if (tpl.id === "cdRWCalibrationSpoke") handleSelectMacosTemplate(createCdCalibrationDocument(), "calibration");
-                      else setPendingTemplate(tpl.id);
-                    }}
-                  >
-                    <span className="template-popover-thumb">
-                      <TemplateIcon symbol={tpl.symbol} size={15} />
-                    </span>
-                    <span className="template-popover-copy">
-                      <span className="template-popover-title">{tpl.title}</span>
-                      <span className="template-popover-sub">{tpl.subtitle}</span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            className="sidebar-footer-btn"
-            onClick={() => setModelPanel("saved")}
-            title="Browse imported and generated 3D models saved for reuse"
-          >
-            <span className="sidebar-footer-left">
-              <IconTray size={13} className="muted-icon" />
-              <span>Saved 3D Assets</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className="sidebar-footer-btn"
-            onClick={() => void openExternalUrl("https://www.holodisc.app/#hardware")}
-            title="Recommended USB BD-R burners, blank discs & viewing lights"
-          >
-            <span className="sidebar-footer-left">
-              <IconDisc size={13} className="muted-icon" />
-              <span>Hardware Guide</span>
-            </span>
-            <IconArrowUpRight size={11} className="muted-icon" />
-          </button>
-          <button
-            type="button"
-            className="sidebar-footer-btn"
-            onClick={() => void openExternalUrl("https://github.com/blosmo/holodisc/issues")}
-            title="Send feedback, ideas, or bug reports"
-          >
-            <span className="sidebar-footer-left">
-              <IconMessageSquare size={13} className="muted-icon" />
-              <span>Send Feedback</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className="sidebar-footer-btn"
-            onClick={() => {
+          <SidebarTools
+            menu={footerMenu}
+            updateAction={<UpdateButton updates={updates} onActivate={closePopovers} />}
+            onMenuChange={(menu) => {
+              closePopovers();
+              setFooterMenu(menu);
+            }}
+            pendingTemplate={pendingTemplate}
+            onSelectTemplate={(id) => {
+              if (id === "cdRWCalibrationSpoke") handleSelectMacosTemplate(createCdCalibrationDocument(), "calibration");
+              else setPendingTemplate(id);
+            }}
+            onOpenAssets={() => setModelPanel("saved")}
+            onOpenHardware={() => void openExternalUrl("https://www.holodisc.app/#hardware")}
+            onSendFeedback={() => void openExternalUrl("https://github.com/blosmo/holodisc/issues")}
+            onOpenSettings={() => {
               setSettingsInitialTab("agents");
               setShowSettings(true);
             }}
-            title="Settings (Ctrl+,)"
-          >
-            <span className="sidebar-footer-left">
-              <IconSettings size={13} className="muted-icon" />
-              <span>Settings</span>
-            </span>
-          </button>
+          />
         </div>
       </aside>
       )}
@@ -3737,12 +3713,13 @@ export function App() {
           )}
 
           <ActivityQueueDrawer
+            printQueue={printQueue}
             burnVisible={!showBurnSheet}
             burnProjectTitle={burnProjectTitle || doc.title}
             burnProgress={burnProgress}
             burnBusyMessage={busyMessage}
-            burnDrive={selectedDrive ?? null}
-            coveredEndMm={coveredEndMm}
+            burnDrive={submittedImage?.writer ?? selectedDrive ?? null}
+            coveredEndMm={sheetImage?.plan.coveredRadiusMm[1] ?? coveredEndMm}
             jobs={queueJobs}
             onOpenBurnVisualizer={() => openBurnSheet({ viewSession: true })}
             onCancelBurn={handleCancelBurn}
@@ -4269,7 +4246,7 @@ export function App() {
                       aria-expanded={showMixtapePresets}
                       onClick={() => {
                         setShowShapeMenu(false);
-                        setShowTemplatesPopover(false);
+                        setFooterMenu(null);
                         setShowOverflowMenu(false);
                         setShowLightPopover(false);
                         setShowCameraLockMenu(false);
@@ -6786,7 +6763,8 @@ export function App() {
       })()}
 
       <BurnSheetModal
-        parallax={parallax}
+        printQueue={printQueue}
+        parallax={submittedImage ? undefined : parallax}
         open={showBurnSheet}
         title={sheetDoc.title}
         field={sheetImage?.preview.field ?? field}
@@ -6812,20 +6790,21 @@ export function App() {
         span={sheetDoc.span}
         isoPlan={sheetImage?.plan ?? null}
         mediaBandMm={sheetImage?.preview.mediaBandMm ?? null}
-        mediaBytes={mediaBytes}
-        mediaPosition={mediaPosition}
+        mediaBytes={submittedImage ? [...submittedImage.mediaFiles, ...submittedImage.diskMixtapeFiles]
+          .reduce((bytes, file) => bytes + file.sizeBytes, 0) : mediaBytes}
+        mediaPosition={sheetImage?.mediaPosition ?? mediaPosition}
         drives={drives}
-        selectedDriveId={selectedDriveId}
-        probe={probe}
-        probeError={probeError}
-        speed={speed}
-        ejectAfter={ejectAfter}
+        selectedDriveId={submittedImage?.writer?.id ?? selectedDriveId}
+        probe={submittedImage ? submittedImage.disc : probe}
+        probeError={submittedImage ? null : probeError}
+        speed={submittedImage ? submittedImage.speed : speed}
+        ejectAfter={submittedImage ? submittedImage.eject : ejectAfter}
         busyMessage={busyMessage}
         burnProgress={burnProgress}
         viewingInstruction={viewingInstructionFor(sheetDoc, (sheetDoc.animation ?? defaultMotion).mode)}
         isTauri={isTauriRuntime()}
         hostPlatform={hostPlatform}
-        tileGrid={wallActive && (!burnProgress || (completedTile === doc && sheetImage?.dvdFrame === dvdFrame)) ? doc.tileGrid : null}
+        tileGrid={wallActive && ((!submittedImage && !burnProgress) || (completedTile === doc && sheetImage?.dvdFrame === dvdFrame)) ? doc.tileGrid : null}
         tileInfos={wallOverviewSurface?.tiles ?? []}
         onSelectTile={(col, row) => {
           updateTileGrid((g) => ({ ...g, activeCol: col, activeRow: row }));
@@ -6861,9 +6840,15 @@ export function App() {
           void handleSelectMacosTemplate(createCalibrationDocument(profile ? { ...profile, format: doc.format } : doc), "calibration");
         }}
         driveTest={driveTest}
-        onDriveTest={handleDriveTest}
+        onDriveTest={(burnSpeed, key) => {
+          printQueue.setAuto(false);
+          void handleDriveTest(burnSpeed, key);
+        }}
         onBurnCalibrationRing={doc.format === "cdr700" ? undefined :
-          (burnSpeed, profile) => void handleStartBurn(burnSpeed, profile, true)}
+          (burnSpeed, profile) => {
+            printQueue.setAuto(false);
+            void handleStartBurn(burnSpeed, profile, true);
+          }}
         onOpenReview={() => {
           setShowBurnSheet(false);
           setShowReviewModal(true);
@@ -6876,7 +6861,10 @@ export function App() {
         onSpeedChange={setSpeed}
         onEjectAfterChange={setEjectAfter}
         onExportIso={() => void handleExportIso()}
-        onStartBurn={(burnSpeed, profile) => void handleStartBurn(burnSpeed, profile)}
+        onStartBurn={(burnSpeed, profile) => {
+          printQueue.setAuto(false);
+          void handleStartBurn(burnSpeed, profile);
+        }}
         onCancelBurn={handleCancelBurn}
         onClearBurnSession={clearBurnSession}
         onClose={() => {
@@ -6888,6 +6876,7 @@ export function App() {
       />
 
       <SettingsModal
+        updates={updates}
         open={showSettings}
         initialTab={settingsInitialTab}
         defaultFormat={doc.format}

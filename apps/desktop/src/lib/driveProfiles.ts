@@ -41,6 +41,25 @@ export function readProfile(store: Pick<Storage, "getItem">, key: string): Drive
   }
 }
 
+// A queued copy can precede disc insertion. Keep only the profiles for its
+// writer and speed. Submission still requires an exact profileKey match.
+export function snapshotDriveProfiles(drive: Hardware, speed: BurnSpeed) {
+  const profiles = new Map<string, DriveProfile>();
+  const writer = [drive.vendor, drive.product, drive.revision].map(normalize);
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(prefix)) continue;
+      let fields;
+      try { fields = expectedDrive(key); } catch { continue; }
+      if (!Array.isArray(fields) || fields[4] !== speed || writer.some((part, j) => fields[j] !== part)) continue;
+      const profile = readProfile(localStorage, key);
+      if (profile) profiles.set(key, profile);
+    }
+  } catch { /* Storage unavailable. Use project settings. */ }
+  return profiles;
+}
+
 export function saveProfile(store: Pick<Storage, "setItem">, key: string, settings: Settings, visible: boolean) {
   if (!visible || !validSettings(settings)) throw new Error("Unconfirmed calibration");
   store.setItem(key, JSON.stringify({

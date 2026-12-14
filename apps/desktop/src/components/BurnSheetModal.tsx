@@ -1,3 +1,4 @@
+import { effectiveWriteSpeed, writeSpeedOptions, type PrintQueueControls } from "../lib/printQueue";
 import { profileKey, type DriveProfile } from "../lib/driveProfiles";
 import { driveReadiness } from "../lib/driveReadiness";
 import { useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
@@ -48,7 +49,10 @@ import {
   IconWarning,
 } from "./Icons";
 
+export { writeSpeedOptions };
+
 interface BurnSheetModalProps {
+  printQueue: Pick<PrintQueueControls, "canAdd" | "addHint" | "add">;
   parallax?: ParallaxReport;
   open: boolean;
   title: string;
@@ -126,26 +130,6 @@ function speedLabel(speed: BurnSpeed, maxX?: number | null): string {
   if (speed === "x6") return "6×";
   if (speed === "x8") return "8×";
   return maxX ? `Max (${maxX}×)` : "Max";
-}
-
-export function writeSpeedOptions(maxX?: number | null, current?: BurnSpeed, advertised?: readonly BurnSpeed[]): BurnSpeed[] {
-  const fixed: Array<[BurnSpeed, number]> = [
-    ["x2", 2],
-    ["x4", 4],
-    ["x6", 6],
-  ];
-  // 8× is a Settings-only DVD-R default: list it while it is the chosen speed so the
-  // highlighted segment always matches the speed the burn really uses.
-  if (current === "x8") fixed.push(["x8", 8]);
-  const filtered = fixed.filter(([sp, mult]) =>
-    (!maxX || mult <= maxX) && (advertised === undefined || (advertised.length === 0 ? sp === "x2" : advertised.includes(sp)))
-  ).map(([sp]) => sp);
-  if (advertised && filtered.some(speed => Number(speed.slice(1)) === maxX)) return filtered;
-  return [...filtered, "max"];
-}
-
-function effectiveWriteSpeed(speed: BurnSpeed, options: BurnSpeed[]): BurnSpeed {
-  return options.includes(speed) ? speed : options[0] ?? "x2";
 }
 
 // Wheel / trackpad orbit scales from macOS LaserOrbitMTKView.scrollWheel, converted to degrees.
@@ -377,6 +361,7 @@ function BurnDiscVisualizer({
 }
 
 export function BurnSheetModal({
+  printQueue,
   parallax,
   open,
   title,
@@ -1445,7 +1430,7 @@ export function BurnSheetModal({
               </button>
               <div style={{ flex: 1 }} />
               <button type="button" className="btn btn-primary" onClick={onClose}>
-                Continue in Background
+                Show Queue
               </button>
             </>
           ) : isCompleted ? (
@@ -1515,6 +1500,17 @@ export function BurnSheetModal({
               <div className="burn-mac-footer-right">
                 <button type="button" className="btn" onClick={onClose}>
                   Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!printQueue.canAdd || !isoPlan || emptyDvd}
+                  title={printQueue.addHint}
+                  onClick={() => {
+                    if (printQueue.add(effectiveSpeed, profile)) onClose();
+                  }}
+                >
+                  Add to Queue
                 </button>
                 <button
                   type="button"

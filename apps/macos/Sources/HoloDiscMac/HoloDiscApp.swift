@@ -36,6 +36,7 @@ public struct HoloDiscApp: App {
         // from Finder must not put a second window onto the same model.
         Window("HoloDisc", id: "studio") {
             ContentView(model: model)
+                .modifier(UpdateMonitor(model: model))
                 .frame(minWidth: 960, minHeight: 620)
                 .onAppear { appearance.applyCurrentAppearance() }
         }
@@ -43,6 +44,10 @@ public struct HoloDiscApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(after: .appInfo) {
+                if AppUpdater.shared.enabled {
+                    Button("Check for Updates…") { AppUpdater.shared.check(model: model, menu: true) }
+                        .disabled(model.updatesPaused || AppUpdater.shared.working)
+                }
                 if installer.isOutsideApplications {
                     Divider()
                     Button("Install to Applications…") {
@@ -304,6 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            StudioModel.shared.discardPrintQueue()
             BurnLiveActivityController.shared.clearSession()
             if !allowUnsavedTermination { _ = StudioModel.shared.saveNowSync() }
         }
@@ -353,6 +359,10 @@ struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var showQueue: Bool {
+        (model.hasBurnSession || !model.printQueue.isEmpty) && !model.showBurnSheet
+    }
+
     var body: some View {
         Group {
             if model.showHome {
@@ -368,14 +378,14 @@ struct ContentView: View {
         }
         .tint(Theme.accent)
         .overlay(alignment: .topTrailing) {
-            if model.hasBurnSession && !model.showBurnSheet {
+            if showQueue {
                 BurnQueueDrawer(model: model)
                     .padding(.trailing, (!model.showHome && model.showInspector) ? 326 : 18)
                     .padding(.top, 14)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0.04), value: model.hasBurnSession && !model.showBurnSheet)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0.04), value: showQueue)
         .sheet(isPresented: $model.showBurnSheet) { BurnSheetView(model: model) }
         .sheet(isPresented: $model.showMeshySheet) { MeshySheet(model: model) }
         .sheet(isPresented: $model.showDepthSheet) { DepthHologramSheet(model: model) }

@@ -356,6 +356,8 @@ struct ConnectionsSettingsView: View {
             Text("About HoloDisc")
         }
 
+        UpdateSettings(model: model)
+
         Section {
             LabeledContent("Hardware Guide") {
                 Link("holodisc.app/#hardware", destination: HoloDiscLinks.hardwareGuide)

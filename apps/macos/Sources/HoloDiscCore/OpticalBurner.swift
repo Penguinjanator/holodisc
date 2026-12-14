@@ -160,6 +160,7 @@ public enum BurnError: Error, LocalizedError, Equatable {
     case notReady(String)
     case wrongProfile(String)
     case notBlank
+    case noMedium
     case spareAreasFormatted
     case trackNotAtZero(UInt32)
     /// Track 1 has no valid next writable address, or it is not LBA 0.
@@ -180,6 +181,7 @@ public enum BurnError: Error, LocalizedError, Equatable {
         case .notReady(let s): "Drive not ready: \(s)"
         case .wrongProfile(let p): "Insert a blank BD-R (SRM), DVD-R / DVD+R, or CD-R / CD-RW. Found: \(p)."
         case .notBlank: "The disc is not blank."
+        case .noMedium: "Medium not present"
         case .spareAreasFormatted: "The BD-R is formatted with spare areas; defect management would tear the hologram."
         case .trackNotAtZero(let lba): "Track 1 starts at LBA \(lba), not 0."
         case .notWritableFromStart(let valid, let nwa):
@@ -1162,6 +1164,7 @@ struct BurnSession {
              timeout: UInt32 = shortTimeout, retries: Int = 40, cancellable: Bool = false) throws -> SCSIResult {
         let r = try attempt(cdb, direction: direction, buffer: buffer, timeout: timeout, retries: retries,
                             cancellable: cancellable)
+        if !r.ok, cdb == MMCCDB.testUnitReady(), r.sense?.asc == 0x3A { throw BurnError.noMedium }
         guard r.ok else { throw BurnError.command(name, Self.describe(r)) }
         return r
     }

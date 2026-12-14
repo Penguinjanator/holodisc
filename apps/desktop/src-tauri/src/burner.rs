@@ -143,6 +143,9 @@ pub enum BurnStage {
 #[serde(rename_all = "camelCase")]
 pub struct BurnProgress {
     pub stage: BurnStage,
+    /// True only when the drive acknowledged ejection after a successful burn.
+    #[serde(default)]
+    pub ejected: bool,
     /// Full-image staging runs before the drive is opened. Written counts stay zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation_percent: Option<u8>,
@@ -790,6 +793,7 @@ impl<'a> BurnSession<'a> {
         let started = Instant::now();
 
         let requested = std::cell::Cell::new(None);
+        let ejected = std::cell::Cell::new(false);
         let rates = std::cell::Cell::<Option<(u32, u32)>>::new(None);
         let writing_since = std::cell::Cell::<Option<Instant>>::new(None);
         let emit = |stage: BurnStage,
@@ -809,6 +813,7 @@ impl<'a> BurnSession<'a> {
             let radius_mm = estimate_radius_mm(clusters_written, format);
             let p = BurnProgress {
                 stage,
+                ejected: ejected.get(),
                 preparation_percent: None,
                 clusters_written,
                 total_clusters,
@@ -1345,6 +1350,8 @@ impl<'a> BurnSession<'a> {
             );
             if let Err(e) = self.eject() {
                 completion_message = format!("Burn completed successfully, but the disc did not eject: {e}");
+            } else {
+                ejected.set(true);
             }
         }
 
@@ -1873,6 +1880,7 @@ mod tests {
             ]
         );
         assert_eq!(final_p.clusters_written, 64);
+        assert!(!final_p.ejected);
         assert!(!final_p.used_write10_fallback);
         assert!(transport.finalized);
         assert_eq!(transport.bytes_written, (64 * PAYLOAD_BYTES_PER_CLUSTER) as u64);
@@ -1928,6 +1936,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(final_p.stage, BurnStage::Completed);
+            assert!(final_p.ejected);
             assert!(transport.finalized);
             assert!(transport.ejected);
             assert_eq!(
@@ -2592,6 +2601,7 @@ mod tests {
             .unwrap();
         assert_eq!(done.stage, BurnStage::Completed);
         assert!(done.message.contains("did not eject"), "{}", done.message);
+        assert!(!done.ejected);
         assert!(transport.finalized);
         assert!(!transport.ejected);
     }

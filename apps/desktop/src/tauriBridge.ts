@@ -72,6 +72,8 @@ export interface DiscProbe {
 export type BurnSpeed = "x2" | "x4" | "x6" | "x8" | "max";
 
 export interface BurnProgress {
+  /** The drive acknowledged ejection. A successful write alone is insufficient. */
+  ejected?: boolean;
   /** Captured at submission, before the user can change the selected drive. */
   isVirtual?: boolean;
   preparationPercent?: number;
@@ -192,6 +194,36 @@ async function tauriInvoke<T>(
     : invoke<T>(cmd, args as Record<string, unknown> | undefined);
 }
 
+export type PackageFormat = "msi" | "exe" | "deb" | "rpm" | "appimage";
+export type UpdateInstallation = { version: string; package: PackageFormat | null };
+export type AvailableUpdate = { version: string; package: PackageFormat; fileName: string; size: number };
+export type SavedUpdate = { fileName: string; path: string };
+
+// Only the native process can select a release, its download URL or its destination.
+export const updateBridge = {
+  installation: () => tauriInvoke<UpdateInstallation>("update_installation"),
+  check: () => tauriInvoke<AvailableUpdate | null>("check_for_update"),
+  async download(version: string, progress: (percent: number) => void) {
+    const { listen } = await import("@tauri-apps/api/event");
+    const off = await listen<number>("update-progress", ({ payload }) => progress(payload));
+    try {
+      return await tauriInvoke<SavedUpdate>("download_update", { version });
+    } finally {
+      off();
+    }
+  },
+  async open(stillAllowed: () => boolean, revealOnly: boolean) {
+    // Signature verification can take several seconds. Authorize the handoff
+    // against current Studio state, not the state at the initial click.
+    const { Channel } = await import("@tauri-apps/api/core");
+    const approval = new Channel<string>(token => {
+      void tauriInvoke<void>("resolve_update_open", { token, allowed: stillAllowed() })
+        .catch(() => { /* The native request times out closed. */ });
+    });
+    await tauriInvoke<void>("open_downloaded_update", { approval, revealOnly });
+  },
+};
+
 export async function getHostPlatform(): Promise<HostPlatformInfo> {
   if (!isTauriRuntime()) {
     const detected = detectInitialPlatform();
@@ -214,6 +246,15 @@ export async function getHostPlatform(): Promise<HostPlatformInfo> {
     };
   }
   return tauriInvoke<HostPlatformInfo>("get_host_platform");
+}
+
+// A sheet refresh can arrive while Auto is reading a slow disc. Serialize
+// read-only commands without delaying cancellation or retrying any write.
+let pendingDriveRead = Promise.resolve();
+function driveRead<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const next = pendingDriveRead.then(() => tauriInvoke<T>(cmd, args));
+  pendingDriveRead = next.then(() => {}, () => {});
+  return next;
 }
 
 export async function listDrives(): Promise<OpticalDrive[]> {
@@ -248,7 +289,7 @@ export async function listDrives(): Promise<OpticalDrive[]> {
       },
     ];
   }
-  return tauriInvoke<OpticalDrive[]>("list_drives");
+  return driveRead<OpticalDrive[]>("list_drives");
 }
 
 export async function probeDrive(driveId: string): Promise<DiscProbe> {
@@ -277,7 +318,7 @@ export async function probeDrive(driveId: string): Promise<DiscProbe> {
       warning: null,
     };
   }
-  return tauriInvoke<DiscProbe>("probe_drive", { driveId });
+  return driveRead<DiscProbe>("probe_drive", { driveId });
 }
 
 export async function ejectDrive(driveId: string): Promise<void> {
@@ -468,6 +509,17 @@ export interface MixtapeDiskFile {
   path: string;
   isoName: string;
   sizeBytes: number;
+}
+
+export async function snapshotQueueFiles(files: MixtapeDiskFile[]): Promise<{
+  token: string;
+  files: MixtapeDiskFile[];
+}> {
+  return tauriInvoke("snapshot_queue_files", { files });
+}
+
+export async function releaseQueueFiles(token: string): Promise<void> {
+  await tauriInvoke<void>("release_queue_files", { token });
 }
 
 export interface HologramStreamSpec {

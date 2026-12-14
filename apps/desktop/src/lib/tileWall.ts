@@ -113,7 +113,26 @@ export function completedTileUpdate(
   };
   return {
     written,
-    apply: (current: StudioDocument) => current === submitted ? written : current,
+    apply(current: StudioDocument): StudioDocument {
+      if (current === submitted) return written;
+      const selected = current.tileGrid;
+      if (!selected || selected.tileStatus[label] !== grid.tileStatus[label]) return current;
+      // Selecting another tile changes only the grid. Document history keeps the
+      // immutable artwork references, including the layers, until an edit or open.
+      const keys = new Set([...Object.keys(submitted), ...Object.keys(current)] as (keyof StudioDocument)[]);
+      for (const key of keys) {
+        if (key !== "tileGrid" && current[key] !== submitted[key]) return current;
+      }
+      for (const key of Object.keys(grid) as (keyof TileGridConfig)[]) {
+        if (key !== "tileStatus" && key !== "activeCol" && key !== "activeRow" && grid[key] !== selected[key]) {
+          return current;
+        }
+      }
+      return {
+        ...current,
+        tileGrid: { ...selected, tileStatus: { ...selected.tileStatus, [label]: "burned" } },
+      };
+    },
   };
 }
 

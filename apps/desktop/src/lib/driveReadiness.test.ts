@@ -49,6 +49,7 @@ describe("Drive readiness", () => {
 
 function sheet(probe: Partial<DiscProbe> | null, error?: string, os = "linux", drive = physical) {
   const props = {
+    printQueue: { canAdd: true, add: () => true },
     open: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D", span: "full",
     field: { rMinMm: 24, rMaxMm: 58 }, isoPlan: { totalBytes: 65536, coveredRadiusMm: [24, 58] },
     isTauri: true, hostPlatform: { os }, drives: [drive], selectedDriveId: drive.id,
@@ -62,6 +63,8 @@ const disabled = /<button[^>]*btn-pill-cta[^>]*disabled/;
 test.each(["windows", "linux"])("%s shows the true reason and blocks a physical write", (os) => {
   const pending = sheet(null, undefined, os);
   expect(pending).toContain("Checking the drive");
+  expect(pending).toMatch(/<button[^>]*class="btn"[^>]*>Add to Queue<\/button>/);
+  expect(pending).not.toMatch(/<button[^>]*disabled[^>]*>Add to Queue/);
   expect(pending).toMatch(disabled);
   const denied = sheet(null, "Permission denied opening /dev/sr2", os);
   expect(denied).toContain("Permission denied opening /dev/sr2");

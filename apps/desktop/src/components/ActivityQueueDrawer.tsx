@@ -1,4 +1,5 @@
 import { burnPhase, formatBurnEta, formatDriveRates } from "../lib/burnRates";
+import type { PrintQueueControls } from "../lib/printQueue";
 import { useEffect, useState } from "react";
 import type { BurnProgress, OpticalDrive } from "../tauriBridge";
 import {
@@ -27,6 +28,7 @@ export interface StudioQueueJob {
 }
 
 interface ActivityQueueDrawerProps {
+  printQueue: PrintQueueControls;
   burnVisible: boolean;
   burnProjectTitle: string;
   burnProgress: BurnProgress | null;
@@ -51,6 +53,7 @@ export function formatElapsedClock(secs: number): string {
 }
 
 export function ActivityQueueDrawer({
+  printQueue,
   burnVisible,
   burnProjectTitle,
   burnProgress,
@@ -77,6 +80,11 @@ export function ActivityQueueDrawer({
     hasBurnSession &&
     (burnBusyMessage !== null ||
       (burnProgress !== null && !["completed", "cancelled", "failed"].includes(burnProgress.stage)));
+  const waiting = printQueue.jobs.filter(job => job.id !== printQueue.activeId);
+  const next = waiting[0];
+  const showNext = !!next && !burnActive;
+  const countdown = printQueue.countdown;
+  const queuedCount = `${waiting.length} queued`;
 
   const activeJobsCount = jobs.filter((j) => j.status === "queued" || j.status === "running").length;
   const finishedJobsCount = jobs.filter(
@@ -89,14 +97,15 @@ export function ActivityQueueDrawer({
     return () => window.clearInterval(id);
   }, [burnActive, activeJobsCount]);
 
-  if (!hasBurnSession && jobs.length === 0) return null;
+  if (!hasBurnSession && !next && jobs.length === 0) return null;
 
   const isVirtual = burnProgress?.isVirtual ?? burnDrive?.isVirtual ?? false;
   const { preparing, percent: burnPct } = burnPhase(burnProgress);
   const primaryJob = jobs.find((j) => j.status === "running") ?? jobs.find((j) => j.status === "queued") ?? jobs[0];
 
-  const headerPct = hasBurnSession ? burnPct : (primaryJob?.progress ?? 0);
-  const headerIsActive = burnActive || activeJobsCount > 0;
+  const headerPct = showNext ? (countdown === null ? 0 : countdown * 10)
+    : hasBurnSession ? burnPct : (primaryJob?.progress ?? 0);
+  const headerIsActive = burnActive || activeJobsCount > 0 || showNext;
   const headerCompleted =
     !headerIsActive &&
     ((hasBurnSession && burnCompleted) || (!hasBurnSession && primaryJob?.status === "done"));
@@ -115,10 +124,14 @@ export function ActivityQueueDrawer({
 
   const eta = formatBurnEta(burnProgress);
   const rates = !isVirtual && formatDriveRates(burnProgress);
-  const totalQueuedOther = (hasBurnSession ? jobs.length : Math.max(0, jobs.length - 1));
-  const headerTitle = hasBurnSession ? burnTitle : (primaryJob?.title ?? "Activity Queue");
+  const totalQueuedOther = waiting.length + (hasBurnSession ? jobs.length : Math.max(0, jobs.length - 1));
+  const headerTitle = showNext ? next.title : hasBurnSession ? burnTitle : (primaryJob?.title ?? "Activity Queue");
   const headerSubtitle = (() => {
     void tick;
+    if (showNext) {
+      if (countdown !== null) return `Prints in ${countdown} s · ${queuedCount}`;
+      return [queuedCount, printQueue.auto ? "Auto on" : "Auto off", printQueue.status].filter(Boolean).join(" · ");
+    }
     if (hasBurnSession) {
       if (burnCompleted && burnProgress) return formatElapsedClock(burnProgress.elapsedSecs);
       if (burnBusyMessage) return burnBusyMessage;
@@ -154,10 +167,11 @@ export function ActivityQueueDrawer({
           type="button"
           className="queue-header-main"
           onClick={() => {
-            if (hasBurnSession) onOpenBurnVisualizer();
+            if (hasBurnSession && !showNext) onOpenBurnVisualizer();
             else setExpanded((v) => !v);
           }}
-          title={hasBurnSession ? "Open Burn Visualizer" : "Toggle Activity Queue"}
+          title={hasBurnSession && !showNext ? "Open Burn Visualizer" : headerSubtitle}
+          aria-expanded={hasBurnSession && !showNext ? undefined : expanded}
         >
           <span className="queue-ring-gauge" aria-hidden="true">
             <svg width="26" height="26" viewBox="0 0 26 26">
@@ -200,14 +214,21 @@ export function ActivityQueueDrawer({
 
           <span className="queue-header-copy">
             <span className="queue-header-title">{headerTitle}</span>
-            <span className="queue-header-sub">{headerSubtitle}</span>
+            <span className="queue-header-sub" role={showNext ? "status" : undefined}>{headerSubtitle}</span>
           </span>
         </button>
 
+        {countdown !== null && (
+          <button type="button" className="btn btn-compact queue-cancel-countdown"
+            title="Cancel countdown and turn off Auto" onClick={printQueue.cancelCountdown}>
+            Cancel
+          </button>
+        )}
         <button
           type="button"
           className="queue-icon-btn"
           onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
           aria-label={expanded ? "Collapse queue" : "Expand queue"}
           title={expanded ? "Collapse queue" : "Expand queue"}
         >
@@ -233,6 +254,56 @@ export function ActivityQueueDrawer({
       {/* Expanded Queue Drawer Body */}
       {expanded && (
         <div className="queue-drawer-body">
+          {(next || hasBurnSession) && (
+            <div className="print-queue-panel">
+              {next && (
+                <>
+                  <div className="queue-row-top">
+                    <label className="print-queue-toggle"
+                      title={printQueue.autoHint ?? "Print the next design 10 seconds after a compatible blank disc is detected."}>
+                      <input type="checkbox" role="switch" checked={printQueue.auto}
+                        disabled={!printQueue.auto && !printQueue.canAuto}
+                        onChange={event => printQueue.setAuto(event.target.checked)} />
+                      Auto
+                    </label>
+                    <span className="print-queue-status" title={printQueue.status}>
+                      {burnActive ? queuedCount : printQueue.status || (next.isVirtual ? "Virtual drive" : "")}
+                    </span>
+                  </div>
+                  <ol className="print-queue-list" aria-label="Queued designs">
+                    {waiting.map(job => (
+                      <li key={job.id} className="queue-job-top">
+                        <div className="queue-header-copy">
+                          <span className="queue-header-title" title={job.title}>{job.title}</span>
+                          <span className="queue-header-sub" title={job.driveName}>
+                            {{ bdr: "BD-R", dvdr: "DVD±R", cdr700: "CD-R/RW" }[job.format]}
+                            {" · "}{job.speed === "max" ? "Max" : job.speed.slice(1) + "×"} · {job.driveName}
+                          </span>
+                        </div>
+                        <button type="button" className="queue-icon-btn"
+                          aria-label={`Remove ${job.title} from queue`} title="Remove from queue"
+                          onClick={() => printQueue.remove(job.id)}>
+                          <IconClose size={11} />
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                </>
+              )}
+              <div className="queue-actions-row">
+                <button type="button" className="btn btn-compact" disabled={!printQueue.canAdd}
+                  title={printQueue.addHint} onClick={() => printQueue.add()}>
+                  Add Current Design
+                </button>
+                {showNext && countdown === null && !printQueue.auto && (
+                  <button type="button" className="btn btn-compact btn-primary" disabled={!printQueue.canPrint}
+                    onClick={printQueue.printNext}>
+                    {next.isVirtual ? "Dry Run Next" : "Print Next"}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {hasBurnSession && (
             <div className="queue-burn-card">
               <div className="queue-row-top">
@@ -279,7 +350,7 @@ export function ActivityQueueDrawer({
                   >
                     Stop
                   </button>
-                ) : burnCompleted && !isVirtual ? (
+                ) : burnCompleted && !isVirtual && !burnProgress?.ejected && countdown === null ? (
                   <button type="button" className="btn btn-compact" onClick={onEjectDrive}>
                     <IconEject size={12} />
                     <span>Eject</span>

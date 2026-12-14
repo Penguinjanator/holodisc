@@ -237,6 +237,202 @@ final class StudioModel {
     /// Project snapshot the current full-resolution `field` was computed from.
     private var fullFieldSnapshot: DiscProject?
 
+    // MARK: Session print queue
+
+    private var queue = PrintQueue()
+    @ObservationIgnored private nonisolated(unsafe) var printCheck: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var filePreparation: Task<Void, Never>?
+    private(set) var isCheckingPrint = false
+    var printQueueVisible = false {
+        didSet {
+            guard oldValue != printQueueVisible else { return }
+            if !printQueueVisible { invalidatePrintCheck() }
+            else { pollQueue() }
+        }
+    }
+
+    var printQueue: [PrintQueueItem] { queue.items }
+    var printCountdown: Int? { queue.seconds }
+    var canEnqueuePrint: Bool { queue.canAppend }
+    var canAutoPrint: Bool {
+        monitoringConnectedDrive && printQueue.first?.matches(selectedDrive) == true
+    }
+    var autoPrint: Bool {
+        get { queue.automatic }
+        set {
+            invalidatePrintCheck()
+            queue.setAutomatic(newValue && canAutoPrint)
+            if queue.automatic { pollQueue() }
+        }
+    }
+
+    var canStartNextPrint: Bool {
+        guard !isBurnActive, !isEjecting, !isCheckingPrint, printCountdown == nil,
+              !isProbingDrive, let head = printQueue.first, head.prepared else { return false }
+        if head.drive.isVirtual { return selectedDrive.isVirtual }
+        guard monitoringConnectedDrive, head.matches(selectedDrive), let driveProbe else { return false }
+        return head.accepts(driveProbe)
+    }
+
+    var printQueueStatus: String {
+        guard let head = printQueue.first else { return "Queue empty" }
+        guard head.prepared else { return "Preparing files" }
+        if isCheckingPrint { return "Checking disc" }
+        if head.drive.isVirtual { return selectedDrive.isVirtual ? "Ready" : "Select the queued drive" }
+        guard monitoringConnectedDrive, head.matches(selectedDrive) else { return "Select the queued drive" }
+        guard let driveProbe, head.compatible(driveProbe) else {
+            return "Insert a blank disc"
+        }
+        guard head.accepts(driveProbe) else { return "Check write speed" }
+        if autoPrint, queue.waitingForReplacement(selectedDrive, probe: driveProbe) { return "Insert another blank disc" }
+        return "Ready"
+    }
+
+    func enqueuePrint(useCalibration: Bool = true) {
+        guard canEnqueuePrint else { return }
+        #if HOLODISC_NIGHTLY
+        let key = "Nightly.DriveCalibration.v1"
+        #else
+        let key = "DriveCalibration.v1"
+        #endif
+        do {
+            let item = try PrintQueueItem(project: project, document: documentToken, drive: selectedDrive,
+                                          speed: burnSpeed, eject: autoEjectAfterBurn,
+                                          calibrationData: useCalibration ? (defaults?.data(forKey: key) ?? Data()) : nil)
+            queue.append(item)
+            prepareQueuedFiles()
+        } catch { fail(error) }
+    }
+
+    private func prepareQueuedFiles() {
+        guard filePreparation == nil, let pending = printQueue.first(where: { !$0.prepared }) else { return }
+        filePreparation = Task { [weak self] in
+            let worker = Task.detached(priority: .utility) { try pending.preparingFiles() }
+            let result = await withTaskCancellationHandler {
+                await worker.result
+            } onCancel: { worker.cancel() }
+            guard let self else { return }
+            self.filePreparation = nil
+            if self.printQueue.contains(where: { $0.id == pending.id }) {
+                switch result {
+                case .success(let item): self.queue.prepared(item)
+                case .failure(let error):
+                    self.autoPrint = false
+                    self.removePrint(pending.id)
+                    self.fail(error)
+                }
+            }
+            self.prepareQueuedFiles()
+        }
+    }
+
+    func discardPrintQueue() {
+        invalidatePrintCheck()
+        filePreparation?.cancel()
+        queue.active?.discardFilesAtTermination()
+        for item in printQueue { item.discardFilesAtTermination() }
+        queue = PrintQueue()
+    }
+
+    func removePrint(_ id: UUID) {
+        if printQueue.first?.id == id { invalidatePrintCheck() }
+        if printQueue.first(where: { !$0.prepared })?.id == id { filePreparation?.cancel() }
+        queue.remove(id)
+    }
+
+    func cancelPrintCountdown() {
+        queue.cancel()
+        invalidatePrintCheck()
+    }
+
+    private func invalidatePrintCheck() {
+        printCheck?.cancel()
+        printCheck = nil
+        queue.resetCountdown()
+        isCheckingPrint = false
+    }
+
+    private var canObservePrint: Bool {
+        printQueueVisible && !showBurnSheet && !isBurnActive && !isEjecting && !isCheckingPrint
+            && monitoringConnectedDrive && printQueue.first?.matches(selectedDrive) == true
+    }
+
+    private func pollQueue() {
+        // Even manual jobs need a fresh ready state after a tray change.
+        guard canObservePrint, !isProbingDrive else { return }
+        probeSelectedDrive(keepReadout: true)
+    }
+
+    private func observePrint(_ probe: DiscProbe) {
+        let allowCountdown = autoPrint && canObservePrint
+        let previous = queue.countdownID
+        queue.observe(selectedDrive, probe: probe, allowCountdown: allowCountdown)
+        guard allowCountdown, let head = printQueue.first else { return }
+        guard let countdownID = queue.countdownID else { invalidatePrintCheck(); return }
+        if previous == countdownID, printCheck != nil { return }
+        printCheck?.cancel()
+        printCheck = Task { [weak self] in
+            while !Task.isCancelled {
+                let start = ContinuousClock.now
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                guard self.canObservePrint, self.autoPrint, self.printQueue.first?.id == head.id else {
+                    self.invalidatePrintCheck()
+                    return
+                }
+                if self.queue.tick(countdownID, elapsed: start.duration(to: .now)) {
+                    self.checkNextPrint(auto: true)
+                    return
+                }
+                if self.printCountdown == nil { self.invalidatePrintCheck(); return }
+            }
+        }
+    }
+
+    func startNextPrint() {
+        guard canStartNextPrint else { return }
+        checkNextPrint(auto: false)
+    }
+
+    private func checkNextPrint(auto: Bool) {
+        guard let head = printQueue.first, !isCheckingPrint else { return }
+        let selected = selectedDrive
+        let target = head.drive.isVirtual ? head.drive : selected
+        let expected = driveProbe?.selection
+        let burner = burner
+        probeTask?.cancel()
+        isProbingDrive = false
+        isCheckingPrint = true
+        printCheck = Task { [weak self] in
+            let start = ContinuousClock.now
+            let result: Result<DiscProbe, Error>
+            do { result = .success(try await burner.probe(target)) }
+            catch { result = .failure(error) }
+            let attached = await Task.detached(priority: .utility) {
+                target.isVirtual || Self.discoverDrives().contains(target)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            defer { self.invalidatePrintCheck() }
+            guard attached, selected == self.selectedDrive, !self.isBurnActive, !self.isEjecting,
+                  !self.isProbingDrive, !auto || (self.printQueueVisible && !self.showBurnSheet
+                    && start.duration(to: .now) < .seconds(2)) else { return }
+            switch result {
+            case .failure(let error):
+                if auto { self.queue.cancel() }
+                self.recordProbeFailure(error, drive: target)
+            case .success(let probe):
+                if !target.isVirtual {
+                    self.driveProbe = probe
+                    self.driveProbeError = nil
+                    guard auto || probe.selection == expected else { return }
+                }
+                guard let job = self.queue.reserve(head.id, drive: target, probe: probe, auto: auto) else { return }
+                self.startBurn(overrideProject: job.project(for: probe), expectedDrive: selected, queued: job)
+                if !self.isBurnActive { self.queue.finish(completed: false) }
+            }
+        }
+    }
+
     // MARK: Optical drives (shared by toolbar, Disc menu and Burn sheet)
 
     var drives: [OpticalDrive] = [.virtualDryRun]
@@ -267,6 +463,7 @@ final class StudioModel {
     private(set) var burnCancelling = false
     private(set) var burnPreparing = false
     private(set) var burnedDrive: OpticalDrive?
+    private(set) var burnedSpeed: BurnSpeed?
     private(set) var burnedMap: DiscRadialMap?
     private(set) var burnedViewingInstruction: String?
     private(set) var burnProjectTitle: String = ""
@@ -361,7 +558,9 @@ final class StudioModel {
         didSet { scheduleStatusAutoClear() }
     }
     var errorMessage: String?
-    var showBurnSheet = false
+    var showBurnSheet = false {
+        didSet { if showBurnSheet { invalidatePrintCheck() } }
+    }
     var showMeshySheet = false
     var showDepthSheet = false
     var showZoetropeSheet = false
@@ -435,6 +634,8 @@ final class StudioModel {
 
     deinit {
         driveMonitor?.cancel()
+        printCheck?.cancel()
+        filePreparation?.cancel()
         autosaveTask?.cancel()
         previewPumpTask?.cancel()
         draftFieldPumpTask?.cancel()
@@ -2576,7 +2777,7 @@ final class StudioModel {
     }
 
     /// Poll attached drives every 3 s (cheap IORegistry walk, never during a
-    /// burn or eject). Probing only happens when the attached set changes.
+    /// burn or eject). Also poll media while a pending queue is visible.
     private func startDriveMonitor() {
         driveMonitor?.cancel()
         driveMonitor = Task { [weak self] in
@@ -2602,13 +2803,18 @@ final class StudioModel {
         let previous = selectedDrive
         selectedDrive = .selection(in: found, previous: hasDriveSelection ? previous : nil, format: project.discFormat)
         hasDriveSelection = true
+        if autoPrint, !canAutoPrint { autoPrint = false }
         if forceProbe || selectedDrive != previous || (changed && !selectedDrive.isVirtual) {
+            invalidatePrintCheck()
             probeSelectedDrive()
+        } else {
+            pollQueue()
         }
     }
 
     func refreshDrives(probe: Bool = false) {
         guard !isBurnActive, !isEjecting else { return }
+        invalidatePrintCheck()
         driveScan += 1
         let scan = driveScan
         if probe {
@@ -2626,19 +2832,22 @@ final class StudioModel {
 
     func selectDrive(_ drive: OpticalDrive) {
         guard !isBurnActive, !isEjecting else { return }
+        invalidatePrintCheck()
         driveScan += 1
         hasDriveSelection = true
         selectedDrive = drive.isVirtual ? .virtualDrive(for: project.discFormat) : drive
+        if autoPrint, !canAutoPrint { autoPrint = false }
         probeSelectedDrive()
     }
 
     // MARK: Background-Capable Burn Orchestration
 
-    func startBurn(overrideProject: DiscProject? = nil, expectedDrive: OpticalDrive? = nil, calibrationRing: Bool = false) {
+    func startBurn(overrideProject: DiscProject? = nil, expectedDrive: OpticalDrive? = nil,
+                   calibrationRing: Bool = false, queued: PrintQueueItem? = nil) {
         guard !isBurnActive, !isEjecting, expectedDrive == nil || expectedDrive == selectedDrive else { return }
-        let speed = burnSpeed
-        let document = documentToken
-        let original = project
+        let speed = queued?.speed ?? burnSpeed
+        let document = queued?.document ?? documentToken
+        let original = queued?.original ?? project
         let snapshot = overrideProject ?? project
         let drive = selectedDrive.isVirtual ? OpticalDrive.virtualDrive(for: snapshot.discFormat) : selectedDrive
         if !drive.isVirtual {
@@ -2648,6 +2857,9 @@ final class StudioModel {
                 return
             }
         }
+        invalidatePrintCheck()
+        queue.used(drive, probe: driveProbe)
+        burnedSpeed = speed
         let selectedDisc = drive.isVirtual ? nil : driveProbe?.selection
         let key = DriveCalibrationKey(probe: driveProbe, isVirtual: drive.isVirtual, speed: speed)
         let candidate = key.flatMap { DriveCalibration(key: $0, project: snapshot) }
@@ -2663,7 +2875,7 @@ final class StudioModel {
         burnProjectTitle = snapshot.title.isEmpty ? "Untitled Disc" : snapshot.title
         burnedDiscFormat = snapshot.discFormat
         burnedRenderStyle = snapshot.renderStyle
-        burnField = calibrationRing ? .blank() : field
+        burnField = calibrationRing || queued != nil ? .blank() : field
         burnFieldVersion &+= 1
         let plannedMap = snapshot.radialMap(
             activeOuterRadiusMm: overrideProject == nil && snapshot.trimUnusedOuterMargin
@@ -2716,7 +2928,7 @@ final class StudioModel {
                 simulated = drive.isVirtual && writer.plan.totalClusters <= 4096
                     ? Double(targetKBs) / 1000 * 4 : nil
             }
-            await self.runBurn(.writer(writer), drive: drive, speed: speed, simulated: simulated, cancellation: cancellation)
+            await self.runBurn(.writer(writer), drive: drive, speed: speed, simulated: simulated, cancellation: cancellation, eject: queued?.eject)
             if self.isBurnCompleted, !calibrationRing, document == self.documentToken,
                snapshot.tileGrid == original.tileGrid,
                let label = TileWall.completedLabel(original: original, current: self.project, drive: drive) {
@@ -2727,7 +2939,7 @@ final class StudioModel {
     }
 
     func startDriveTest(_ image: DriveTestImage) {
-        guard !isBurnActive, image.driveID == selectedDrive.id,
+        guard !isBurnActive, !isEjecting, !isProbingDrive, image.driveID == selectedDrive.id,
               image.key == DriveCalibrationKey(probe: driveProbe, isVirtual: selectedDrive.isVirtual, speed: burnSpeed)
         else {
             fail(BurnError.notReady("Drive or media changed. Check the calibration before burning."))
@@ -2736,6 +2948,9 @@ final class StudioModel {
         do { try image.validate() } catch { fail(error); return }
         let drive = selectedDrive
         let speed = burnSpeed
+        invalidatePrintCheck()
+        queue.used(drive, probe: driveProbe)
+        burnedSpeed = speed
         burnedDriveTest = image
         burnedCalibration = nil
         burnedTileDocument = nil
@@ -2769,16 +2984,20 @@ final class StudioModel {
     }
 
     private func finishBurnJob() {
+        // Preparation can return before the writer emits its first event.
+        // Only a completed terminal event consumes the reserved copy.
+        queue.finish(completed: isBurnCompleted)
         isBurning = false
         burnTask = nil
         burnCancellation = nil
         burnPreparing = false
         burnCancelling = false
+        if !isBurnCompleted { autoPrint = false }
         if burnProgress == nil { clearBurnSession() }
     }
 
     private func runBurn(_ source: BurnSource, drive: OpticalDrive, speed: BurnSpeed,
-                         simulated: Double?, cancellation: OpticalBurner.Cancellation) async {
+                         simulated: Double?, cancellation: OpticalBurner.Cancellation, eject: Bool? = nil) async {
         let speedText = speed.label
         let stream = await self.burner.burn(source, drive: drive, speed: speed, simulatedMBs: simulated,
                                            cancellation: cancellation)
@@ -2798,10 +3017,11 @@ final class StudioModel {
         if self.burnProgress?.stage == .completed {
             HapticManager.shared.confirmation()
             if !drive.isVirtual {
-                if self.autoEjectAfterBurn {
+                if eject ?? self.autoEjectAfterBurn {
                     do {
                         try await self.burner.eject(drive)
                         didAutoEject = true
+                        self.queue.ejected(drive)
                         self.driveProbe = nil
                         self.driveProbeError = "Tray open · insert a blank disc"
                         self.status = "Burn completed and disc ejected from \(drive.displayName)"
@@ -2839,6 +3059,7 @@ final class StudioModel {
         burnPreparing = false
         burnCancelling = false
         burnedDrive = nil
+        burnedSpeed = nil
         burnedTileDocument = nil
         burnedCalibration = nil
         burnedDriveTest = nil
@@ -2883,11 +3104,11 @@ final class StudioModel {
         HapticManager.shared.alignment()
     }
 
-    func probeSelectedDrive(retryAttempt: Int = 0) {
-        guard !isBurning else { return }
+    func probeSelectedDrive(retryAttempt: Int = 0, keepReadout: Bool = false) {
+        guard !isBurning, !isCheckingPrint else { return }
         probeTask?.cancel()
         isProbingDrive = true
-        driveProbe = nil
+        if !keepReadout { driveProbe = nil }
         driveProbeError = nil
         let drive = selectedDrive
         let burner = burner
@@ -2903,7 +3124,9 @@ final class StudioModel {
                   self.selectedDrive.isVirtual == drive.isVirtual else { return }
             self.isProbingDrive = false
             switch result {
-            case .success(let probe): self.driveProbe = probe
+            case .success(let probe):
+                self.driveProbe = probe
+                self.observePrint(probe)
             case .failure(let error):
                 if error is CancellationError {
                     // The burner dropped this probe to hand the bus to a burn
@@ -2912,10 +3135,17 @@ final class StudioModel {
                         self.probeSelectedDrive(retryAttempt: retryAttempt + 1)
                     }
                 } else {
-                    self.driveProbeError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    self.recordProbeFailure(error, drive: drive)
                 }
             }
         }
+    }
+
+    private func recordProbeFailure(_ error: Error, drive: OpticalDrive) {
+        invalidatePrintCheck()
+        driveProbe = nil
+        if error as? BurnError == .noMedium { queue.ejected(drive) }
+        driveProbeError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
     }
 
     /// Eject exactly one drive: `drive` when a view names it, otherwise
@@ -2938,6 +3168,7 @@ final class StudioModel {
             probeTask?.cancel()
             isProbingDrive = false
         }
+        invalidatePrintCheck()
         isEjecting = true
         status = "Ejecting \(target.displayName)…"
         let burner = burner
@@ -2947,6 +3178,7 @@ final class StudioModel {
             do {
                 try await burner.eject(target)
                 ejected = true
+                queue.ejected(target)
                 if !selectedDrive.isVirtual, selectedDrive.id == target.id {
                     driveProbe = nil
                     driveProbeError = "Tray open · insert a blank disc"

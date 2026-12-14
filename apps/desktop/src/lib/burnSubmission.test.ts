@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { burnHologramStream, burnIsoFile, type HologramStreamSpec } from "../tauriBridge";
+import { burnHologramStream, burnIsoFile, listDrives, probeDrive, cancelBurn, type HologramStreamSpec } from "../tauriBridge";
 import type { BurnProgress, DiscProbe } from "../tauriBridge";
 
 const { invoke, listen, unlisten } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), unlisten: vi.fn() }));
@@ -86,4 +86,22 @@ test.each(["iso", "stream"])("%s passes the selected disc even without a calibra
   expect(invoke).toHaveBeenCalledWith(kind === "iso" ? "burn_iso_file" : "burn_hologram_stream",
     expect.objectContaining({ driveId: "E:", expectedDrive: undefined, selectedDisc }));
   expect(unlisten).toHaveBeenCalledTimes(1);
+});
+
+test("sheet refresh waits for a pending queue probe and cancellation does not", async () => {
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  let finish!: () => void;
+  const blocked = new Promise<void>(resolve => { finish = resolve; });
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "probe_drive") return blocked;
+    if (cmd === "list_drives") return [{ id: "E:" }];
+  });
+  const pending = probeDrive("E:");
+  const refresh = listDrives();
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  await cancelBurn();
+  expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["probe_drive", "cancel_burn"]);
+  finish();
+  await pending;
+  expect(await refresh).toEqual([{ id: "E:" }]);
 });

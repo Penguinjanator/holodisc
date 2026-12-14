@@ -17,6 +17,7 @@ test("the setup sheet and the disc plan use the same physical capacity and decim
   expect(estimateBurnSeconds(2_770_000 * 90, "dvdr", "x2", null)).toBe(90);
   expect(estimateBurnSeconds(75 * 2048 * 4 * 60, "cdr700", "x4", null)).toBe(60);
   const props = {
+    printQueue: { canAdd: true, add: () => true },
     field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr",
     renderStyle: "stereoParallax3D", drives: [{ id: "E:", isVirtual: false }], selectedDriveId: "E:",
     speed: "x2", isoPlan: { totalBytes: full, coveredRadiusMm: [24, 58] },
@@ -67,6 +68,7 @@ test("preparing the last byte is separate from writing the first cluster", () =>
   expect(burnPhase({ ...progress, clustersWritten: 3263 })).toEqual({ preparing: false, percent: 99 });
   expect(burnPhase({ ...progress, stage: "completed" })).toEqual({ preparing: false, percent: 100 });
   const props = {
+    printQueue: { canAdd: true, add: () => true },
     field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D",
     drives: [{ id: "E:", isVirtual: false }], selectedDriveId: "E:", speed: "x2",
     isoPlan: { totalBytes: progress.totalBytes, coveredRadiusMm: [24, 58] },
@@ -90,6 +92,7 @@ test("does not invent rates or an ETA when measurements are missing", () => {
 
 test("the active burn sheet replaces its fixed-speed estimate with live telemetry", () => {
   const props = {
+    printQueue: { canAdd: true, add: () => true },
     field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D",
     drives: [{ id: "E:", isVirtual: false }], selectedDriveId: "E:", speed: "x4",
     isoPlan: { totalBytes: progress.totalBytes, coveredRadiusMm: [24, 58] },
@@ -105,6 +108,7 @@ test("the active burn sheet replaces its fixed-speed estimate with live telemetr
 test("warns before burning the reported combinations without blacklisting other drives", () => {
   function sheet(product: string, mediaId: string, isVirtual = false) {
     const props = {
+      printQueue: { canAdd: true, add: () => true },
       field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D",
       drives: [{ id: "E:", isVirtual }], selectedDriveId: "E:", speed: "x2",
       isoPlan: { totalBytes: progress.totalBytes, coveredRadiusMm: [24, 58] },
@@ -125,6 +129,7 @@ test("warns before burning the reported combinations without blacklisting other 
 test("the drive test records only a completed test with the captured identity, even after ejection", () => {
   const render = (stage: BurnProgress["stage"], key: string | null, tag = "cmcmagBA5") => {
     const props = {
+      printQueue: { canAdd: true, add: () => true },
       field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D",
       drives: [], selectedDriveId: "", probe: null, speed: "x2", busyMessage: null,
       burnProgress: { ...progress, stage }, driveTest: { tag, key, mediaPreset: "cmcmagBA5" },

@@ -43,17 +43,30 @@ describe("Tile wall burn checklist", () => {
     expect(completedTileUpdate(wall, writer, stage)).toBeNull();
   });
 
-  it("keeps background results off another project, an edited document or a new selection", () => {
+  it("retains the selection and other results while queued tiles finish", () => {
+    const first = { ...wall, tileGrid: normalizeTileGrid({ enabled: true, rows: 1, cols: 2, activeCol: 0 }) };
+    const second = { ...first, tileGrid: { ...first.tileGrid, activeCol: 1 } };
+    const a1 = completedTileUpdate(first, writer, "completed")!;
+    const a2 = completedTileUpdate(second, writer, "completed")!;
+    const afterFirst = a1.apply(second);
+    expect(afterFirst.tileGrid?.activeCol).toBe(1);
+    expect(afterFirst.tileGrid?.tileStatus).toEqual({ A1: "burned" });
+    expect(a2.apply(afterFirst).tileGrid?.tileStatus).toEqual({ A1: "burned", A2: "burned" });
+    expect(a1.apply(afterFirst)).toBe(afterFirst);
+  });
+
+  it("keeps background results off another project, an edited document or a changed checklist entry", () => {
     const tile = completedTileUpdate(wall, writer, "completed")!;
     for (const current of [
       structuredClone(wall),
       { ...wall, lightAzimuthDeg: wall.lightAzimuthDeg + 1 },
-      { ...wall, tileGrid: { ...wall.tileGrid, activeCol: 0 } },
+      { ...wall, tileGrid: { ...wall.tileGrid, activeCol: 0, gapMm: wall.tileGrid.gapMm + 1 } },
+      { ...wall, tileGrid: { ...wall.tileGrid, tileStatus: { A1: "skipped" as const, B3: "skipped" as const } } },
     ]) {
       const { doc } = documentHistory(newHistory(current), { type: "update", edit: tile.apply });
       expect(doc).toBe(current);
       expect(doc).not.toBe(tile.written);
-      expect(doc.tileGrid?.tileStatus).toEqual({ A1: "skipped" });
+      expect(doc.tileGrid?.tileStatus).toEqual(current.tileGrid.tileStatus);
     }
   });
 });

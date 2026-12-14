@@ -3,6 +3,7 @@ import {
   ArrowClockwise,
   ArrowCounterClockwise,
   ArrowLineDown,
+  ArrowCircleDown,
   ArrowLineUp,
   ArrowUUpLeft,
   ArrowUUpRight,
@@ -467,6 +468,10 @@ export function IconSliders({ size = 14, ...p }: IconProps) {
 
 export function IconBringForward({ size = 13, ...p }: IconProps) {
   return <ArrowLineUp {...phProps(size, p)} />;
+}
+
+export function IconDownload({ size = 14, ...p }: IconProps) {
+  return <ArrowCircleDown {...phProps(size, p)} weight="fill" />;
 }
 
 export function IconSendBackward({ size = 13, ...p }: IconProps) {

@@ -44,11 +44,21 @@ holodisc/
 
 ---
 
+## Update HoloDisc
+
+When an update is available, click the colored download icon next to **Help** in the sidebar. HoloDisc saves the matching package in Downloads and checks the file before you open it. Save your project and finish your print queue before you open the update. On Linux, an AppImage opens in its folder. [Make it executable](docs/LINUX.md) before you run it.
+
+You can check for updates manually or turn off daily checks in **Settings → About**. On Mac, you can also use **HoloDisc → Check for Updates…**.
+
+## Print several discs
+
+Add each design to the queue and keep working while it prints. Turn on **Auto** to start the next print when you insert a matching blank disc. You have **10 seconds** to cancel. Auto is off by default. Keep the queue visible and HoloDisc in focus for the countdown. Closing the app clears the queue.
+
 ## Build from Source
 
 ### macOS Studio (`apps/macos/`)
 
-HoloDisc runs on macOS 14.0+ on Apple silicon and Intel Macs. To build from source, use Xcode 26+ and Swift 6. Release builds are Universal (`arm64` + `x86_64`). Debug builds use the native architecture.
+HoloDisc runs on macOS 14.0+ on Apple silicon and Intel Macs. For local development, use Xcode 26+ and Swift 6. Signed Apple silicon and universal releases need the macOS 27.3 SDK with ActivityKit. Release builds are Universal (`arm64` + `x86_64`). Debug builds use the native architecture.
 
 ```bash
 cd apps/macos

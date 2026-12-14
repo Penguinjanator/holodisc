@@ -74,6 +74,7 @@ assert_archs() {
 }
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/script/live_activity.sh"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/HoloDisc.app"
 APP_BINARY="$APP_BUNDLE/Contents/MacOS/HoloDisc"
@@ -90,10 +91,14 @@ cleanup() { rm -rf "$WORK_DIR"; }
 trap cleanup EXIT
 
 quit_running() {
+  if [ "$MODE" = build-only ]; then return 0; fi
   if pgrep -x HoloDisc >/dev/null 2>&1; then
     osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
     for _ in $(seq 1 20); do pgrep -x HoloDisc >/dev/null 2>&1 || break; sleep 0.25; done
-    pkill -x HoloDisc >/dev/null 2>&1 || true
+    if pgrep -x HoloDisc >/dev/null 2>&1; then
+      echo "Save your work and quit HoloDisc before continuing." >&2
+      return 1
+    fi
   fi
 }
 
@@ -145,6 +150,11 @@ PY
 USE_XCODE=0
 if [ "$FORCE_SWIFTPM" -eq 0 ] && [ "$SIGN_ID" != "-" ] && [ -n "$TEAM_ID" ] && [ "$SDK_OK" = "1" ] && [ -f "$ROOT_DIR/Xcode/project.yml" ] && command -v xcodebuild >/dev/null 2>&1; then
   USE_XCODE=1
+fi
+
+if [ "${HOLODISC_REQUIRE_LIVE_ACTIVITY:-0}" = 1 ] && [ "$WANT_ARM64" = 1 ] && [ "$USE_XCODE" != 1 ]; then
+  echo "Signed Mac releases with Apple silicon require the native Xcode project, a signing team and macOS SDK 27.3 or later (found $SDK_VERSION)." >&2
+  exit 1
 fi
 
 if [ "$USE_XCODE" -eq 1 ]; then
@@ -317,27 +327,28 @@ PLIST
     exit 1
   fi
 
+  if [ "$WANT_ARM64" = 1 ]; then verify_live_activity "$BUILT_APP"; fi
   quit_running
   rm -rf "$APP_BUNDLE"
   ditto "$BUILT_APP" "$APP_BUNDLE"
   codesign --verify --deep --strict "$APP_BUNDLE"
   assert_archs "$APP_BINARY"
   assert_archs "$APP_BUNDLE/Contents/MacOS/holodisc-mcp"
-  LIVE_ACTIVITY_BINARY="$APP_BUNDLE/Contents/PlugIns/HoloDiscLiveActivity.appex/Contents/MacOS/HoloDiscLiveActivity"
-  if [ -f "$LIVE_ACTIVITY_BINARY" ] && [ "$WANT_ARM64" -eq 1 ]; then
-    assert_archs "$LIVE_ACTIVITY_BINARY" arm64
-  fi
   echo "✓ $APP_BUNDLE (Xcode, team $TEAM_ID)"
 else
   echo "▸ swift build -c $CONFIG ${SWIFTPM_ARCH_ARGS[*]}"
   swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product HoloDiscMac
-  swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product HoloDiscLiveActivity
   swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product holodisc-mcp
   BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --show-bin-path)"
   assert_archs "$BIN_DIR/HoloDiscMac"
-  assert_archs "$BIN_DIR/HoloDiscLiveActivity"
   assert_archs "$BIN_DIR/holodisc-mcp"
 
+  # No extension is better than registering a WidgetBundle with no widgets.
+  HAS_LIVE_ACTIVITY=0
+  if [ "$WANT_ARM64" = 1 ] && [ "$SDK_OK" = 1 ] && links_activitykit "$BIN_DIR/HoloDiscMac"; then
+    swift build --package-path "$ROOT_DIR" -c "$CONFIG" "${SWIFTPM_ARCH_ARGS[@]}" --product HoloDiscLiveActivity
+    if links_activitykit "$BIN_DIR/HoloDiscLiveActivity"; then HAS_LIVE_ACTIVITY=1; fi
+  fi
   if [ "$NIGHTLY" = 0 ]; then quit_running; fi
   rm -rf "$APP_BUNDLE"
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/PlugIns"
@@ -349,19 +360,23 @@ else
   cp "$BIN_DIR/holodisc-mcp" "$MCP_BINARY"
   chmod +x "$MCP_BINARY"
 
-  # Embed native macOS WidgetKit Live Activity extension (.appex)
-  EXT_BUNDLE="$APP_BUNDLE/Contents/PlugIns/HoloDiscLiveActivity.appex"
-  EXT_BINARY="$EXT_BUNDLE/Contents/MacOS/HoloDiscLiveActivity"
-  mkdir -p "$EXT_BUNDLE/Contents/MacOS" "$EXT_BUNDLE/Contents/Resources"
-  cp "$BIN_DIR/HoloDiscLiveActivity" "$EXT_BINARY"
-  chmod +x "$EXT_BINARY"
-
   HAS_MONOREPO_FEEDBACK="0"
   if [ -f "$ROOT_DIR/../../../packages/feedback-swift/Package.swift" ]; then
     HAS_MONOREPO_FEEDBACK="1"
   fi
 
-  /usr/bin/python3 - "$EXT_BUNDLE/Contents/Info.plist" "$BUNDLE_ID.LiveActivity" "$HOLODISC_VERSION" <<'PY'
+  if [ "$HAS_LIVE_ACTIVITY" = 1 ]; then
+    EXT_BUNDLE="$APP_BUNDLE/Contents/PlugIns/HoloDiscLiveActivity.appex"
+    EXT_BINARY="$EXT_BUNDLE/Contents/MacOS/HoloDiscLiveActivity"
+    mkdir -p "$EXT_BUNDLE/Contents/MacOS" "$EXT_BUNDLE/Contents/Resources"
+    if [ "$WANT_X86_64" = 1 ]; then
+      lipo "$BIN_DIR/HoloDiscLiveActivity" -thin arm64 -output "$EXT_BINARY"
+    else
+      cp "$BIN_DIR/HoloDiscLiveActivity" "$EXT_BINARY"
+    fi
+    chmod +x "$EXT_BINARY"
+
+    /usr/bin/python3 - "$EXT_BUNDLE/Contents/Info.plist" "$BUNDLE_ID.LiveActivity" "$HOLODISC_VERSION" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], "wb") as f:
     plistlib.dump({
@@ -374,14 +389,14 @@ with open(sys.argv[1], "wb") as f:
         "CFBundleShortVersionString": sys.argv[3],
         "CFBundleSupportedPlatforms": ["MacOSX"],
         "CFBundleVersion": "5",
-        "LSMinimumSystemVersion": "14.0",
+        "LSMinimumSystemVersion": "27.3",
         "NSExtension": {
             "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
         },
     }, f)
 PY
 
-  cat > "$WORK_DIR/live-activity.entitlements" <<'PLIST'
+    cat > "$WORK_DIR/live-activity.entitlements" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -391,6 +406,7 @@ PY
 </dict>
 </plist>
 PLIST
+  fi
 
   echo "▸ icon (Icon Composer actool → Assets.car + HoloDisc.icns)"
   APP_ICONS_SRC="$ROOT_DIR/Sources/HoloDiscMac/Resources/AppIcons"
@@ -428,7 +444,7 @@ PLIST
     iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/HoloDisc.icns"
   fi
 
-  /usr/bin/python3 - "$APP_BUNDLE/Contents/Info.plist" "$BUNDLE_ID" "$HOLODISC_VERSION" "$HAS_MONOREPO_FEEDBACK" <<'PY'
+  /usr/bin/python3 - "$APP_BUNDLE/Contents/Info.plist" "$BUNDLE_ID" "$HOLODISC_VERSION" "$HAS_MONOREPO_FEEDBACK" "$HAS_LIVE_ACTIVITY" <<'PY'
 import plistlib, sys
 def doc(name, exts, role="Viewer"):
     return {"CFBundleTypeName": name, "CFBundleTypeExtensions": exts, "CFBundleTypeRole": role,
@@ -448,8 +464,6 @@ info = {
     "NSPrincipalClass": "NSApplication",
     "NSHighResolutionCapable": True,
     "NSSupportsAutomaticGraphicsSwitching": True,
-    "NSSupportsLiveActivities": True,
-    "NSSupportsLiveActivitiesFrequentUpdates": True,
     "CFBundleURLTypes": [
         {
             "CFBundleURLName": "org.holodisc.studio.deeplink",
@@ -470,6 +484,9 @@ info = {
          "UTTypeTagSpecification": {"public.filename-extension": ["holodisc"]}},
     ],
 }
+if sys.argv[5] == "1":
+    info["NSSupportsLiveActivities"] = True
+    info["NSSupportsLiveActivitiesFrequentUpdates"] = True
 if sys.argv[2] == "org.holodisc.studio.nightly":
     for key in ("CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"):
         info[key] = "HoloDisc Nightly"
@@ -488,7 +505,9 @@ PY
   if [ "$SIGN_ID" = "-" ]; then
     echo "▸ codesign (ad-hoc)"
     codesign --force --sign - "$MCP_BINARY"
-    codesign --force --sign - --entitlements "$WORK_DIR/live-activity.entitlements" "$EXT_BUNDLE"
+    if [ "$HAS_LIVE_ACTIVITY" = 1 ]; then
+      codesign --force --sign - --entitlements "$WORK_DIR/live-activity.entitlements" "$EXT_BUNDLE"
+    fi
     codesign --force --sign - "$APP_BUNDLE"
   else
     SIGN_FLAGS=(--force --sign "$SIGN_ID")
@@ -501,7 +520,9 @@ PY
     fi
     echo "▸ codesign ($SIGN_ID)"
     codesign "${SIGN_FLAGS[@]}" "$MCP_BINARY"
-    codesign "${SIGN_FLAGS[@]}" --entitlements "$WORK_DIR/live-activity.entitlements" "$EXT_BUNDLE"
+    if [ "$HAS_LIVE_ACTIVITY" = 1 ]; then
+      codesign "${SIGN_FLAGS[@]}" --entitlements "$WORK_DIR/live-activity.entitlements" "$EXT_BUNDLE"
+    fi
     codesign "${SIGN_FLAGS[@]}" "${APP_EXTRA_FLAGS[@]}" "$APP_BUNDLE"
   fi
   codesign --verify --deep --strict "$APP_BUNDLE"

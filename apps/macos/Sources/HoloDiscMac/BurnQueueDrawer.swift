@@ -1,9 +1,9 @@
+import Accessibility
 import AppKit
 import HoloDiscCore
 import SwiftUI
 
-/// Floating queue pill & expandable drawer shown when a burn or dry-run continues in the
-/// background after closing `BurnSheetView`. Clicking opens the full Metal visualizer.
+/// Keeps the next print and its cancellation control visible while editing.
 struct BurnQueueDrawer: View {
     @Bindable var model: StudioModel
     @State private var expanded = false
@@ -18,7 +18,12 @@ struct BurnQueueDrawer: View {
         return min(1, max(0, model.burnProgress?.fraction ?? 0))
     }
 
+    private var showsSession: Bool {
+        model.hasBurnSession && model.printCountdown == nil && (isActive || model.printQueue.isEmpty)
+    }
+
     private var statusTitle: String {
+        if !showsSession, let next = model.printQueue.first { return next.title }
         let title = model.burnProjectTitle.isEmpty ? model.project.title : model.burnProjectTitle
         if isCompleted {
             return drive.isVirtual ? "Dry-Run Done · \(title)" : "Burn Done · \(title)"
@@ -44,17 +49,21 @@ struct BurnQueueDrawer: View {
                 collapsedHeader(now: context.date)
                 if expanded {
                     Divider().opacity(0.35)
-                    expandedPanel(now: context.date)
+                    if model.hasBurnSession && model.printCountdown == nil {
+                        sessionPanel(now: context.date)
+                        Divider().opacity(0.35)
+                    }
+                    queuePanel
                 }
             }
-            .frame(width: expanded ? 308 : 268)
+            .frame(width: expanded ? 324 : 300)
 
             Group {
                 if reduceTransparency {
                     let shape = RoundedRectangle(cornerRadius: expanded ? 18 : 22, style: .continuous)
                     drawerContent
                         .background(Theme.panel, in: shape)
-                        .overlay(shape.strokeBorder(isCompleted ? Theme.ok.opacity(0.42) : Theme.lineStrong, lineWidth: 0.9))
+                        .overlay(shape.strokeBorder(isCompleted && showsSession ? Theme.ok.opacity(0.42) : Theme.lineStrong, lineWidth: 0.9))
                 } else if #available(macOS 26.0, *) {
                     GlassEffectContainer {
                         if expanded {
@@ -69,21 +78,40 @@ struct BurnQueueDrawer: View {
                     let shape = RoundedRectangle(cornerRadius: expanded ? 18 : 22, style: .continuous)
                     drawerContent
                         .background(.ultraThinMaterial, in: shape)
-                        .overlay(shape.strokeBorder(isCompleted ? Theme.ok.opacity(0.42) : Theme.hairline, lineWidth: 0.9))
+                        .overlay(shape.strokeBorder(isCompleted && showsSession ? Theme.ok.opacity(0.42) : Theme.hairline, lineWidth: 0.9))
                 }
             }
             .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
             .animation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.04), value: expanded)
+        }
+        .background { QueueWindowObserver(model: model) }
+        .onDisappear { model.printQueueVisible = false }
+        .onChange(of: model.printCountdown != nil) { _, counting in
+            if counting, let seconds = model.printCountdown {
+                AccessibilityNotification.Announcement("\(statusTitle). Prints in \(seconds) seconds.").post()
+            }
         }
     }
 
     private func collapsedHeader(now: Date) -> some View {
         HStack(spacing: 10) {
             Button {
-                model.showBurnSheet = true
+                if showsSession {
+                    model.showBurnSheet = true
+                } else {
+                    expanded.toggle()
+                }
             } label: {
                 HStack(spacing: 10) {
-                    miniLaserGauge
+                    if showsSession {
+                        miniLaserGauge
+                    } else {
+                        Image(systemName: model.printCountdown == nil ? "square.stack" : "timer")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 26, height: 26)
+                            .accessibilityHidden(true)
+                    }
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(statusTitle)
@@ -92,19 +120,26 @@ struct BurnQueueDrawer: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
 
-                        if let subtitle = compactSubtitle(now: now) {
-                            Text(subtitle)
-                                .font(.system(size: 11).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        Text(subtitle(now: now))
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(model.printCountdown == nil ? Color.secondary : Theme.accent)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Open live Metal laser burn visualizer")
+            .accessibilityLabel("\(statusTitle), \(subtitle(now: now))")
+            .accessibilityHint(showsSession ? "Open Visualizer" : (expanded ? "Collapse print queue" : "Expand print queue"))
+
+            if model.printCountdown != nil {
+                Button("Cancel") { model.cancelPrintCountdown() }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Cancel countdown and turn off Auto")
+                    .accessibilityHint("Cancel countdown and turn off Auto")
+            }
 
             Button {
                 expanded.toggle()
@@ -116,9 +151,9 @@ struct BurnQueueDrawer: View {
                     .background(Theme.surfaceSubtle, in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(expanded ? "Collapse burn queue" : "Expand burn queue")
+            .accessibilityLabel(expanded ? "Collapse print queue" : "Expand print queue")
 
-            if !isActive {
+            if !isActive && showsSession {
                 Button {
                     model.clearBurnSession()
                 } label: {
@@ -136,7 +171,81 @@ struct BurnQueueDrawer: View {
         .padding(.vertical, 8)
     }
 
-    private func expandedPanel(now: Date) -> some View {
+    private func subtitle(now: Date) -> String {
+        let count = "\(model.printQueue.count) queued"
+        if showsSession {
+            let progress = compactSubtitle(now: now)
+            if model.printQueue.isEmpty { return progress ?? "" }
+            return [count, progress].compactMap { $0 }.joined(separator: " · ")
+        }
+        if let seconds = model.printCountdown { return "Prints in \(seconds) s · \(count)" }
+        return count + " · " + (model.autoPrint ? "Auto on" : "Auto off") + " · " + model.printQueueStatus
+    }
+
+    private var queuePanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !model.printQueue.isEmpty {
+                HStack {
+                    Toggle("Auto", isOn: $model.autoPrint)
+                        .toggleStyle(.switch)
+                        .disabled(!model.autoPrint && !model.canAutoPrint)
+                        .help("Print the next design 10 seconds after a compatible blank disc is detected.")
+                        .fixedSize()
+                    Spacer(minLength: 4)
+                    if model.printCountdown == nil && !isActive {
+                        Text(model.printQueueStatus)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(model.printQueue) { item in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title).fontWeight(.medium)
+                                    Text("\(item.format.shortLabel) · \(item.speed.label) · \(item.drive.displayName)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .help(item.drive.displayName)
+                                }
+                                .lineLimit(1)
+                                .accessibilityElement(children: .combine)
+                                Spacer(minLength: 4)
+                                Button {
+                                    model.removePrint(item.id)
+                                } label: {
+                                    Image(systemName: "minus.circle").frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Remove \(item.title) from queue")
+                            }
+                            .frame(height: 40)
+                        }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: CGFloat(min(3, model.printQueue.count)) * 40)
+            }
+            HStack {
+                Button("Add Current Design") { model.enqueuePrint() }
+                    .disabled(model.showHome || !model.canEnqueuePrint)
+                    .help(model.project.title)
+                Spacer(minLength: 4)
+                if let next = model.printQueue.first, !isActive, model.printCountdown == nil {
+                    Button(next.drive.isVirtual ? "Dry Run Next" : "Print Next") { model.startNextPrint() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.accent)
+                        .disabled(!model.canStartNextPrint)
+                }
+            }
+        }
+        .font(.callout)
+        .controlSize(.small)
+        .padding(12)
+    }
+
+    private func sessionPanel(now: Date) -> some View {
         let p = model.burnProgress
         let map = model.burnedMap ?? model.project.radialMap()
         return VStack(alignment: .leading, spacing: 10) {
@@ -150,7 +259,7 @@ struct BurnQueueDrawer: View {
                     Text(eta)
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(Theme.accent)
-                        .contentTransition(.numericText())
+                        .contentTransition(reduceMotion ? .identity : .numericText())
                 }
             }
 
@@ -242,5 +351,58 @@ struct BurnQueueDrawer: View {
             return "\(pct)% · \(eta)"
         }
         return "\(pct)% · \(p.stage.label)"
+    }
+}
+
+/// Only count down when the user can reach Cancel in the studio window.
+/// AppKit also covers native save panels, alerts and sheets outside SwiftUI.
+private struct QueueWindowObserver: NSViewRepresentable {
+    let model: StudioModel
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.model = model
+        return view
+    }
+
+    func updateNSView(_ view: ObserverView, context: Context) {}
+
+    final class ObserverView: NSView {
+        weak var model: StudioModel?
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            let center = NotificationCenter.default
+            let resumeEvents = [NSWindow.didBecomeKeyNotification, NSWindow.didEndSheetNotification,
+                                NSWindow.didChangeOcclusionStateNotification]
+            let pauseEvents = [NSWindow.didResignKeyNotification, NSWindow.willBeginSheetNotification,
+                               NSWindow.willCloseNotification]
+            if let window {
+                for name in resumeEvents + pauseEvents {
+                    center.removeObserver(self, name: name, object: window)
+                }
+            }
+            guard let newWindow else { return }
+            for name in resumeEvents {
+                center.addObserver(self, selector: #selector(refresh(_:)), name: name, object: newWindow)
+            }
+            for name in pauseEvents {
+                center.addObserver(self, selector: #selector(pause(_:)), name: name, object: newWindow)
+            }
+            refresh(nil)
+        }
+
+        @objc private func pause(_ notification: Notification) {
+            model?.printQueueVisible = false
+        }
+
+        @objc private func refresh(_ notification: Notification?) {
+            // Let AppKit finish attaching/detaching the sheet before reading the window.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window else { return }
+                model?.printQueueVisible = window.isKeyWindow &&
+                    window.occlusionState.contains(.visible) && window.attachedSheet == nil
+            }
+        }
     }
 }

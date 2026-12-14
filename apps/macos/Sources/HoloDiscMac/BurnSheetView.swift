@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Native macOS Burn Disc sheet: pre-burn setup + immersive real-time Metal 405 nm
-/// laser-scan burn visualizer that can be closed into the floating background queue drawer.
+/// laser-scan burn visualizer that can be closed into the floating print queue.
 struct BurnSheetView: View {
     @Bindable var model: StudioModel
     @Environment(\.dismiss) private var dismiss
@@ -16,7 +16,7 @@ struct BurnSheetView: View {
     private var completed: Bool { model.isBurnCompleted }
     private var sessionActive: Bool { model.hasBurnSession }
     /// Preserve the requested speed while the final probe clears after ejection.
-    private var speed: BurnSpeed { sessionActive ? model.burnSpeed : effectiveBurnSpeed(probe: model.driveProbe) }
+    private var speed: BurnSpeed { sessionActive ? (model.burnedSpeed ?? model.burnSpeed) : effectiveBurnSpeed(probe: model.driveProbe) }
     /// A background job keeps the medium it started with when the user switches projects.
     private var burnFormat: DiscFormat {
         (sessionActive ? model.burnedDiscFormat : nil) ?? model.project.discFormat
@@ -973,6 +973,12 @@ struct BurnSheetView: View {
                 }
                 .disabled(burning)
                 .fixedSize()
+                Button("Add to Queue") {
+                    coerceUnavailableBurnSpeed()
+                    model.enqueuePrint(useCalibration: manualKey == nil || manualKey != calibrationKey)
+                    dismiss()
+                }
+                .disabled(!model.canEnqueuePrint)
             } else if burning {
                 Button(model.burnCancelling ? "Cancelling…" : (drive.isVirtual ? "Cancel Dry Run" : "Cancel Burn"), role: .destructive) {
                     model.cancelBurn()
@@ -1010,7 +1016,7 @@ struct BurnSheetView: View {
                 .tint(Theme.accent)
                 .keyboardShortcut(.defaultAction)
             } else if burning {
-                Button("Continue in Background") { dismiss() }
+                Button("Show Queue") { dismiss() }
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.accent)
                     .keyboardShortcut(.cancelAction)

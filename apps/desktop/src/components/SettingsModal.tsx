@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { UpdateSettings, type UpdateState } from "./AppUpdates";
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import { openExternalUrl, type BurnSpeed, type HostPlatformInfo } from "../tauriBridge";
 import {
@@ -88,6 +89,7 @@ export interface DrivePrefs {
 }
 
 export interface SettingsModalProps {
+  updates: UpdateState;
   open: boolean;
   defaultFormat: DiscFormat;
   defaultSpeed: BurnSpeed;
@@ -351,6 +353,7 @@ const SETTINGS_TABS: ReadonlyArray<{
 ];
 
 export function SettingsModal({
+  updates,
   open,
   defaultFormat,
   defaultSpeed,
@@ -1358,7 +1361,7 @@ export function SettingsModal({
                     <div className="brand-mark-hole" />
                   </div>
                   <div className="about-meta">
-                    <strong>HoloDisc v2.2.2</strong>
+                    <strong>HoloDisc v{updates.controller.installation?.version ?? "2.2.2"}</strong>
                     <span>Made by Cosmo Scharf · Apache-2.0 Open Source · Local-First</span>
                     {hostPlatform && (
                       <span>
@@ -1373,6 +1376,7 @@ export function SettingsModal({
                   </div>
                 </div>
 
+                <UpdateSettings updates={updates} />
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                   <button
                     type="button"

@@ -70,11 +70,15 @@ if [ -z "${DEVELOPER_ID_APP:-}" ]; then
   # embedding a personal Apple Development provisioning profile (which AMFI blocks on other Macs).
   HOLODISC_SIGN_IDENTITY="-" HOLODISC_ARCHS="${RELEASE_ARCHS[*]}" "$ROOT_DIR/script/build_and_run.sh" --build-only --release
 else
-  HOLODISC_SIGN_IDENTITY="$DEVELOPER_ID_APP" HOLODISC_ARCHS="${RELEASE_ARCHS[*]}" "$ROOT_DIR/script/build_and_run.sh" --build-only --release
+  HOLODISC_REQUIRE_LIVE_ACTIVITY=1 HOLODISC_SIGN_IDENTITY="$DEVELOPER_ID_APP" HOLODISC_ARCHS="${RELEASE_ARCHS[*]}" "$ROOT_DIR/script/build_and_run.sh" --build-only --release
 fi
 
 assert_release_archs "$APP_BUNDLE/Contents/MacOS/HoloDisc"
 assert_release_archs "$APP_BUNDLE/Contents/MacOS/holodisc-mcp"
+if [ -n "${DEVELOPER_ID_APP:-}" ] && [ "$ARCH" != x86_64 ]; then
+  source "$ROOT_DIR/script/live_activity.sh"
+  verify_live_activity "$APP_BUNDLE"
+fi
 
 VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")"
 PKG_NAME="HoloDisc-${VERSION}-macOS-${ARCH}.pkg"

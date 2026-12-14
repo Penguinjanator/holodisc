@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// Native collapsible left studio sidebar (`NavigationSplitView` sidebar column):
 /// Pinned Disc Overview & Quick Add bar on top, independently scrolling Layers list in the middle
 /// (with zero hover layout shift, drag-to-reorder, inline rename, context menus), and pinned
-/// Starter Looks + Saved 3D Assets controls at the bottom so adding many layers never pushes tools off-screen.
+/// Library, Help and Settings controls at the bottom so adding many layers never pushes tools off-screen.
 struct SidebarView: View {
     @Bindable var model: StudioModel
     @Environment(\.openSettings) private var openSettings
@@ -380,63 +380,80 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: - Pinned Footer (Starter Looks + Saved 3D Assets)
+    // MARK: - Pinned Footer
 
     private var sidebarFooter: some View {
         VStack(spacing: 0) {
             Divider()
-            VStack(spacing: 5) {
-                SidebarFooterButton(
-                    title: "Templates",
-                    symbol: "sparkles",
-                    showsChevron: true,
-                    help: "Load a ready-to-customize holographic disc template"
-                ) {
-                    showStarterLooks.toggle()
+            HStack(spacing: 3) {
+                Menu {
+                    Button("Templates", systemImage: "sparkles") {
+                        showStarterLooks = true
+                    }
+                    Button("Saved 3D Assets", systemImage: "tray.full") {
+                        model.openSavedAssets()
+                    }
+                    .disabled(model.isGenerating)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Library")
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.horizontal, 7)
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
                 }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .accessibilityLabel("Library")
+                .help("Library")
                 .popover(isPresented: $showStarterLooks, arrowEdge: .trailing) {
                     StarterLooksPopover { template in
                         showStarterLooks = false
                         model.applyTemplate(template)
                     }
+                    .onExitCommand { showStarterLooks = false }
                 }
 
-                SidebarFooterButton(
-                    title: "Saved 3D Assets",
-                    symbol: "tray.full",
-                    disabled: model.isGenerating,
-                    help: "Browse previously generated depth holograms and 3D models"
-                ) {
-                    model.openSavedAssets()
-                }
+                Spacer(minLength: 2)
 
-                SidebarFooterButton(
-                    title: "Hardware Guide",
-                    symbol: "opticaldisc",
-                    trailingSymbol: "arrow.up.right",
-                    help: "Recommended USB BD-R burners, blank discs & viewing lights (holodisc.app/#hardware)"
-                ) {
-                    NSWorkspace.shared.open(HoloDiscLinks.hardwareGuide)
-                }
+                UpdateButton(model: model)
 
-                SidebarFooterButton(
-                    title: "Send Feedback",
-                    symbol: "bubble.left.and.text.bubble.right",
-                    help: "Send feedback, ideas, or bug reports"
-                ) {
-                    model.openFeedback()
+                Menu {
+                    Button("Hardware Guide", systemImage: "opticaldisc") {
+                        NSWorkspace.shared.open(HoloDiscLinks.hardwareGuide)
+                    }
+                    Button("Send Feedback", systemImage: "bubble.left.and.text.bubble.right") {
+                        model.openFeedback()
+                    }
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .frame(width: 30, height: 28)
+                        .contentShape(Rectangle())
                 }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .accessibilityLabel("Help")
+                .help("Help")
 
-                SidebarFooterButton(
-                    title: "Settings",
-                    symbol: "gearshape",
-                    help: "Open Settings (⌘,)"
-                ) {
+                Button {
                     openSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .frame(width: 30, height: 28)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Settings")
+                .help("Open Settings (⌘,)")
             }
+            .font(.system(size: 15))
+            .buttonStyle(.borderless)
+            .tint(.primary)
             .padding(.horizontal, 10)
-            .padding(.vertical, 12)
+            .padding(.vertical, 7)
         }
     }
 
@@ -736,55 +753,6 @@ private struct SidebarQuickTile: View {
             .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26)
             .background(
                 hovered ? Theme.surfaceHover : Theme.surfaceElevated,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
-        .onHover { hovered = $0 }
-        .accessibilityHint(help)
-    }
-}
-
-private struct SidebarFooterButton: View {
-    let title: String
-    let symbol: String
-    var accentIcon = false
-    var showsChevron = false
-    var trailingSymbol: String? = nil
-    var disabled = false
-    let help: String
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(accentIcon ? Theme.accent : .secondary)
-                    .frame(width: 16)
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(accentIcon ? .primary : .secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if let trailing = trailingSymbol {
-                    Image(systemName: trailing)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Theme.textFaint)
-                } else if showsChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.textFaint)
-                }
-            }
-            .padding(.horizontal, 7)
-            .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26)
-            .background(
-                hovered ? Theme.surfaceSubtle : .clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .contentShape(Rectangle())

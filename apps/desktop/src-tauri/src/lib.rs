@@ -7,7 +7,9 @@ pub mod iso_encoder;
 pub mod mcp;
 pub mod mmc;
 pub mod project;
+mod queue_files;
 pub mod transport;
+mod updater;
 #[cfg(any(windows, target_os = "linux", test))]
 mod staged_image;
 
@@ -40,8 +42,29 @@ use transport::{
 static TEMP_ISO_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct AppState {
+    update: tokio::sync::Mutex<Option<updater::Saved>>,
+    update_open: Arc<updater::OpenConfirmation>,
     drive: Arc<DriveAccess>,
+    queue_files: Arc<queue_files::QueueFiles>,
     open_iso_files: Mutex<HashMap<String, File>>,
+}
+
+#[tauri::command]
+async fn snapshot_queue_files(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    files: Vec<MixtapeDiskFile>,
+) -> Result<queue_files::Snapshot, String> {
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let store = Arc::clone(&state.queue_files);
+    tauri::async_runtime::spawn_blocking(move || store.snapshot(&cache, files))
+        .await
+        .map_err(|e| format!("Could not prepare queued files: {e}"))?
+}
+
+#[tauri::command]
+fn release_queue_files(state: State<'_, AppState>, token: String) -> Result<(), String> {
+    state.queue_files.release(&token)
 }
 
 fn update_taskbar_progress(app: &tauri::AppHandle, progress: Option<&BurnProgress>) {
@@ -92,22 +115,32 @@ fn get_host_platform() -> HostPlatformInfo {
 }
 
 #[tauri::command]
-fn list_drives(state: State<'_, AppState>) -> Result<Vec<OpticalDrive>, String> {
-    let _guard = state.drive.command()?;
-    Ok(list_available_drives())
+async fn list_drives(state: State<'_, AppState>) -> Result<Vec<OpticalDrive>, String> {
+    let permit = state.drive.command()?;
+    // Some writers block for seconds on spin-up. Keep Cancel available.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = permit;
+        list_available_drives()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn probe_drive(state: State<'_, AppState>, drive_id: String) -> Result<DiscProbe, String> {
-    let _guard = state.drive.command()?;
-    // Read-only probe: falls back to a shared read-only handle when an auto-mounted disc
-    // keeps O_EXCL busy on Linux. Burns and eject keep the strict exclusive open.
-    let mut transport = open_transport_with_mode(&drive_id, OpenMode::Query)?;
-    let probe = BurnSession::new(transport.as_mut()).probe()?;
-    if probe.ready && !drive_id.starts_with("virtual://") && !probe.identifies_writer() {
-        return Err("Cannot check this drive. Select Refresh drives to try again.".into());
-    }
-    Ok(probe)
+async fn probe_drive(state: State<'_, AppState>, drive_id: String) -> Result<DiscProbe, String> {
+    let permit = state.drive.command()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = permit;
+        // Only a read-only probe can use a shared handle to a mounted disc.
+        let mut transport = open_transport_with_mode(&drive_id, OpenMode::Query)?;
+        let probe = BurnSession::new(transport.as_mut()).probe()?;
+        if probe.ready && !drive_id.starts_with("virtual://") && !probe.identifies_writer() {
+            return Err("Cannot check this drive. Select Refresh drives to try again.".into());
+        }
+        Ok(probe)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn checked_selection(drive_id: &str, disc: Option<DiscProbe>) -> Result<Option<DiscProbe>, String> {
@@ -245,6 +278,7 @@ async fn burn_hologram_stream(
             let mut notify = |done: u64, cancelled: bool| {
                 let percent = done.saturating_mul(100) / total_bytes.max(1);
                 let progress = BurnProgress {
+                    ejected: false,
                     preparation_percent: (!cancelled).then_some(percent.min(100) as u8),
                     stage: if cancelled {
                         BurnStage::Cancelled
@@ -703,10 +737,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
+            update: tokio::sync::Mutex::new(None),
+            update_open: Arc::default(),
             drive: Arc::new(DriveAccess::default()),
+            queue_files: Arc::new(queue_files::QueueFiles::default()),
             open_iso_files: Mutex::new(HashMap::new()),
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+                window.state::<AppState>().queue_files.close();
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
                 if state.drive.is_burning() {
@@ -716,11 +756,18 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updater::update_installation,
+            updater::check_for_update,
+            updater::download_update,
+            updater::open_downloaded_update,
+            updater::resolve_update_open,
             get_host_platform,
             list_drives,
             probe_drive,
             eject_drive,
             cancel_burn,
+            snapshot_queue_files,
+            release_queue_files,
             inspect_drive_test,
             burn_iso_file,
             burn_hologram_stream,
