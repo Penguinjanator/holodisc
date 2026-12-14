@@ -423,6 +423,14 @@ extension ProjectStore {
         return nil
     }
 
+    /// HDM1 preserves arbitrary normal bits, but model layers need finite normals for rendering.
+    fileprivate static func normalDefect(_ mesh: TriangleMesh) -> String? {
+        if let v = mesh.normals.firstIndex(where: { !($0.x.isFinite && $0.y.isFinite && $0.z.isFinite) }) {
+            return "vertex \(v) has a normal that is not a finite number"
+        }
+        return nil
+    }
+
     /// Why a bitmap cannot be stored; nil when it is sound.
     static func bitmapDefect(_ bitmap: DesignBitmap) -> String? {
         if let defect = bitmapSizeDefect(width: bitmap.width, height: bitmap.height) { return defect }
@@ -1014,9 +1022,11 @@ private struct LayerRecord: Codable {
         coverOffsetYMm = abs(layer.coverOffsetYMm) < 1e-6 ? nil : layer.coverOffsetYMm
         let owner = "Layer “\(layer.name)”"
         switch layer.content {
-        case .model3D(let mesh):
+        case .model3D(var mesh):
             try ProjectStore.requireStorable(ProjectStore.meshDefect(positions: mesh.positions, indices: mesh.indices),
                                              in: owner)
+            if mesh.normals.count != mesh.positions.count { mesh.recalculateNormals() }
+            try ProjectStore.requireStorable(ProjectStore.normalDefect(mesh), in: owner)
             self.mesh = try assets.add(ProjectStore.encodeMesh(mesh), as: "mesh-\(layer.id.uuidString)")
         case .design2D(let bitmap, let settings):
             try ProjectStore.requireStorable(ProjectStore.bitmapDefect(bitmap), in: owner)
@@ -1316,6 +1326,9 @@ private struct AssetLoader {
     mutating func mesh(_ reference: String) throws -> TriangleMesh {
         if let loaded = meshes[reference] { return loaded }
         let mesh = try ProjectStore.decodeMesh(data(reference), file: reference)
+        if let defect = ProjectStore.normalDefect(mesh) {
+            throw ProjectStoreError.corrupt(file: reference, reason: defect)
+        }
         meshes[reference] = mesh
         return mesh
     }

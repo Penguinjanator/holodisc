@@ -12,9 +12,13 @@ let monorepoFeedbackPath = URL(fileURLWithPath: #filePath)
 let hasMonorepoFeedback = FileManager.default.fileExists(atPath: monorepoFeedbackPath)
 
 var packageDependencies: [Package.Dependency] = []
-var macTargetDependencies: [Target.Dependency] = ["HoloDiscCore", "HoloDiscLiveActivityModel"]
+var macTargetDependencies: [Target.Dependency] = [
+    "HoloDiscCore", "HoloDiscLiveActivityModel", "HoloDiscInstallerSupport",
+]
 var macSwiftSettings: [SwiftSetting] = []
-var testTargetDependencies: [Target.Dependency] = ["HoloDiscCore", "HoloDiscLiveActivityModel", "CHoloDiscFast"]
+var testTargetDependencies: [Target.Dependency] = [
+    "HoloDiscCore", "HoloDiscLiveActivityModel", "CHoloDiscFast", "HoloDiscInstallerSupport",
+]
 var testTargetSwiftSettings: [SwiftSetting] = []
 
 if hasMonorepoFeedback {
@@ -117,8 +121,10 @@ let package = Package(
                 .unsafeFlags(["-Xlinker", "-application_extension"]),
             ]
         ),
+        .target(name: "HoloDiscInstallerSupport"),
         .executableTarget(
             name: "HoloDiscInstaller",
+            dependencies: ["HoloDiscInstallerSupport"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
             ]

@@ -469,7 +469,7 @@ public actor HoloDiscMCPServer {
                 [
                     "name": "burn_disc",
                     "title": "Burn or Dry-Run BD-R Disc",
-                    "description": "Run a virtual dry-run (default dry_run: true) or burn a physical blank BD-R disc at 2x/4x/6x. Physical burns permanently write optical media and require holodisc-mcp to be started with --allow-physical-burn PLUS both dry_run: false and confirm_physical_burn: true.",
+                    "description": "Run a virtual test or burn a blank disc that matches the project. Physical burns require --allow-physical-burn, dry_run: false and confirm_physical_burn: true.",
                     "inputSchema": [
                         "type": "object",
                         "properties": [
@@ -481,9 +481,13 @@ public actor HoloDiscMCPServer {
                                 "type": "boolean",
                                 "description": "If true (default), runs against the virtual dry-run burner without touching physical media.",
                             ],
+                            "drive_id": [
+                                "type": "string",
+                                "description": "Use the drive_id from list_drives. Required when more than one physical drive is connected.",
+                            ],
                             "confirm_physical_burn": [
                                 "type": "boolean",
-                                "description": "Must be explicitly true when dry_run is false to authorize writing a physical BD-R disc.",
+                                "description": "Must be explicitly true when dry_run is false to authorize writing a physical disc.",
                             ],
                             "speed": [
                                 "type": "string",
@@ -580,9 +584,7 @@ public actor HoloDiscMCPServer {
         let snapshot = DiscProjectSnapshot(project)
         let radialMap = project.radialMap()
         let isCD = project.discFormat == .cdr700
-        let eta2x = isCD
-            ? Double(radialMap.totalClusters * BD.payloadBytesPerCluster) / 307_200
-            : radialMap.estimatedBurnSeconds(speed: .x2, probe: nil)
+        let eta2x = radialMap.estimatedBurnSeconds(speed: .x2)
         let effect = isCD ? CD.effectLabel : project.renderStyle.rawValue
 
         let snapData = try JSONEncoder().encode(snapshot)
@@ -814,6 +816,7 @@ public actor HoloDiscMCPServer {
         for drive in drives {
             var item: [String: Any] = [
                 "id": drive.id,
+                "drive_id": String(drive.id),
                 "displayName": drive.displayName,
                 "vendor": drive.vendor,
                 "product": drive.product,
@@ -1019,23 +1022,38 @@ public actor HoloDiscMCPServer {
 
         let project = try ProjectStore.load(from: url).project
         let drive: OpticalDrive
+        let selectedDisc: DiscProbe.Selection?
         if dryRun {
-            drive = project.discFormat == .cdr700 ? .virtualCDDryRun : .virtualDryRun
+            drive = .virtualDrive(for: project.discFormat)
+            selectedDisc = nil
         } else {
-            guard let physical = OpticalBurner.availableDrives(includeVirtual: false).first else {
-                return toolError("No physical optical burner detected. Connect a USB Blu-ray burner or use dry_run: true.")
+            let drives = OpticalBurner.availableDrives(includeVirtual: false)
+            let requested = args["drive_id"] as? String
+            guard args["drive_id"] == nil || requested != nil else {
+                return toolError("Enter the drive_id from list_drives.")
+            }
+            guard let physical = OpticalDrive.physicalWriter(in: drives, requestedID: requested) else {
+                return toolError(drives.count > 1 && requested == nil
+                    ? "More than one optical drive is connected. Choose a drive_id from list_drives."
+                    : "No matching physical drive. Check list_drives.")
             }
             let probe = try await burner.probe(physical)
             guard probe.isBlank else {
                 return toolError("Disc in \(physical.displayName) is not blank.")
             }
+            guard probe.detectedDiscFormat == project.discFormat else {
+                return toolError("This project needs \(project.discFormat.shortLabel). The drive contains \(probe.profileName).")
+            }
+            guard probe.ready else { return toolError(probe.notReadyReason ?? "Drive not ready") }
             drive = physical
+            selectedDisc = probe.selection
         }
 
-        let writer = try await Task.detached(priority: .userInitiated) { () -> HybridISOWriter in
+        var writer = try await Task.detached(priority: .userInitiated) { () -> HybridISOWriter in
             let field = AnimationComposer.compose(project, options: dryRun ? .interactive : .burnMaster)
             return try HybridISOWriter(project: project, field: field)
         }.value
+        writer.selectedDisc = selectedDisc
 
         let simulatedMBs: Double? = dryRun ? 8000.0 : nil
         let stream = await burner.burn(.writer(writer), drive: drive, speed: speed, simulatedMBs: simulatedMBs)
@@ -1049,13 +1067,20 @@ public actor HoloDiscMCPServer {
             return toolError("Burn did not complete: \(reason)")
         }
 
+        var ejected = false
+        var ejectWarning = ""
         if !dryRun && ejectWhenDone {
-            try? await burner.eject(drive)
+            do {
+                try await burner.eject(drive)
+                ejected = true
+            } catch {
+                ejectWarning = " The burn finished, but the disc did not eject. \(error.localizedDescription)"
+            }
         }
 
         let label = dryRun ? "Virtual dry-run" : "Physical burn"
         return toolSuccess(
-            text: "\(label) completed for \(project.title) (\(final.clustersWritten)/\(final.totalClusters) clusters on \(drive.displayName)).",
+            text: "\(label) completed for \(project.title) (\(final.clustersWritten)/\(final.totalClusters) clusters on \(drive.displayName)).\(ejectWarning)",
             structured: [
                 "dryRun": dryRun,
                 "discFormat": project.discFormat.rawValue,
@@ -1065,7 +1090,8 @@ public actor HoloDiscMCPServer {
                 "clustersWritten": final.clustersWritten,
                 "totalClusters": final.totalClusters,
                 "radiusMm": final.radiusMm,
-                "ejected": !dryRun && ejectWhenDone,
+                "ejected": ejected,
+                "ejectWarning": ejectWarning,
             ]
         )
     }

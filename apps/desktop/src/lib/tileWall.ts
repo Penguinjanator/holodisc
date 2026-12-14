@@ -17,7 +17,8 @@
  */
 
 import type { PlacedMeshMm } from "./stereoProjector";
-import type { TileGridConfig, TileRegistrationPlacement } from "./studioTypes";
+import type { BurnProgress, OpticalDrive } from "../tauriBridge";
+import type { StudioDocument, TileGridConfig, TileRegistrationPlacement } from "./studioTypes";
 
 export const DISC_OUTER_DIAMETER_MM = 120.0;
 export const TILE_GRID_MAX_DIM = 12;
@@ -93,6 +94,27 @@ export function normalizeTileGrid(raw?: Partial<TileGridConfig> | null): TileGri
 
 export function isTileWallActive(grid?: TileGridConfig | null): grid is TileGridConfig {
   return Boolean(grid && grid.enabled && (grid.cols > 1 || grid.rows > 1));
+}
+
+/** Match the immutable project revision submitted to the drive, even after a background burn. */
+export function completedTileUpdate(
+  submitted: StudioDocument,
+  drive: Pick<OpticalDrive, "isVirtual"> | undefined,
+  stage: BurnProgress["stage"],
+  calibrationClusters?: number,
+) {
+  const grid = submitted.tileGrid;
+  if (stage !== "completed" || drive?.isVirtual !== false || calibrationClusters !== undefined ||
+      !isTileWallActive(grid)) return null;
+  const label = tileLabel(grid.activeCol, grid.activeRow);
+  const written: StudioDocument = {
+    ...submitted,
+    tileGrid: { ...grid, tileStatus: { ...grid.tileStatus, [label]: "burned" } },
+  };
+  return {
+    written,
+    apply: (current: StudioDocument) => current === submitted ? written : current,
+  };
 }
 
 /** Row letter A..L + 1-based column number 1..12 (e.g., A1 = top-left, L12 = bottom-right). */

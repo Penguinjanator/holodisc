@@ -238,8 +238,11 @@ struct DesignToolsTests {
         for tilt in [0.0, -18, 22] {
             settings.tiltDeg = tilt
             settings.spinDeg = 47
+            let transform = settings.viewProjection(aspect: 1.4) * settings.discModel
             for p in [SIMD2(0.0, 48), SIMD2(-30, -20), SIMD2(12, 41)] {
                 let v = try #require(settings.viewPoint(disc: p, height: 3.7, aspect: 1.4))
+                let guide = try #require(DiscRenderSettings.viewPoint(disc: p, height: 3.7, transform: transform))
+                #expect(simd_distance(guide, v) < 1e-6)
                 let back = try #require(settings.discPoint(view: v, height: 3.7, aspect: 1.4))
                 #expect(simd_distance(back, p) < 0.05, "tilt \(tilt) \(p) → \(back)")
                 // Picking the lifted point on the bare disc plane lands somewhere else.

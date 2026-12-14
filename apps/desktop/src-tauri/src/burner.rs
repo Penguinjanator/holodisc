@@ -143,6 +143,9 @@ pub enum BurnStage {
 #[serde(rename_all = "camelCase")]
 pub struct BurnProgress {
     pub stage: BurnStage,
+    /// Full-image staging runs before the drive is opened. Written counts stay zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_percent: Option<u8>,
     pub clusters_written: u64,
     pub total_clusters: u64,
     pub bytes_written: u64,
@@ -161,6 +164,19 @@ pub struct BurnProgress {
 pub type ExpectedDrive = (String, String, String, String, BurnSpeed);
 
 impl DiscProbe {
+    // Independent of the optional BD-R calibration profile. A drive letter or
+    // device node can be reused while a full image is being staged.
+    pub(crate) fn identifies_writer(&self) -> bool {
+        !self.product.trim_matches(|c: char| c.is_whitespace() || c == '\0').is_empty()
+    }
+
+    fn matches_selection(&self, selected: &Self) -> bool {
+        selected.ready && selected.is_blank && selected.identifies_writer()
+            && self.vendor == selected.vendor && self.product == selected.product
+            && self.revision == selected.revision && self.profile == selected.profile
+            && self.media_id == selected.media_id && self.free_blocks == selected.free_blocks
+    }
+
     fn matches_drive(&self, expected: &ExpectedDrive, speed: BurnSpeed) -> bool {
         let normalize = |text: &str| text.trim().to_ascii_uppercase();
         self.ready && self.is_blank && self.profile == crate::mmc::PROFILE_BD_R_SRM
@@ -177,6 +193,7 @@ pub struct BurnSession<'a> {
     poll_interval: Duration,
     expected_format: Option<DiscFormat>,
     expected_drive: Option<ExpectedDrive>,
+    selected_disc: Option<DiscProbe>,
 }
 
 impl<'a> BurnSession<'a> {
@@ -186,6 +203,7 @@ impl<'a> BurnSession<'a> {
             poll_interval: Duration::from_millis(250),
             expected_format: None,
             expected_drive: None,
+            selected_disc: None,
         }
     }
 
@@ -199,6 +217,11 @@ impl<'a> BurnSession<'a> {
         self
     }
 
+    pub(crate) fn with_selected_disc(mut self, selected: Option<DiscProbe>) -> Self {
+        self.selected_disc = selected;
+        self
+    }
+
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
@@ -209,9 +232,13 @@ impl<'a> BurnSession<'a> {
         cdb: &[u8],
         buf: &mut [u8],
         timeout_ms: u32,
-    ) -> ScsiResult {
+        cancelled: impl Fn() -> bool,
+    ) -> Option<ScsiResult> {
         let retry_sleep = self.poll_interval.min(Duration::from_millis(25));
         for attempt in 0..800 {
+            // A read or a busy-drive retry can take seconds. Never send the
+            // next buffer if Cancel arrived while waiting.
+            if cancelled() { return None; }
             let res = self.transport.execute(
                 cdb,
                 TransferDirection::Write,
@@ -219,7 +246,7 @@ impl<'a> BurnSession<'a> {
                 timeout_ms,
             );
             if res.ok {
-                return res;
+                return Some(res);
             }
             if let Some(sense) = res.sense {
                 if sense.is_becoming_ready() && attempt < 799 {
@@ -227,9 +254,9 @@ impl<'a> BurnSession<'a> {
                     continue;
                 }
             }
-            return res;
+            return Some(res);
         }
-        ScsiResult::transport_err("Drive stayed busy during write past retry window")
+        Some(ScsiResult::transport_err("Drive stayed busy during write past retry window"))
     }
 
     /// Send `cdb` exactly once, then poll TEST UNIT READY while the drive reports "becoming
@@ -629,7 +656,7 @@ impl<'a> BurnSession<'a> {
 
         let warning = if let Some(err) = config_error.as_deref() {
             Some(format!(
-                "Could not read the current disc profile ({err}). Insert a blank 25 GB BD-R or 4.7 GB DVD-R / DVD+R and probe again."
+                "Could not read the current disc profile ({err}). Insert a blank BD-R, DVD-R, DVD+R, CD-R or CD-RW and select Refresh drives."
             ))
         } else if detected_format.is_none() {
             Some(format!(
@@ -782,6 +809,7 @@ impl<'a> BurnSession<'a> {
             let radius_mm = estimate_radius_mm(clusters_written, format);
             let p = BurnProgress {
                 stage,
+                preparation_percent: None,
                 clusters_written,
                 total_clusters,
                 bytes_written,
@@ -799,6 +827,10 @@ impl<'a> BurnSession<'a> {
             p
         };
 
+        let cancelled = || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let stop_before_write = |format, cb: &mut F| {
+            emit(BurnStage::Cancelled, 0, false, format, "Cancelled before writing. The disc is unchanged.", cb)
+        };
         emit(
             BurnStage::Probing,
             0,
@@ -807,10 +839,17 @@ impl<'a> BurnSession<'a> {
             "Probing optical drive and blank media...",
             &mut on_progress,
         );
+        if cancelled() {
+            return Ok(stop_before_write(self.expected_format.unwrap_or(DiscFormat::Bdr), &mut on_progress));
+        }
         let probe = self.probe()?;
+        if cancelled() {
+            return Ok(stop_before_write(probe.detected_format.unwrap_or(DiscFormat::Bdr), &mut on_progress));
+        }
         // Staging can take minutes. Recheck the device and medium under the final
         // exclusive handle before configuring the writer or sending any data.
-        if self.expected_drive.as_ref().is_some_and(|expected| !probe.matches_drive(expected, speed)) {
+        if self.selected_disc.as_ref().is_some_and(|selected| !probe.matches_selection(selected))
+            || self.expected_drive.as_ref().is_some_and(|expected| !probe.matches_drive(expected, speed)) {
             return Err("The drive or disc changed. Refresh the drive before burning.".into());
         }
         let format = probe.detected_format.ok_or_else(|| {
@@ -926,6 +965,9 @@ impl<'a> BurnSession<'a> {
             "Configuring write speed...",
             &mut on_progress,
         );
+        if cancelled() {
+            return Ok(stop_before_write(format, &mut on_progress));
+        }
         // Max resolves to the drive's GET PERFORMANCE maximum, else CD 12x / DVD 8x / BD 12x, so
         // the speed command never carries the u32::MAX "Max" sentinel (parity with
         // OpticalBurner.swift `resolvedKilobytesPerSecond`, where `.max` is 12).
@@ -979,6 +1021,9 @@ impl<'a> BurnSession<'a> {
             "Calibrating laser write power (OPC)...",
             &mut on_progress,
         );
+        if cancelled() {
+            return Ok(stop_before_write(format, &mut on_progress));
+        }
         self.run_optional(
             "SEND OPC INFORMATION",
             &send_opc_information(true),
@@ -1042,35 +1087,7 @@ impl<'a> BurnSession<'a> {
         };
         let mut last_emit = Instant::now();
 
-        while clusters_written < total_clusters {
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    // The burn stops either way; a failed flush is reported, not hidden.
-                    let message = match self.run_once_and_poll_ready(
-                        "SYNCHRONIZE CACHE",
-                        &synchronize_cache(false),
-                        TransferDirection::None,
-                        None,
-                        120_000,
-                        120,
-                    ) {
-                        Ok(()) => "Burn cancelled; drive cache flushed.".to_string(),
-                        Err(failure) => format!(
-                            "Burn cancelled, but the drive cache flush did not complete ({}).",
-                            failure.message
-                        ),
-                    };
-                    return Ok(emit(
-                        BurnStage::Cancelled,
-                        clusters_written,
-                        used_write10_fallback,
-                        format,
-                        message.as_str(),
-                        &mut on_progress,
-                    ));
-                }
-            }
-
+        'batches: while clusters_written < total_clusters && !cancelled() {
             let count = ((total_clusters - clusters_written) as usize).min(batch_clusters);
             let byte_len = count * PAYLOAD_BYTES_PER_CLUSTER;
             reader
@@ -1102,11 +1119,15 @@ impl<'a> BurnSession<'a> {
                 } else {
                     ("WRITE(10)", write10(lba, sector_len as u16))
                 };
-                let res = self.exec_write_retry(
+                let Some(res) = self.exec_write_retry(
                     &cdb,
                     &mut batch_buf[byte_start..byte_start + chunk_bytes],
                     120_000,
-                );
+                    cancelled,
+                ) else {
+                    clusters_written += offset_clusters as u64;
+                    break 'batches;
+                };
                 if res.ok {
                     if res.bytes_transferred != chunk_bytes {
                         return Err(format!(
@@ -1153,6 +1174,27 @@ impl<'a> BurnSession<'a> {
                     &mut on_progress,
                 );
             }
+        }
+
+        if clusters_written < total_clusters {
+            // Flush only the batches the drive actually accepted. Do not close
+            // or eject a partial recording, even if flushing fails.
+            let message = if clusters_written == 0 {
+                "Cancelled before writing.".to_string()
+            } else {
+                match self.run_once_and_poll_ready(
+                    "SYNCHRONIZE CACHE", &synchronize_cache(false),
+                    TransferDirection::None, None, 120_000, 120,
+                ) {
+                    Ok(()) => "Burn cancelled; drive cache flushed.".to_string(),
+                    Err(failure) => format!(
+                        "Burn cancelled, but the drive cache flush did not complete ({}).",
+                        failure.message
+                    ),
+                }
+            };
+            return Ok(emit(BurnStage::Cancelled, clusters_written, used_write10_fallback,
+                format, &message, &mut on_progress));
         }
 
         // SYNCHRONIZE CACHE
@@ -1912,6 +1954,82 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("spare areas"));
+    }
+
+    #[test]
+    fn writer_or_media_swap_after_staging_blocks_uncalibrated_burns() {
+        for profile in [PROFILE_BD_R_SRM, PROFILE_DVD_R_SEQ, PROFILE_DVD_PLUS_R,
+                        crate::mmc::PROFILE_CD_R, crate::mmc::PROFILE_CD_RW] {
+            let mut drive = VirtualBurnerTransport::new(profile);
+            let checked = BurnSession::new(&mut drive).probe().unwrap();
+            assert!(checked.ready, "{profile}: {:?}", checked.warning);
+            assert!(checked.matches_selection(&checked));
+            for change in 0..6 {
+                let mut selected = checked.clone();
+                match change {
+                    0 => selected.product = "Different writer".into(),
+                    1 => selected.vendor = "Another vendor".into(),
+                    2 => selected.revision = "9.99".into(),
+                    3 => selected.media_id = Some("Different stock".into()),
+                    4 => selected.free_blocks = Some(1),
+                    _ => selected.profile = 0,
+                }
+                let mut iso = Cursor::new(vec![0u8; PAYLOAD_BYTES_PER_CLUSTER]);
+                let err = BurnSession::new(&mut drive).with_selected_disc(Some(selected))
+                    .burn_iso_reader(&mut iso, PAYLOAD_BYTES_PER_CLUSTER as u64, BurnSpeed::Max,
+                        true, None, |_| {}).unwrap_err();
+                assert!(err.contains("drive or disc changed"));
+                assert_eq!(iso.position(), 0);
+            }
+            assert_eq!(drive.bytes_written, 0);
+            assert!(!drive.finalized && !drive.ejected);
+            assert!(!drive.recorded_log().iter().any(|c| matches!(c[0], 0x54 | 0x2a | 0xaa | 0x5b)));
+        }
+    }
+
+    #[test]
+    fn cancel_during_first_read_never_sends_the_buffer_or_finalizes() {
+        struct DelayedRead(Arc<AtomicBool>);
+        impl Read for DelayedRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(0);
+                self.0.store(true, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+        let mut drive = VirtualBurnerTransport::new(PROFILE_BD_R_SRM);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = DelayedRead(cancel.clone());
+        let result = BurnSession::new(&mut drive).burn_iso_reader(
+            &mut reader, PAYLOAD_BYTES_PER_CLUSTER as u64, BurnSpeed::X2, true,
+            Some(&cancel), |_| {},
+        ).unwrap();
+        assert_eq!(result.stage, BurnStage::Cancelled);
+        assert_eq!(result.clusters_written, 0);
+        assert_eq!(drive.bytes_written, 0);
+        assert!(!drive.finalized && !drive.ejected);
+        assert!(!drive.recorded_log().iter().any(|c| matches!(c[0], 0x2a | 0xaa | 0x35 | 0x5b)));
+    }
+
+    #[test]
+    fn cancellation_before_opc_leaves_the_blank_disc_untouched() {
+        for stage in [BurnStage::Probing, BurnStage::SettingSpeed, BurnStage::Calibrating] {
+            let mut drive = VirtualBurnerTransport::new(PROFILE_BD_R_SRM);
+            let mut iso = Cursor::new(vec![0u8; PAYLOAD_BYTES_PER_CLUSTER]);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let result = BurnSession::new(&mut drive).burn_iso_reader(
+                &mut iso, PAYLOAD_BYTES_PER_CLUSTER as u64, BurnSpeed::X2, true,
+                Some(&cancel), |p| {
+                    if p.stage == stage { cancel.store(true, Ordering::Relaxed); }
+                },
+            ).unwrap();
+            assert_eq!(result.stage, BurnStage::Cancelled);
+            assert_eq!(drive.bytes_written, 0);
+            assert_eq!(iso.position(), 0);
+            assert!(!drive.finalized && !drive.ejected);
+            // No send OPC, write, cache flush or close track.
+            assert!(!drive.recorded_log().iter().any(|c| matches!(c[0], 0x54 | 0x2a | 0xaa | 0x35 | 0x5b)));
+        }
     }
 
     #[test]

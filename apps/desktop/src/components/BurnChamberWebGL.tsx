@@ -9,15 +9,14 @@ export interface BurnChamberWebGLProps {
   writtenRadiusMm: number;
   innerRadiusMm: number;
   outerRadiusMm: number;
-  /** 0 = preparing/calibrating, 1 = writing, 2 = finalizing, 3 = completed, 4 = stopped/failed */
+  /** 0 = calibrating, 1 = writing, 2 = finalizing, 3 = completed, 4 = stopped/failed, 5 = preparing image */
   stageCode: number;
   /** Camera pitch in degrees from overhead [0, 68]. */
   cameraPitchDeg: number;
   /** Camera yaw orbit in degrees. */
   cameraYawDeg: number;
   /**
-   * Mixtape data band in field design radius (mm), or null when the plan has no media region.
-   * Radial texel rows whose center radius falls inside the band render as the sapphire media band.
+   * Mixtape data band in physical disc millimeters. It can sit outside the artwork texture.
    */
   mediaBandMm?: [number, number] | null;
   onFallback?: () => void;
@@ -52,6 +51,7 @@ uniform float uInnerRadiusMm;
 uniform float uOuterRadiusMm;
 uniform float uFieldMinMm;
 uniform float uFieldMaxMm;
+uniform vec2 uMediaBandMm;
 uniform float uLaserIntensity;
 uniform float uCompletionPulse;
 uniform float uHeadAngleRad;
@@ -82,11 +82,13 @@ float sdSegment(vec2 p, vec2 a, vec2 b) {
 
 vec4 sampleDiscField(vec2 pXY) {
   float rq = length(pXY);
+  if (rq >= uMediaBandMm.x && rq <= uMediaBandMm.y) return vec4(0.0, 0.0, 1.0, 0.5);
+  if (rq < uFieldMinMm || rq > uFieldMaxMm) return vec4(0.0, 0.0, 0.0, 0.5);
   float thetaQ = atan(pXY.y, pXY.x) - uSpinAngle;
   // The NPOT field texture uses CLAMP_TO_EDGE (WebGL1 has no REPEAT for NPOT), so the shader wraps
   // the angle itself; the texture's wrap columns keep LINEAR filtering seamless across theta = 0.
   float uTex = fract(thetaQ / TAU + 1.0) * uFieldUMap.x + uFieldUMap.y;
-  float vTex = clamp((rq - uFieldMinMm) / max(uFieldMaxMm - uFieldMinMm, 0.1), 0.0, 1.0);
+  float vTex = clamp((rq - uFieldMinMm) / max(uFieldMaxMm - uFieldMinMm, 0.000001), 0.0, 1.0);
   return texture2D(uFieldTex, vec2(uTex, vTex));
 }
 
@@ -447,8 +449,10 @@ void main() {
 
 const CONTEXT_ATTRIBUTES: WebGLContextAttributes = {
   alpha: false,
-  antialias: true,
+  // The fragment shader covers the whole canvas with one triangle.
+  antialias: false,
   powerPreference: "high-performance",
+  failIfMajorPerformanceCaveat: true,
 };
 
 /** Wait this long for "webglcontextrestored" before handing over to the 2D fallback. */
@@ -467,6 +471,7 @@ const UNIFORM_NAMES = [
   "uOuterRadiusMm",
   "uFieldMinMm",
   "uFieldMaxMm",
+  "uMediaBandMm",
   "uLaserIntensity",
   "uCompletionPulse",
   "uHeadAngleRad",
@@ -488,23 +493,28 @@ interface ChamberResources {
   uniforms: ChamberUniforms;
 }
 
-interface FieldTextureInput {
-  field: ComposedStudioField;
-  /** Mixtape band in field design radius (mm); both null when there is no media band. */
-  bandLoMm: number | null;
-  bandHiMm: number | null;
-}
-
 /** G byte per studioEngine tint code (all 9 `TINT_HUE_BIAS` tints; unknown codes read neutral). */
 const TINT_G_BYTES = Uint8Array.from({ length: 256 }, (_, code) => Math.round(tintPhaseNorm(code) * 255));
 
 /** webgl2 -> webgl -> experimental-webgl; every shader here is GLSL ES 1.00 so it compiles on all three. */
-function acquireChamberContext(canvas: HTMLCanvasElement): WebGLRenderingContext | null {
-  return (
+export function acquireChamberContext(canvas: HTMLCanvasElement): WebGLRenderingContext | null {
+  const gl = (
     canvas.getContext("webgl2", CONTEXT_ATTRIBUTES) ||
     canvas.getContext("webgl", CONTEXT_ATTRIBUTES) ||
     (canvas.getContext("experimental-webgl", CONTEXT_ATTRIBUTES) as WebGLRenderingContext | null)
   );
+  if (!gl) return null;
+  // A virtual display can offer WebGL via a CPU rasterizer even when the
+  // performance hint is set. Leave the CPU available to the optical encoder.
+  // This value stays local and is never logged or saved.
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  if (info) {
+    const renderer = String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL));
+    if (/SwiftShader|llvmpipe|softpipe|swrast|software rasterizer|Microsoft Basic Render Driver|\bWARP\b/i.test(renderer)) {
+      return null;
+    }
+  }
+  return gl;
 }
 
 function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
@@ -582,24 +592,19 @@ function normalizeMediaBand(band: [number, number] | null | undefined): [number,
 }
 
 /**
- * Upload the polar field as RGBA8 (R brightness, G tint spectral phase, B Mixtape media band,
+ * Upload the polar field as RGBA8 (R brightness, G tint spectral phase, B reserved,
  * A depth). Rows are radial bins; columns are the angular bins plus one wrap column on each side
  * (copies of the opposite angular edge). The texture is NPOT, so it must use CLAMP_TO_EDGE with
  * non-mipmapped LINEAR filtering: WebGL1 treats NPOT + REPEAT as incomplete and samples black
  * (Linux WebKitGTK / Mesa / VirGL). The wrap columns make the clamped lookup match REPEAT exactly.
  * Returns the angular bin count for the shader's `uFieldUMap`.
  */
-function uploadFieldTexture(gl: WebGLRenderingContext, tex: WebGLTexture, input: FieldTextureInput): number {
-  const f = input.field;
+function uploadFieldTexture(gl: WebGLRenderingContext, tex: WebGLTexture, f: ComposedStudioField): number {
   const w = Math.max(1, f.angularBins);
   const h = Math.max(1, f.radialBins);
   const rowTexels = w + 2;
   const pixels = new Uint8Array(rowTexels * h * 4);
-  const bandLo = input.bandLoMm ?? Number.POSITIVE_INFINITY;
-  const bandHi = input.bandHiMm ?? Number.NEGATIVE_INFINITY;
   for (let j = 0; j < h; j++) {
-    const rMm = f.rMinMm + ((j + 0.5) / h) * (f.rMaxMm - f.rMinMm);
-    const media = rMm >= bandLo && rMm <= bandHi ? 255 : 0;
     const rowOut = j * rowTexels * 4;
     for (let i = 0; i < w; i++) {
       const k = j * w + i;
@@ -609,7 +614,6 @@ function uploadFieldTexture(gl: WebGLRenderingContext, tex: WebGLTexture, input:
       const o = rowOut + (i + 1) * 4;
       pixels[o] = Math.round(b * 255);
       pixels[o + 1] = TINT_G_BYTES[f.tintMap[k] ?? 0];
-      pixels[o + 2] = media;
       pixels[o + 3] = Math.round(dNorm * 255);
     }
     // Left wrap column = last angular bin, right wrap column = first angular bin.
@@ -626,6 +630,11 @@ function uploadFieldTexture(gl: WebGLRenderingContext, tex: WebGLTexture, input:
   return w;
 }
 
+// Staging and stopped jobs have no moving parts. A drag can still ease into place.
+export function needsChamberFrame(stageCode: number, pitchError: number, yawError: number): boolean {
+  return (stageCode !== 4 && stageCode !== 5) || Math.abs(pitchError) > 0.0001 || Math.abs(yawError) > 0.0001;
+}
+
 export function BurnChamberWebGL({
   field,
   format,
@@ -639,8 +648,12 @@ export function BurnChamberWebGL({
   onFallback,
 }: BurnChamberWebGLProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const redrawRef = useRef<(() => void) | null>(null);
   const [failed, setFailed] = useState(false);
 
+  const band = normalizeMediaBand(mediaBandMm);
+  const bandLoMm = band?.[0] ?? -1;
+  const bandHiMm = band?.[1] ?? -1;
   const stateRef = useRef({
     format,
     writtenRadiusMm,
@@ -651,6 +664,8 @@ export function BurnChamberWebGL({
     cameraYawDeg,
     fieldMinMm: field.rMinMm,
     fieldMaxMm: field.rMaxMm,
+    bandLoMm,
+    bandHiMm,
   });
 
   stateRef.current = {
@@ -663,16 +678,13 @@ export function BurnChamberWebGL({
     cameraYawDeg,
     fieldMinMm: field.rMinMm,
     fieldMaxMm: field.rMaxMm,
+    bandLoMm,
+    bandHiMm,
   };
 
-  // Band endpoints as primitives so a new array with the same values does not re-upload the texture.
-  const band = normalizeMediaBand(mediaBandMm);
-  const bandLoMm = band ? band[0] : null;
-  const bandHiMm = band ? band[1] : null;
-
-  // Latest texture inputs for the initial upload and for re-uploads after a context restore.
-  const textureInputRef = useRef<FieldTextureInput>({ field, bandLoMm, bandHiMm });
-  textureInputRef.current = { field, bandLoMm, bandHiMm };
+  // Restore from the latest field if the WebGL context is lost.
+  const textureInputRef = useRef(field);
+  textureInputRef.current = field;
 
   const onFallbackRef = useRef(onFallback);
   onFallbackRef.current = onFallback;
@@ -778,7 +790,9 @@ export function BurnChamberWebGL({
       }
 
       const targetRadius = s.stageCode === 3 ? s.outerRadiusMm : s.writtenRadiusMm;
-      smoothRadius += (targetRadius - smoothRadius) * (1 - Math.exp(-dt * 12));
+      // Stopping the animation must leave the last reported radius on screen.
+      if (s.stageCode === 4 || s.stageCode === 5) smoothRadius = targetRadius;
+      else smoothRadius += (targetRadius - smoothRadius) * (1 - Math.exp(-dt * 12));
 
       const targetPitch = (Math.min(68, Math.max(0, s.cameraPitchDeg)) * Math.PI) / 180;
       const targetYaw = (s.cameraYawDeg * Math.PI) / 180;
@@ -839,9 +853,10 @@ export function BurnChamberWebGL({
       gl.uniform1f(u.uSpinAngle, spinAngle);
       gl.uniform1f(u.uWrittenRadiusMm, smoothRadius);
       gl.uniform1f(u.uInnerRadiusMm, s.innerRadiusMm);
-      gl.uniform1f(u.uOuterRadiusMm, Math.max(s.outerRadiusMm, s.innerRadiusMm + 0.1));
+      gl.uniform1f(u.uOuterRadiusMm, Math.max(s.outerRadiusMm, s.innerRadiusMm));
       gl.uniform1f(u.uFieldMinMm, s.fieldMinMm);
-      gl.uniform1f(u.uFieldMaxMm, Math.max(s.fieldMaxMm, s.fieldMinMm + 0.1));
+      gl.uniform1f(u.uFieldMaxMm, s.fieldMaxMm);
+      gl.uniform2f(u.uMediaBandMm, s.bandLoMm, s.bandHiMm);
       gl.uniform1f(u.uLaserIntensity, laserIntensity);
       gl.uniform1f(u.uCompletionPulse, completionPulse);
       gl.uniform1f(u.uHeadAngleRad, -0.52);
@@ -851,8 +866,17 @@ export function BurnChamberWebGL({
       gl.uniform1f(u.uCameraPitch, smoothPitch);
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      raf = requestAnimationFrame(renderFrame);
+      if (needsChamberFrame(s.stageCode, targetPitch - smoothPitch, targetYaw - smoothYaw)) {
+        raf = requestAnimationFrame(renderFrame);
+      }
     };
+
+    const redraw = () => {
+      if (!raf && res && !disposed && !gaveUp) raf = requestAnimationFrame(renderFrame);
+    };
+    redrawRef.current = redraw;
+    const resize = new ResizeObserver(redraw);
+    resize.observe(canvas);
 
     const onContextLost = (event: Event) => {
       // preventDefault() tells the browser this page can rebuild, so it may fire "webglcontextrestored".
@@ -870,7 +894,7 @@ export function BurnChamberWebGL({
         return;
       }
       res = rebuilt;
-      // Re-upload the latest field + media band into the new texture, then resume the loop.
+      // Re-upload the latest field into the new texture, then resume the loop.
       attachFieldTexture(rebuilt);
       lastNow = performance.now();
       if (!raf) raf = requestAnimationFrame(renderFrame);
@@ -882,6 +906,8 @@ export function BurnChamberWebGL({
 
     return () => {
       disposed = true;
+      redrawRef.current = null;
+      resize.disconnect();
       cancelAnimationFrame(raf);
       window.clearTimeout(restoreTimer);
       canvas.removeEventListener("webglcontextlost", onContextLost);
@@ -893,14 +919,19 @@ export function BurnChamberWebGL({
     };
   }, []);
 
-  // Re-upload when the field or the media band changes (skipped while the context is lost;
+  useEffect(() => {
+    redrawRef.current?.();
+  }, [stageCode, cameraPitchDeg, cameraYawDeg, format, writtenRadiusMm, innerRadiusMm, outerRadiusMm, bandLoMm, bandHiMm]);
+
+  // Re-upload when the field changes (skipped while the context is lost;
   // the restore handler uploads the latest inputs itself).
   useEffect(() => {
     const gl = glRef.current;
     const tex = texRef.current;
     if (!gl || !tex || gl.isContextLost()) return;
-    texAngularBinsRef.current = uploadFieldTexture(gl, tex, { field, bandLoMm, bandHiMm });
-  }, [field, bandLoMm, bandHiMm]);
+    texAngularBinsRef.current = uploadFieldTexture(gl, tex, field);
+    redrawRef.current?.();
+  }, [field]);
 
   if (failed) return null;
 

@@ -100,6 +100,13 @@ struct WishboxPrintSpoolerTests {
     private final class MockDriveProvider: WishboxOpticalDriveProvider, @unchecked Sendable {
         private let lock = NSLock()
         private var calls = 0
+        private(set) var physicalLookups = 0
+        private(set) var ejections = 0
+        private(set) var lastDrive: OpticalDrive?
+        private(set) var lastFormat: DiscFormat?
+        var physicalID: UInt64? = 42
+        var mediaKind = "bdr25"
+        var nextMediaKind: String?
         var mediaReady = false
         let duringBurn: (@Sendable () async -> Void)?
         let duringEject: (@Sendable () async -> Void)?
@@ -116,21 +123,34 @@ struct WishboxPrintSpoolerTests {
         }
 
         func currentReadiness() async -> WishboxPrintSpooler.DriveReadiness {
-            let ready = lock.withLock { mediaReady }
+            let (ready, kind) = lock.withLock {
+                let kind = mediaKind
+                if let nextMediaKind { mediaKind = nextMediaKind }
+                return (mediaReady, kind)
+            }
+            let dvd = kind == "dvdr47"
             return WishboxPrintSpooler.DriveReadiness(
                 driveAttached: true,
+                driveID: 42,
+                selectedDisc: ready ? .init(vendor: "Mock", product: "Writer", revision: "1",
+                                            profile: dvd ? 0x11 : 0x41,
+                                            mediaID: dvd ? nil : "CMCMAG BA5",
+                                            freeBlocks: dvd ? 2_295_104 : 12_219_392) : nil,
                 driveName: "Mock BD-R Drive",
                 mediaReady: ready,
-                mediaKind: ready ? "bdr25" : "none",
-                mediaProfile: ready ? "BD-R SRM" : nil,
-                mediaId: ready ? "CMCMAG BA5" : nil,
-                freeBlocks: ready ? 12_219_392 : nil,
+                mediaKind: ready ? kind : "none",
+                mediaProfile: ready ? (dvd ? "DVD-R" : "BD-R SRM") : nil,
+                mediaId: ready ? (dvd ? "DVD TEST" : "CMCMAG BA5") : nil,
+                freeBlocks: ready ? (dvd ? 2_295_104 : 12_219_392) : nil,
                 notReadyReason: ready ? nil : "tray empty"
             )
         }
 
         func physicalDriveForBurn() async -> OpticalDrive? {
+            lock.withLock { physicalLookups += 1 }
+            guard let physicalID else { return nil }
             var drive = OpticalDrive.virtualDryRun
+            drive.id = physicalID
             drive.isVirtual = false
             return drive
         }
@@ -142,7 +162,11 @@ struct WishboxPrintSpoolerTests {
             simulatedMBs: Double?,
             onProgress: @escaping @Sendable (BurnProgress) async -> Void
         ) async -> BurnProgress? {
-            lock.withLock { calls += 1 }
+            lock.withLock {
+                calls += 1
+                lastDrive = drive
+                lastFormat = writer.plan.discFormat
+            }
             await duringBurn?()
             let progress = BurnProgress(
                 stage: .completed,
@@ -155,7 +179,10 @@ struct WishboxPrintSpoolerTests {
             return progress
         }
 
-        func eject(drive: OpticalDrive) async { await duringEject?() }
+        func eject(drive: OpticalDrive) async {
+            lock.withLock { ejections += 1 }
+            await duringEject?()
+        }
     }
 
     @Test("Spooler waits for blank disc, enforces --allow-physical-burn gate, and burns dry-run jobs with leaseToken")
@@ -215,6 +242,60 @@ struct WishboxPrintSpoolerTests {
         #expect(http.progressUpdates.last?.status == "completed")
         #expect(http.progressUpdates.last?.leaseToken == 4)
         #expect(http.progressUpdates.last?.progress == 1.0)
+        #expect(drives.lastDrive == .virtualDryRun)
+        #expect(drives.lastFormat == .bdr25)
+    }
+
+    @Test("DVD dry runs use a matching simulator and never select or eject hardware")
+    func dvdDryRun() async {
+        let http = MockHTTPClient()
+        http.shouldClaimNext = true
+        var job = dryRunJob()
+        job["ejectWhenDone"] = true
+        http.pendingJob = job
+        let drives = MockDriveProvider()
+        drives.mediaKind = "dvdr47"
+        drives.setReady(true)
+        var config = configuration(http, drives)
+        config.allowPhysicalBurn = true
+        config.terminalReceiptDirectory = nil
+
+        let snapshot = await WishboxPrintSpooler(configuration: config).tick()
+
+        #expect(drives.burnCount == 1)
+        #expect(drives.lastDrive == .virtualDVDDryRun)
+        #expect(drives.lastFormat == .dvdr47)
+        #expect(drives.physicalLookups == 0)
+        #expect(drives.ejections == 0)
+        #expect(snapshot.mediaReady)
+        #expect(snapshot.activeStage == "Completed")
+        #expect(http.progressUpdates.last?.status == "completed")
+    }
+
+    @Test("A changed disc, a removed drive or a replacement drive cannot receive a queued print")
+    func changedPhysicalTarget() async {
+        for id: UInt64? in [42, nil, 43] {
+            let http = MockHTTPClient()
+            http.shouldClaimNext = true
+            var job = dryRunJob()
+            job["dryRun"] = false
+            job["ejectWhenDone"] = true
+            http.pendingJob = job
+            let drives = MockDriveProvider()
+            drives.setReady(true)
+            drives.physicalID = id
+            if id == 42 { drives.nextMediaKind = "dvdr47" }
+            var config = configuration(http, drives)
+            config.allowPhysicalBurn = true
+            config.terminalReceiptDirectory = nil
+
+            let snapshot = await WishboxPrintSpooler(configuration: config).tick()
+
+            #expect(!snapshot.mediaReady)
+            #expect(drives.burnCount == 0)
+            #expect(drives.ejections == 0)
+            #expect(http.progressUpdates.map(\.status) == ["failed"])
+        }
     }
 
     @Test("A rejected or ambiguous burn start leaves the drive idle")

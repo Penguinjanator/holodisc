@@ -2,6 +2,7 @@ import AppKit
 import HoloDiscCore
 import Metal
 import MetalKit
+@preconcurrency import ScreenCaptureKit
 import SwiftUI
 
 /// Headless / locked-display visual QA harness triggered ONLY when `--snapshot-qa <outputDir>`
@@ -86,7 +87,7 @@ enum StudioSnapshotQA {
             try? await Task.sleep(for: .milliseconds(100))
         }
         try? await Task.sleep(for: .milliseconds(250))
-        saveWindow(window, model: model, to: outputDir.appending(path: "00-home-menu.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "00-home-menu.png"))
 
         // 1. Main Studio window — Design mode, Disc Settings (3D Stereo)
         model.showHome = false
@@ -99,7 +100,7 @@ enum StudioSnapshotQA {
         model.status = nil
         await waitForCompose(model)
         try? await Task.sleep(for: .milliseconds(450))
-        saveWindow(window, model: model, to: outputDir.appending(path: "01-main-studio-design.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "01-main-studio-design.png"))
 
         // 2. Selected Layer state — 3D Star with Radial Symmetry active (tests Liquid Glass buttons, Symmetry contrast, Spacing slider, ? tooltips)
         if let starID = model.project.layers.first(where: { $0.kind == .model3D })?.id ?? model.project.layers.first?.id {
@@ -109,26 +110,26 @@ enum StudioSnapshotQA {
         model.status = nil
         await waitForCompose(model)
         try? await Task.sleep(for: .milliseconds(450))
-        saveWindow(window, model: model, to: outputDir.appending(path: "02-selected-layer.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "02-selected-layer.png"))
 
         // 3. AI Disc Designer panel open
         model.openDesignAgent()
         model.status = nil
         try? await Task.sleep(for: .milliseconds(450))
-        saveWindow(window, model: model, to: outputDir.appending(path: "03-ai-designer.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "03-ai-designer.png"))
 
         // 4. Burn Disc sheet open
         model.inspectorTab = .inspector
         model.showBurnSheet = true
         try? await Task.sleep(for: .milliseconds(700))
-        saveWindow(window, model: model, to: outputDir.appending(path: "04-burn-sheet.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "04-burn-sheet.png"))
 
         // 5. Depth Hologram sheet open (verify always-visible Depth Engine row)
         model.showBurnSheet = false
         try? await Task.sleep(for: .milliseconds(300))
         model.showDepthSheet = true
         try? await Task.sleep(for: .milliseconds(500))
-        saveWindow(window, model: model, to: outputDir.appending(path: "05-depth-sheet.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "05-depth-sheet.png"))
 
         // 6. Light Mode studio check
         model.showDepthSheet = false
@@ -136,8 +137,19 @@ enum StudioSnapshotQA {
         let previousAppearance = AppearanceManager.shared.selected
         AppearanceManager.shared.selected = .light
         try? await Task.sleep(for: .milliseconds(450))
-        saveWindow(window, model: model, to: outputDir.appending(path: "06-light-mode.png"))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "06-light-mode.png"))
         AppearanceManager.shared.selected = previousAppearance
+
+        // Cover the narrow remote desktop that exposed the clipped split view.
+        let previousFrame = window.frame
+        window.setFrame(NSRect(x: 0, y: 0, width: 1024, height: 700), display: true)
+        try? await Task.sleep(for: .milliseconds(500))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "07-compact-design.png"))
+        model.mode = .animate
+        try? await Task.sleep(for: .milliseconds(450))
+        await saveWindow(window, model: model, to: outputDir.appending(path: "08-compact-motion.png"))
+        model.mode = .design
+        window.setFrame(previousFrame, display: true)
 
         // Clear unsaved flag so termination doesn't prompt
         model.newProject()
@@ -150,11 +162,52 @@ enum StudioSnapshotQA {
         }
     }
 
-    private static func saveWindow(_ window: NSWindow, model: StudioModel, to url: URL) {
+    // AppKit's cached drawing misses the composited sidebar and inspector on macOS 26.
+    // Ask only for this process's content. Never enumerate or capture other apps or a display.
+    @available(macOS 14.4, *)
+    private static func studioImage(_ window: NSWindow) async throws -> CGImage? {
+        let ownWindows = try await SCShareableContent.currentProcess.windows
+        guard let target = ownWindows.first(where: { Int($0.windowID) == window.windowNumber }) else {
+            return nil
+        }
+        // A 2x request on a 1x display adds empty pixels at the right and bottom.
+        // Keep the entire output at the window's native resolution.
+        let filter = SCContentFilter(desktopIndependentWindow: target)
+        let scale = CGFloat(filter.pointPixelScale)
+        let size = filter.contentRect.size
+        guard scale > 0, size.width > 0, size.height > 0 else { return nil }
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int((size.width * scale).rounded())
+        configuration.height = Int((size.height * scale).rounded())
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        return try await SCScreenshotManager.captureImage(
+            contentFilter: filter,
+            configuration: configuration
+        )
+    }
+
+    private static func saveWindow(_ window: NSWindow, model: StudioModel, to url: URL) async {
         guard let themeFrame = window.contentView?.superview else { return }
+        // Flush pending SwiftUI layout before a headless snapshot, even when occluded.
+        window.contentView?.needsLayout = true
         themeFrame.layoutSubtreeIfNeeded()
-        let bounds = themeFrame.bounds
+        window.displayIfNeeded()
+        if #available(macOS 14.4, *), window.sheets.isEmpty {
+            do {
+                if let image = try await studioImage(window),
+                   let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+                    try png.write(to: url, options: .atomic)
+                    print("[QA] Saved Studio window \(url.path) (\(image.width)x\(image.height))")
+                    return
+                }
+            } catch {
+                fputs("[QA] Studio window capture unavailable: \(error.localizedDescription)\n", stderr)
+            }
+        }
+        // Keep the offscreen Metal fallback for older systems and attached sheets.
         let scale: CGFloat = 2.0
+        let bounds = themeFrame.bounds
         let pxW = max(1, Int((bounds.width * scale).rounded()))
         let pxH = max(1, Int((bounds.height * scale).rounded()))
 
@@ -322,7 +375,7 @@ enum StudioSnapshotQA {
         return rep.cgImage
     }
 
-    private static func findMTKView(in view: NSView) -> BenchMTKView? {
+    static func findMTKView(in view: NSView) -> BenchMTKView? {
         if let mtk = view as? BenchMTKView { return mtk }
         for sub in view.subviews {
             if let found = findMTKView(in: sub) { return found }

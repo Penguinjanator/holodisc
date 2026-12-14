@@ -833,6 +833,10 @@ mod tests {
         assert_eq!(profile_name(PROFILE_BD_R_SRM), "BD-R SRM");
         assert_eq!(profile_name(PROFILE_DVD_R_SEQ), "DVD-R Sequential");
         assert_eq!(profile_name(PROFILE_DVD_PLUS_R), "DVD+R");
+        assert_eq!(profile_name(0x001A), "DVD+RW");
+        for profile in [PROFILE_DVD_RW_RO, PROFILE_DVD_RW_SEQ, PROFILE_DVD_PLUS_RW] {
+            assert_eq!(detected_format_for_profile(profile), None);
+        }
         assert_eq!(
             detected_format_for_profile(PROFILE_BD_R_SRM),
             Some(DiscFormat::Bdr)

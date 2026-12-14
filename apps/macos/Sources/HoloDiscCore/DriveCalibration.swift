@@ -98,12 +98,26 @@ public struct DriveTestImage: Sendable {
         case calibration = "HD_DRIVE_TEST"
         case registration = "HD_FP_CAL"
         case parallax = "HD_FP_EXPERIMENT"
+        #if HOLODISC_NIGHTLY
+        case radial = "HD_FP_RADIAL"
+
+        public var viewingInstruction: String? {
+            switch self {
+            case .radial: "Center a 532 nm point light 530 mm above the disc."
+            case .parallax: "Place a 532 nm point light 530 mm above the disc, 60 mm to the right of center."
+            case .calibration, .registration: nil
+            }
+        }
+        #endif
 
         var clusters: Int {
             switch self {
             case .calibration: 131_072
             case .registration: 8_192
             case .parallax: BD.clustersPerLayer
+            #if HOLODISC_NIGHTLY
+            case .radial: BD.clustersPerLayer
+            #endif
             }
         }
     }
@@ -163,6 +177,12 @@ public struct DriveTestImage: Sendable {
               pvd[128..<132].elementsEqual([0, 8, 8, 0]) else { throw Self.invalidImage }
         try file.seek(toOffset: 0)
         let systemID = identifier(8)
+        #if HOLODISC_NIGHTLY
+        if kind == .radial {
+            guard systemID == "HD_BA5_532NM_R0_Z530" else { throw Self.invalidImage }
+            return (kind, .cmcmagBA5)
+        }
+        #endif
         if kind != .calibration {
             guard systemID == "MACOS" else { throw Self.invalidImage }
             return (kind, .cmcmagBA5)

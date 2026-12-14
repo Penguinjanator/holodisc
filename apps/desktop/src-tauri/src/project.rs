@@ -4,11 +4,16 @@
 //! `HDM1` meshes + optional `thumbnail.png`).
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "project_artwork.rs"]
+mod artwork;
+pub use artwork::{ImageArtwork, ProjectAnimation};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -197,10 +202,15 @@ pub struct HoloDiscLayer {
     /// Package-relative binary mesh reference (`assets/<name>.hdm1` or `assets/<name>.bin`).
     #[serde(default)]
     pub mesh: Option<String>,
+    /// Project geometry is already in layer units. Only legacy raw OBJ imports need normalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_space: Option<String>,
     #[serde(default)]
     pub text: Option<CurvedTextSpec>,
     #[serde(default)]
     pub image_data_url: Option<String>,
+    #[serde(flatten)]
+    pub image: ImageArtwork,
 }
 
 fn default_true() -> bool {
@@ -238,9 +248,12 @@ pub struct HoloDiscProject {
     /// Optional multi-disc holographic wall grid (`cols`, `rows`, `gapMm`, `tileStatus`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_grid: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<ProjectAnimation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<serde_json::Value>,
     #[serde(default = "default_views")]
     pub views: u32,
-    #[serde(default)]
     pub layers: Vec<HoloDiscLayer>,
 }
 
@@ -285,6 +298,8 @@ impl Default for HoloDiscProject {
             stereo_projection_mode: Some(serde_json::json!({ "uprightTopArc": {} })),
             trim_unused_outer_margin: false,
             tile_grid: None,
+            animation: None,
+            media: Vec::new(),
             views: default_views(),
             layers: Vec::new(),
         }
@@ -367,6 +382,10 @@ pub fn default_assets_dir() -> PathBuf {
 // HDM1 Binary Mesh Codec (cross-platform macOS <-> Windows/Linux)
 // =========================================================================
 
+const MAX_MESH_VERTICES: usize = 2_000_000;
+const MAX_MESH_INDICES: usize = 6_000_000;
+const MAX_MESH_BYTES: u64 = (12 + MAX_MESH_VERTICES * 24 + MAX_MESH_INDICES * 4) as u64;
+
 /// Encode Wavefront OBJ text into the compact `HDM1` binary mesh format.
 pub fn encode_obj_to_hdm1(obj_text: &str) -> Result<Vec<u8>, String> {
     let mut verts: Vec<[f32; 3]> = Vec::new();
@@ -374,49 +393,40 @@ pub fn encode_obj_to_hdm1(obj_text: &str) -> Result<Vec<u8>, String> {
     let mut indices: Vec<u32> = Vec::new();
 
     for line in obj_text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("v ") {
-            let nums: Vec<f32> = rest
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok())
-                .collect();
-            if nums.len() >= 3 {
-                verts.push([nums[0], nums[1], nums[2]]);
+        let mut fields = line.split('#').next().unwrap_or("").split_whitespace();
+        let record = fields.next();
+        if matches!(record, Some("v" | "vn")) {
+            let mut xyz = [0.0; 3];
+            for component in &mut xyz {
+                *component = fields.next().and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite()).ok_or("Invalid OBJ coordinate")?;
             }
-        } else if let Some(rest) = trimmed.strip_prefix("vn ") {
-            let nums: Vec<f32> = rest
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok())
-                .collect();
-            if nums.len() >= 3 {
-                parsed_normals.push([nums[0], nums[1], nums[2]]);
+            let vectors = if record == Some("v") { &mut verts } else { &mut parsed_normals };
+            if vectors.len() >= MAX_MESH_VERTICES {
+                return Err("OBJ exceeds the supported number of vertices or normals".into());
             }
-        } else if let Some(rest) = trimmed.strip_prefix("f ") {
+            vectors.push(xyz);
+        } else if record == Some("f") {
             let mut face: Vec<u32> = Vec::new();
-            for tok in rest.split_whitespace() {
+            for tok in fields {
                 let first = tok.split('/').next().unwrap_or("");
-                if let Ok(idx) = first.parse::<i64>() {
-                    let resolved = if idx < 0 {
-                        (verts.len() as i64) + idx
-                    } else {
-                        idx - 1
-                    };
-                    if resolved >= 0 && (resolved as usize) < verts.len() {
-                        face.push(resolved as u32);
-                    }
+                let idx = first.parse::<i64>().map_err(|_| "Invalid OBJ vertex index")?;
+                let resolved = if idx < 0 { verts.len() as i64 + idx } else { idx - 1 };
+                if resolved < 0 || resolved >= verts.len() as i64 {
+                    return Err("OBJ face references a missing vertex".into());
                 }
+                face.push(resolved as u32);
             }
-            if face.len() >= 3 {
-                for k in 1..(face.len() - 1) {
-                    indices.push(face[0]);
-                    indices.push(face[k]);
-                    indices.push(face[k + 1]);
-                }
+            if face.len() < 3 || face.len() - 2 > (MAX_MESH_INDICES - indices.len()) / 3 {
+                return Err("Invalid or oversized OBJ face".into());
+            }
+            for k in 1..(face.len() - 1) {
+                indices.extend_from_slice(&[face[0], face[k], face[k + 1]]);
             }
         }
     }
 
-    if verts.is_empty() || indices.is_empty() {
+    if verts.len() < 3 || indices.is_empty() {
         return Err("OBJ mesh has no valid vertices or faces".to_string());
     }
 
@@ -464,6 +474,9 @@ pub fn encode_obj_to_hdm1(obj_text: &str) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&v[2].to_le_bytes());
     }
     for n in &normals {
+        if !n.iter().all(|v| v.is_finite()) {
+            return Err("Invalid OBJ normal".into());
+        }
         out.extend_from_slice(&n[0].to_le_bytes());
         out.extend_from_slice(&n[1].to_le_bytes());
         out.extend_from_slice(&n[2].to_le_bytes());
@@ -481,11 +494,11 @@ pub fn decode_hdm1_to_obj(bytes: &[u8]) -> Result<String, String> {
     }
     let v_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     let i_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if v_count == 0
+    if v_count < 3
         || i_count == 0
         || i_count % 3 != 0
-        || v_count > 2_000_000
-        || i_count > 6_000_000
+        || v_count > MAX_MESH_VERTICES
+        || i_count > MAX_MESH_INDICES
     {
         return Err(format!(
             "Unsupported HDM1 mesh counts ({v_count} verts, {i_count} indices)"
@@ -503,40 +516,83 @@ pub fn decode_hdm1_to_obj(bytes: &[u8]) -> Result<String, String> {
 
     let mut obj = String::with_capacity(v_count * 52 + i_count * 8);
     let mut off = 12;
-    for _ in 0..v_count {
-        let x = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        let y = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-        let z = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
-        off += 12;
-        obj.push_str(&format!("v {x:.5} {y:.5} {z:.5}\n"));
-    }
-    // Emit baked camera-space vertex normals (v_count * 12 bytes) so normal-guided relief meshes
-    // preserve exact macOS shading across round-trips.
-    for _ in 0..v_count {
-        let nx = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        let ny = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-        let nz = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
-        off += 12;
-        obj.push_str(&format!("vn {nx:.4} {ny:.4} {nz:.4}\n"));
+    // Keep enough digits to recover each Float32 on save, including baked normals.
+    for kind in ["v", "vn"] {
+        for _ in 0..v_count {
+            let x = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            let y = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+            let z = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+            off += 12;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err("Invalid HDM1 vertex or normal".into());
+            }
+            writeln!(obj, "{kind} {x} {y} {z}").unwrap();
+        }
     }
     for tri in 0..(i_count / 3) {
         let base = off + tri * 12;
         let a = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()) as usize;
         let b = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()) as usize;
         let c = u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
-        if a < v_count && b < v_count && c < v_count {
-            obj.push_str(&format!("f {} {} {}\n", a + 1, b + 1, c + 1));
+        if a >= v_count || b >= v_count || c >= v_count {
+            return Err("HDM1 face references a missing vertex".into());
         }
+        writeln!(obj, "f {} {} {}", a + 1, b + 1, c + 1).unwrap();
     }
     Ok(obj)
 }
 
-fn is_safe_asset_ref(reference: &str) -> bool {
+pub(crate) fn is_safe_asset_ref(reference: &str) -> bool {
     if !reference.starts_with("assets/") {
         return false;
     }
     let name = &reference["assets/".len()..];
-    !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != "." && name != ".."
+    !name.is_empty() && !name.contains(['/', '\\', ':', '\0']) && !name.ends_with(['.', ' '])
+}
+
+/// A package member must be an ordinary file under the package's own assets directory.
+/// Check the declared bounds before allocating memory for a file supplied by another user.
+pub(crate) fn read_asset(package: &Path, reference: &str, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if !is_safe_asset_ref(reference) {
+        return Err("Invalid project asset path".into());
+    }
+    let path = package.join(reference);
+    let metadata = |p: &Path| -> Result<fs::Metadata, String> {
+        let m = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return Err("Linked project asset".into());
+            }
+        }
+        Ok(m)
+    };
+    let info = metadata(&path)?;
+    if !metadata(&package.join("assets"))?.is_dir() || !info.is_file() || info.len() > limit {
+        return Err("Invalid project asset".into());
+    }
+    let mut bytes = Vec::with_capacity(info.len() as usize);
+    File::open(path).map_err(|e| e.to_string())?.take(limit + 1)
+        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != info.len() {
+        return Err("Project asset changed while reading".into());
+    }
+    Ok(bytes)
+}
+
+fn read_model(package: &Path, reference: &str, name: &str) -> Result<Vec<u8>, String> {
+    if !is_safe_asset_ref(reference) {
+        return Err("The project contains an invalid model file path. Open the original .holodisc folder.".into());
+    }
+    read_asset(package, reference, MAX_MESH_BYTES).map_err(|_| {
+        format!("HoloDisc couldn’t read the model file for “{name}”. Open the complete .holodisc folder with its assets.")
+    })
+}
+
+fn invalid_geometry(name: &str) -> String {
+    format!("The model for “{name}” has invalid geometry. Check the original file and try again.")
 }
 
 pub fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
@@ -654,35 +710,78 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_project(path: &Path) -> Result<HoloDiscProject, String> {
+/// Read the exact project before the portable loader normalizes old fields or
+/// expands mesh references. Writers must check that no content would be lost.
+pub(crate) fn read_project_json(path: &Path) -> Result<(PathBuf, String), String> {
     let json_path = resolve_project_json_path(path);
     let raw = fs::read_to_string(&json_path)
         .map_err(|e| format!("Could not read project '{}': {e}", json_path.display()))?;
-    let mut project: HoloDiscProject =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid HoloDisc project JSON: {e}"))?;
+    Ok((json_path, raw))
+}
+
+fn validate_version(version: u32) -> Result<(), String> {
+    if version != default_schema_version() {
+        return Err("This version of HoloDisc can’t read the project format. Open it in the app that created it.".into());
+    }
+    Ok(())
+}
+
+fn parse_manifest(raw: &str) -> Result<HoloDiscProject, String> {
+    let mut json: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid HoloDisc project JSON: {e}"))?;
+    let layers = json.get_mut("layers").and_then(|v| v.as_array_mut())
+        .ok_or("HoloDisc can’t read the layers in this project. Restore the original project and try again.")?;
+    for layer in layers {
+        // Desktop through 2.2.1 wrote the original user OBJ to HDM1, then fit it on
+        // every open. Identify just that serializer, not Mac or recipe HDM1 files.
+        if layer.get("meshSpace").is_none()
+            && layer.get("objText").is_some_and(|v| v.is_null())
+            && layer.get("modelId").is_some() && layer.get("imageDataUrl").is_some()
+            && layer.get("mesh").and_then(|v| v.as_str()).is_some_and(|s| s.ends_with(".hdm1"))
+        {
+            layer["meshSpace"] = serde_json::json!("source");
+        }
+    }
+    let project: HoloDiscProject = serde_json::from_value(json)
+        .map_err(|e| format!("Invalid HoloDisc project JSON: {e}"))?;
+    validate_version(project.schema_version)?;
+    Ok(project)
+}
+
+pub fn load_project(path: &Path) -> Result<HoloDiscProject, String> {
+    let (json_path, raw) = read_project_json(path)?;
+    let mut project = parse_manifest(&raw)?;
+    drop(raw);
 
     if project.media_preset == "cdR700" || project.disc_format == "cdr700" {
         project.disc_format = "cdr700".into();
         project.media_preset = "cdR700".into();
     }
 
-    if let Some(pkg_dir) = json_path.parent() {
-        for layer in &mut project.layers {
-            if layer.kind == "model3D" && layer.obj_text.is_none() {
-                if let Some(ref mesh_ref) = layer.mesh {
-                    if is_safe_asset_ref(mesh_ref) {
-                        let asset_path = pkg_dir.join(mesh_ref);
-                        if let Ok(bytes) = fs::read(&asset_path) {
-                            if let Ok(obj) = decode_hdm1_to_obj(&bytes) {
-                                layer.obj_text = Some(obj);
-                            }
-                        }
-                    }
+    let package = json_path.parent().ok_or("Missing project directory")?;
+    let mut ids = std::collections::HashSet::new();
+    for layer in &mut project.layers {
+        if layer.id.trim().is_empty() || !ids.insert(&layer.id) {
+            return Err("The project contains an invalid layer ID. Restore the original project and try again.".into());
+        }
+        if let Some(reference) = &layer.mesh {
+            let bytes = read_model(package, reference, &layer.name)?;
+            let obj = decode_hdm1_to_obj(&bytes).map_err(|_| invalid_geometry(&layer.name))?;
+            if let Some(inline) = &layer.obj_text {
+                let encoded = encode_obj_to_hdm1(inline).map_err(|_| invalid_geometry(&layer.name))?;
+                if encoded != bytes {
+                    return Err(invalid_geometry(&layer.name));
                 }
             }
+            layer.mesh_space.get_or_insert_with(|| "project".into());
+            layer.obj_text = Some(obj);
+        } else if let Some(inline) = &layer.obj_text {
+            encode_obj_to_hdm1(inline).map_err(|_| invalid_geometry(&layer.name))?;
+        } else if layer.kind == "model3D" && layer.model_id.as_deref().unwrap_or("").is_empty() {
+            return Err(format!("The model file for “{}” is missing. Open the complete .holodisc folder with its assets.", layer.name));
         }
     }
-
+    artwork::load_images(&mut project, package)?;
     Ok(project)
 }
 
@@ -693,11 +792,29 @@ pub fn save_project_atomic(
     project: &HoloDiscProject,
     thumbnail_png: Option<&[u8]>,
 ) -> Result<String, String> {
-    if !path.is_dir() && !is_holodisc_package_path(path) {
-        let payload = serde_json::to_string_pretty(project)
-            .map_err(|e| format!("Could not serialize project: {e}"))?;
-        atomic_write_file(path, payload.as_bytes())?;
-        return Ok(path.display().to_string());
+    validate_version(project.schema_version)?;
+    // The file picker and MCP both accept a package or its manifest. Saving the latter
+    // as standalone JSON would remove the references needed by the Mac package reader.
+    let path = match (path.file_name().and_then(|s| s.to_str()), path.parent()) {
+        (Some(file), Some(parent)) if file.eq_ignore_ascii_case("project.json")
+            && is_holodisc_package_path(parent) => parent,
+        _ => path,
+    };
+    if !is_holodisc_package_path(path) && path.is_dir() {
+        return Err("Choose an empty .holodisc folder or an existing HoloDisc project.".into());
+    }
+    let package = is_holodisc_package_path(path);
+    if package && path.exists() {
+        let info = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        let invalid = "Choose an empty .holodisc folder or an existing HoloDisc project.";
+        if !info.is_dir() { return Err(invalid.into()); }
+        if fs::read_dir(path).map_err(|e| e.to_string())?.next().is_some() {
+            let manifest = path.join("project.json");
+            if !fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file()) {
+                return Err(invalid.into());
+            }
+            parse_manifest(&fs::read_to_string(&manifest).map_err(|_| invalid)?)?;
+        }
     }
 
     let parent = path
@@ -709,36 +826,51 @@ pub fn save_project_atomic(
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = parent.join(format!(".tmp-{}-{seq}.holodisc", std::process::id()));
     let assets_dir = staging.join("assets");
-    fs::create_dir_all(&assets_dir)
-        .map_err(|e| format!("Could not create staging assets directory: {e}"))?;
-
     let mut staged_project = project.clone();
-    let prev_assets = path.join("assets");
-
+    if package {
+        fs::create_dir(&staging).map_err(|e| format!("Could not stage project: {e}"))?;
+    }
     let write_res: Result<(), String> = (|| {
+        if package {
+            fs::create_dir(&assets_dir).map_err(|e| format!("Could not stage assets: {e}"))?;
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut files = std::collections::HashSet::new();
         for (idx, layer) in staged_project.layers.iter_mut().enumerate() {
-            if layer.kind == "model3D" {
-                if let Some(ref obj_text) = layer.obj_text {
-                    if let Ok(hdm1) = encode_obj_to_hdm1(obj_text) {
-                        let stem = sanitize_filename_stem(&layer.id, &format!("mesh-{idx}"));
-                        let rel = format!("assets/{stem}.hdm1");
-                        write_file_synced(&staging.join(&rel), &hdm1)?;
-                        layer.mesh = Some(rel);
-                        layer.obj_text = None;
-                    }
-                } else if let Some(ref mesh_ref) = layer.mesh {
-                    if is_safe_asset_ref(mesh_ref) {
-                        let src = prev_assets.join(
-                            mesh_ref.strip_prefix("assets/").unwrap_or(mesh_ref),
-                        );
-                        if src.is_file() {
-                            if let Ok(bytes) = fs::read(&src) {
-                                write_file_synced(&staging.join(mesh_ref), &bytes)?;
-                            }
-                        }
-                    }
-                }
+            if layer.id.trim().is_empty() || !ids.insert(&layer.id) {
+                return Err("The project contains an invalid layer ID. Restore the original project and try again.".into());
             }
+            let mesh = if let Some(obj_text) = &layer.obj_text {
+                encode_obj_to_hdm1(obj_text).map_err(|_| invalid_geometry(&layer.name))?
+            } else if layer.mesh.is_some() {
+                // Open expands references first. Never fetch the artwork from the Save As destination.
+                return Err(format!("HoloDisc could not save the model file for “{}”. The original project is unchanged.", layer.name));
+            } else if layer.kind == "model3D" && layer.model_id.as_deref().unwrap_or("").is_empty() {
+                return Err(invalid_geometry(&layer.name));
+            } else {
+                continue;
+            };
+            if package {
+                let stem = sanitize_filename_stem(&layer.id, &format!("mesh-{idx}"));
+                let mut rel = format!("assets/{stem}.hdm1");
+                let mut suffix = 0;
+                while !files.insert(rel.to_ascii_lowercase()) {
+                    suffix += 1;
+                    rel = format!("assets/{stem}-{suffix}.hdm1");
+                }
+                write_file_synced(&staging.join(&rel), &mesh)?;
+                layer.mesh_space.get_or_insert_with(|| "project".into());
+                layer.mesh = Some(rel);
+                layer.obj_text = None;
+            } else {
+                layer.mesh = None;
+            }
+        }
+        artwork::save_images(&mut staged_project, package.then_some(staging.as_path()))?;
+        if !package {
+            let payload = serde_json::to_string_pretty(&staged_project)
+                .map_err(|e| format!("Could not serialize project: {e}"))?;
+            return atomic_write_file(path, payload.as_bytes());
         }
 
         if let Some(png) = thumbnail_png {
@@ -761,11 +893,13 @@ pub fn save_project_atomic(
     })();
 
     if let Err(err) = write_res {
-        let _ = fs::remove_dir_all(&staging);
+        if package {
+            let _ = fs::remove_dir_all(&staging);
+        }
         return Err(err);
     }
 
-    Ok(path.join("project.json").display().to_string())
+    Ok(resolve_project_json_path(path).display().to_string())
 }
 
 pub fn save_project(path: &Path, project: &HoloDiscProject) -> Result<String, String> {
@@ -926,12 +1060,29 @@ pub fn save_project_to_library_in(
         }
         _ => sanitize_filename_stem(&project.title, "Untitled Disc"),
     };
-    let target = projects_dir.join(format!("{stem}.holodisc"));
     let thumb_bytes = match thumbnail_data_url {
         Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw)?),
         _ => None,
     };
-    save_project_atomic(&target, project, thumb_bytes.as_deref())?;
+    // A new library entry never implies permission to replace another project,
+    // even if the two names collide after sanitizing. Reserve the name atomically.
+    let new_entry = file_name.is_none_or(|f| f.trim().is_empty());
+    let target = if new_entry {
+        loop {
+            let path = unique_package_path(projects_dir, &stem, None);
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Could not reserve a project folder: {e}")),
+            }
+        }
+    } else {
+        projects_dir.join(format!("{stem}.holodisc"))
+    };
+    if let Err(error) = save_project_atomic(&target, project, thumb_bytes.as_deref()) {
+        if new_entry { let _ = fs::remove_dir(&target); } // Only removes our empty reservation.
+        return Err(error);
+    }
     summarize_project_package(&target)
         .ok_or_else(|| format!("Saved project '{}' could not be read back", target.display()))
 }
@@ -958,19 +1109,16 @@ pub fn delete_saved_project_at(path: &Path) -> Result<(), String> {
 
 fn unique_package_path(parent: &Path, stem: &str, skip_same: Option<&Path>) -> PathBuf {
     let base = parent.join(format!("{stem}.holodisc"));
-    if !base.exists() || skip_same.is_some_and(|s| s == base) {
+    if fs::symlink_metadata(&base).is_err() || skip_same.is_some_and(|s| s == base) {
         return base;
     }
     for n in 2..=9999 {
         let cand = parent.join(format!("{stem} {n}.holodisc"));
-        if !cand.exists() {
+        if fs::symlink_metadata(&cand).is_err() {
             return cand;
         }
     }
-    parent.join(format!(
-        "{stem}-{}.holodisc",
-        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ))
+    parent.join(format!("{stem}-{}.holodisc", uuid::Uuid::new_v4()))
 }
 
 pub fn rename_saved_project_at(path: &Path, new_title: &str) -> Result<SavedProjectSummary, String> {
@@ -1349,6 +1497,190 @@ mod tests {
 
     use super::*;
 
+    const TEST_TRIANGLE: &str = "v\t0.00000213457 0 0\nv 1 0 0\nv 0 1 0\nvn 0.0000137052 0 1\nvn 0 0 1\nvn 0 0 1\nf -3/1 -2/2 -1/3 # triangle";
+
+    fn model_project() -> HoloDiscProject {
+        serde_json::from_value(serde_json::json!({
+            "title": "Original",
+            "layers": [{ "id":"a", "kind":"model3D", "name":"Fiber", "objText": TEST_TRIANGLE }]
+        })).unwrap()
+    }
+
+    #[test]
+    fn library_saves_never_overwrite_another_project_with_the_same_title() {
+        let root = tempfile::tempdir().unwrap();
+        let mut a = model_project();
+        a.title = "A/B".into();
+        let mut b = a.clone();
+        b.title = "A?B".into();
+        b.layers[0].obj_text = Some(TEST_TRIANGLE.replace("v 1 0 0", "v 2 0 0"));
+        let save = |project| save_project_to_library_in(root.path(), project, None, None).unwrap().path;
+        let one = save(&a);
+        let two = save(&b);
+        let three = save(&a);
+        assert_ne!(one, two);
+        assert_ne!(three, one);
+        let bytes = |path: &str| fs::read(Path::new(path).join("assets/a.hdm1")).unwrap();
+        assert_eq!(bytes(&one), encode_obj_to_hdm1(TEST_TRIANGLE).unwrap());
+        assert_ne!(bytes(&two), bytes(&one));
+        assert_eq!(bytes(&three), bytes(&one));
+        b.layers[0].obj_text = Some("broken".into());
+        assert!(save_project_to_library_in(root.path(), &b, None, None).is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn incomplete_or_future_manifests_cannot_be_opened_or_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Example.holodisc");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("project.json");
+        for bad in [r#"{"title":"Test"}"#, r#"{"title":"Test","layers":[],"schemaVersion":2}"#,
+                    r#"{"title":"Test","layers":[],"schemaVersion":0}"#, "not a project"] {
+            fs::write(&file, bad).unwrap();
+            assert!(load_project(&file).is_err());
+            assert!(save_project(&file, &model_project()).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), bad);
+        }
+        fs::write(&file, r#"{"title":"Test","layers":[]}"#).unwrap();
+        let mut legacy = load_project(&folder).unwrap();
+        assert_eq!(legacy.schema_version, 1);
+        legacy.schema_version = 2;
+        assert!(save_project(&folder, &legacy).is_err());
+        assert_eq!(load_project(&folder).unwrap().schema_version, 1);
+    }
+
+    #[test]
+    fn native_and_recipe_meshes_preserve_layer_space_legacy_desktop_meshes_fit_once() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Layer.holodisc");
+        let file = folder.join("project.json");
+        save_project(&folder, &model_project()).unwrap();
+        let check = |space: &str| {
+            assert_eq!(load_project(&file).unwrap().layers[0].mesh_space.as_deref(), Some(space));
+        };
+        check("project");
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        raw["layers"][0].as_object_mut().unwrap().remove("meshSpace");
+        fs::write(&file, raw.to_string()).unwrap();
+        check("source");
+        raw["layers"][0].as_object_mut().unwrap().remove("objText");
+        fs::write(&file, raw.to_string()).unwrap();
+        check("project");
+        raw["layers"][0]["meshSpace"] = serde_json::json!("unsupported");
+        fs::write(&file, raw.to_string()).unwrap();
+        assert!(load_project(&file).is_err());
+    }
+
+    #[test]
+    fn refuses_missing_or_damaged_models_without_changing_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Original.holodisc");
+        save_project(&path, &model_project()).unwrap();
+        let asset = path.join("assets/a.hdm1");
+        let original = fs::read(&asset).unwrap();
+        let manifest = fs::read(path.join("project.json")).unwrap();
+        let expanded = load_project(&path).unwrap();
+        let copy = root.path().join("Stored.holodisc");
+        save_project(&copy, &expanded).unwrap();
+        assert_eq!(fs::read(copy.join("assets/a.hdm1")).unwrap(), original);
+        fs::remove_file(&asset).unwrap();
+        assert!(load_project(&path).unwrap_err().contains("Fiber"));
+        assert!(rename_saved_project_at(&path, "Lost").is_err());
+        assert!(duplicate_saved_project_at(&path, None).is_err());
+        assert_eq!(fs::read(path.join("project.json")).unwrap(), manifest);
+        let mut bad = original.clone();
+        bad.pop();
+        fs::write(&asset, &bad).unwrap();
+        assert!(load_project(&path).is_err());
+        for (off, value) in [(12, f32::INFINITY.to_bits()), (12 + 36, f32::NAN.to_bits()),
+                             (original.len() - 4, 3)] {
+            let mut corrupted = original.clone();
+            corrupted[off..off+4].copy_from_slice(&value.to_le_bytes());
+            fs::write(&asset, &corrupted).unwrap();
+            assert!(load_project(&path).unwrap_err().contains("Fiber"));
+            assert_eq!(fs::read(&asset).unwrap(), corrupted);
+        }
+        // A bad triangle at the end cannot be silently omitted from an otherwise valid mesh.
+        let mut partial = original.clone();
+        partial[8..12].copy_from_slice(&6u32.to_le_bytes());
+        partial.extend_from_slice(&[0xff; 12]);
+        assert!(decode_hdm1_to_obj(&partial).is_err());
+        for reference in ["../other", "assets/../file", "assets/..\\file", "assets/C:alternate", "assets/.."] {
+            let mut payload: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+            payload["layers"][0]["mesh"] = reference.into();
+            fs::write(path.join("project.json"), payload.to_string()).unwrap();
+            assert!(load_project(&path).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn failed_saves_preserve_the_old_mesh_and_never_adopt_destination_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Original.holodisc");
+        save_project(&path, &model_project()).unwrap();
+        let manifest = fs::read(path.join("project.json")).unwrap();
+        let original = fs::read(path.join("assets/a.hdm1")).unwrap();
+        for suffix in ["\nv NaN 0 1", "\nv 0 0", "\nvn 0 0 inf", "\nf 1 2 4", "\nf 1 2 3bad", "\nf 2 1"] {
+            let mut bad = model_project();
+            bad.layers[0].obj_text = Some(format!("{TEST_TRIANGLE}{suffix}"));
+            assert!(save_project(&path, &bad).is_err(), "{suffix}");
+        }
+        let stubs = serde_json::from_slice(&manifest).unwrap();
+        assert!(save_project(&path, &stubs).is_err());
+        assert_eq!(fs::read(path.join("project.json")).unwrap(), manifest);
+        assert_eq!(fs::read(path.join("assets/a.hdm1")).unwrap(), original);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(save_project(root.path(), &model_project()).is_err());
+        let unrelated = root.path().join("Other.holodisc");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("notes.txt"), "keep me").unwrap();
+        assert!(save_project(&unrelated, &model_project()).is_err());
+        assert_eq!(fs::read_to_string(unrelated.join("notes.txt")).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn colliding_sanitized_names_keep_their_own_meshes_and_duplicate_ids_fail() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Collision.holodisc");
+        let mut doc = model_project();
+        doc.layers[0].id = "A+".into();
+        let mut other = doc.layers[0].clone();
+        other.obj_text = Some(TEST_TRIANGLE.replace("v 1 0 0", "v 2 0 0"));
+        doc.layers.push(other);
+        assert!(save_project(&path, &doc).is_err());
+        doc.layers[1].id = "a_".into();
+        save_project(&path, &doc).unwrap();
+        let opened = load_project(&path).unwrap();
+        assert!(opened.layers[0].obj_text.as_ref().unwrap().contains("v 1 0 0\n"));
+        assert!(opened.layers[1].obj_text.as_ref().unwrap().contains("v 2 0 0\n"));
+        let standalone = root.path().join("Standalone.json");
+        save_project(&standalone, &opened).unwrap();
+        fs::remove_dir_all(&path).unwrap();
+        let reopened = load_project(&standalone).unwrap();
+        assert_eq!(reopened.layers[1].obj_text, opened.layers[1].obj_text);
+        assert!(reopened.layers[1].mesh.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_references_must_stay_inside_the_package() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Original.holodisc");
+        save_project(&path, &model_project()).unwrap();
+        let asset = path.join("assets/a.hdm1");
+        let outside = root.path().join("elsewhere");
+        fs::rename(&asset, &outside).unwrap();
+        symlink(&outside, &asset).unwrap();
+        assert!(load_project(&path).is_err());
+        fs::remove_file(&asset).unwrap();
+        fs::rename(path.join("assets"), root.path().join("else")).unwrap();
+        fs::rename(&outside, root.path().join("else/a.hdm1")).unwrap();
+        symlink(root.path().join("else"), path.join("assets")).unwrap();
+        assert!(load_project(&path).is_err());
+    }
+
     #[test]
     fn loads_portable_solid_recipe() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1426,6 +1758,8 @@ mod tests {
             stereo_view_preset: Some("continuousFullBand8".to_string()),
             stereo_projection_mode: Some(serde_json::json!({ "uprightTopArc": {} })),
             trim_unused_outer_margin: false,
+            animation: None,
+            media: Vec::new(),
             tile_grid: Some(serde_json::json!({
                 "enabled": true,
                 "cols": 12,
@@ -1473,8 +1807,10 @@ mod tests {
                     model_id: Some("star".to_string()),
                     obj_text: Some(sample_obj),
                     mesh: None,
+                    mesh_space: None,
                     text: None,
                     image_data_url: None,
+                    image: ImageArtwork::default(),
                 },
                 HoloDiscLayer {
                     id: "layer-2".to_string(),
@@ -1508,6 +1844,7 @@ mod tests {
                     model_id: None,
                     obj_text: None,
                     mesh: None,
+                    mesh_space: None,
                     text: Some(CurvedTextSpec {
                         text: "HOLODISC".to_string(),
                         font_family: "Segoe UI".to_string(),
@@ -1520,6 +1857,7 @@ mod tests {
                         flip_for_bottom_arc: false,
                     }),
                     image_data_url: None,
+                    image: ImageArtwork::default(),
                 },
             ],
         };
@@ -1535,7 +1873,7 @@ mod tests {
             .obj_text
             .as_deref()
             .unwrap()
-            .contains("v 1.00000 0.00000 0.00000"));
+            .contains("v 1 0 0\n"));
         assert_eq!(loaded.layers[1].text.as_ref().unwrap().text, "HOLODISC");
         let _ = fs::remove_dir_all(&root);
     }
@@ -1607,7 +1945,7 @@ mod tests {
             hdm1.extend_from_slice(&idx.to_le_bytes());
         }
         let obj = decode_hdm1_to_obj(&hdm1).unwrap();
-        assert!(obj.contains("v 1.00000 0.00000 0.00000"));
+        assert!(obj.contains("v 1 0 0\n"));
         assert!(obj.contains("f 1 2 3"));
     }
 

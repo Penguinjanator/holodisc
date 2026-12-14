@@ -11,6 +11,26 @@ const drop = { type: "finishMove", id: primary.id, radiusMm: 38.6, angleDeg: 86 
 const edit = { type: "edit", edit: (doc: typeof project) => ({ ...doc, title: doc.title + "!" }) } as const;
 
 describe("Studio project history", () => {
+  it("isolates file edits across undo, redo, previews and an asynchronous picker", () => {
+    const file = { path: "track.wav", sizeBytes: 3, readSlice: () => Uint8Array.of(1, 2, 3) };
+    const attached = step(original, {
+      type: "media", target: original.media, patch: { mediaFiles: [file], mediaPosition: "outer" },
+    });
+    const preview = step(attached, { type: "calibration", doc: createDocumentFromTemplate("blank") });
+    expect(preview.media).toEqual({ mediaFiles: [], diskMixtapeFiles: [], mediaPosition: "inner" });
+    const stale = { type: "media" as const, target: attached.media, patch: { mediaFiles: [file] } };
+    expect(step(preview, stale)).toBe(preview);
+    const undo = step(preview, { type: "undo" });
+    expect(undo.media).toBe(attached.media);
+    expect(undo.media.mediaFiles[0]).toBe(file);
+    expect(step(undo, { type: "redo" }).media).toBe(preview.media);
+    expect(step(step(undo, begin), drop).media).toBe(undo.media);
+    const opened = step(undo, { type: "open", doc: project });
+    expect(opened.media.mediaFiles).toHaveLength(0);
+    expect(step(opened, stale)).toBe(opened);
+    expect(step(opened, { type: "undo" })).toBe(opened);
+  });
+
   it("undoes an entire drag in one step and redoes the release position", () => {
     let drag = step(original, begin);
     for (let frame = 0; frame < 60; frame++) {
@@ -20,7 +40,7 @@ describe("Studio project history", () => {
     const moved = step(drag, drop);
     expect(moved.doc.layers[0]).toEqual({ ...primary, radiusMm: 38.6, angleDeg: 86 });
     expect(moved.doc.layers[1]).toBe(sibling);
-    expect(moved.undoStack).toEqual([project]);
+    expect(moved.undoStack).toEqual([{ doc: project, media: original.media }]);
     const undone = step(moved, { type: "undo" });
     expect(undone.doc).toBe(project);
     expect(step(undone, { type: "redo" })).toEqual(moved);
@@ -28,7 +48,7 @@ describe("Studio project history", () => {
 
   it("commits a quick release before the first animation frame only once", () => {
     const moved = step(step(original, begin), drop);
-    expect(moved.undoStack).toEqual([project]);
+    expect(moved.undoStack).toEqual([{ doc: project, media: original.media }]);
     expect(step(moved, drop)).toBe(moved);
     expect(step(moved, { ...drop, type: "previewMove" })).toBe(moved);
     expect(step(moved, { type: "cancelMove" })).toBe(moved);

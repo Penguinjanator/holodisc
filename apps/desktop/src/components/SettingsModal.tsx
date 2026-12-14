@@ -60,6 +60,7 @@ export interface McpClientEntry {
 
 export interface McpSettingsStatus {
   executablePath?: string;
+  setupError?: string;
   readOnly?: boolean;
   clients?: McpClientEntry[];
 }
@@ -808,10 +809,14 @@ export function SettingsModal({
                 <div className="settings-group">
                   <h3>Headless Studio MCP</h3>
                   <p style={{ margin: 0, fontSize: 12, color: "var(--muted)", lineHeight: 1.45 }}>
-                    Let external AI agents inspect, edit, preview, export ISOs, and burn optical
-                    hologram discs over stdio.
+                    Agents can edit projects, check approximate layer placement and test a virtual
+                    drive. Use HoloDisc Studio to review, export and burn artwork. Only the original
+                    CD calibration template supports ISO export and burning through MCP.
                   </p>
 
+                  {mcpStatus?.setupError && (
+                    <div className="notice notice-warn" role="status">{mcpStatus.setupError}</div>
+                  )}
                   <div
                     style={{
                       padding: 12,
@@ -863,6 +868,7 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="btn btn-compact"
+                        disabled={Boolean(mcpStatus?.setupError)}
                         onClick={() =>
                           void copyText("json", mcpJsonSnippet, "Copied MCP JSON config to clipboard.")
                         }
@@ -873,6 +879,7 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="btn btn-compact"
+                        disabled={Boolean(mcpStatus?.setupError)}
                         onClick={() =>
                           void copyText("cli", mcpCliCommand, "Copied Claude CLI command to clipboard.")
                         }
@@ -942,7 +949,7 @@ export function SettingsModal({
                           <button
                             type="button"
                             className={`btn btn-compact ${isConnected ? "" : "btn-primary"}`}
-                            disabled={isBusy}
+                            disabled={isBusy || Boolean(mcpStatus?.setupError)}
                             onClick={() => void handleConnectMcpClient(client)}
                           >
                             {isBusy ? "Connecting…" : isConnected ? "Reconnect" : "Connect"}
@@ -1351,7 +1358,7 @@ export function SettingsModal({
                     <div className="brand-mark-hole" />
                   </div>
                   <div className="about-meta">
-                    <strong>HoloDisc v2.2.1</strong>
+                    <strong>HoloDisc v2.2.2</strong>
                     <span>Made by Cosmo Scharf · Apache-2.0 Open Source · Local-First</span>
                     {hostPlatform && (
                       <span>

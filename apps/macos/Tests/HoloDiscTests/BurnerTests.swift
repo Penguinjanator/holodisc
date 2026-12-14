@@ -189,6 +189,66 @@ struct EjectAndCoverageTests {
         #expect(DiscFormat.bdr25.laserWavelengthNm == 405)
     }
 
+    @Test func previewFitsTheEntireDesignToTheWritersBand() throws {
+        let field = HologramField.blank()
+        var project = DiscProject.starter()
+        project.trimUnusedOuterMargin = false
+        for stock in [BluRayMediaPreset.standard, .dvdR47, .cdR700] {
+            project.mediaPreset = stock
+            for span in [DiscSpan.lab, .quickRing, .halfDisc, .full] {
+                project.discSpan = span
+                let plan = try HybridISOWriter(project: project, field: field).plan
+                let bounds = plan.radialMap.previewFieldRadii(field)
+                #expect(!plan.usesDirectPhysicalRadius)
+                #expect(bounds == plan.radialMap.coveredRadiusMm)
+                // Project the outer artwork into the burn window and invert the writer's mapping.
+                let fraction = (50.0 - field.rMinMm) / (field.rMaxMm - field.rMinMm)
+                let radius = bounds.lowerBound + fraction * (bounds.upperBound - bounds.lowerBound)
+                let design = DiscProject.designRadius(physical: radius, covered: plan.radialMap.coveredRadiusMm)
+                #expect(abs(design - 50) < 1e-8)
+                if span == .quickRing {
+                    #expect(radius < 33)
+                }
+            }
+        }
+        project.mediaPreset = .standard
+        project.discSpan = .full
+        project.trimUnusedOuterMargin = true
+        let trimmed = project.radialMap(activeOuterRadiusMm: 39)
+        #expect(trimmed.isTrimmed1to1)
+        #expect(trimmed.previewFieldRadii(field) == (field.rMinMm...field.rMaxMm))
+        #expect(project.radialMap().usesDirectPhysicalRadius)
+    }
+
+    @Test func calibrationUsesDisplayedSettingsWithoutProjectFilesOrTileState() throws {
+        var original = DiscProject.starter()
+        original.title = "Work in progress"
+        original.mediaFiles = [MediaFile(url: URL(fileURLWithPath: "/private/track.wav"),
+                                         discPath: "TRACK.WAV", sizeBytes: 12345)]
+        original.tileGrid = TileGridConfig(enabled: true, activeCol: 0, activeRow: 0)
+        original.trimUnusedOuterMargin = true
+        for stock in [BluRayMediaPreset.cmcmagBA5, .dvdR47, .cdR700] {
+            var displayed = original
+            displayed.mediaPreset = stock
+            displayed.spiralShearTrimDeg = -10
+            let test = displayed.calibrationProject()
+            #expect(test.mediaPreset == stock)
+            #expect(test.renderStyle == .crispHologram)
+            #expect(test.views == 1)
+            #expect(test.spiralShearTrimDeg == -10)
+            #expect(test.mediaFiles.isEmpty)
+            #expect(test.tileGrid?.enabled != true)
+            #expect(test.discSpan == (stock == .cdR700 ? .halfDisc : .quickRing))
+            #expect(test.layers.count == (stock == .cdR700 ? 1 : 4))
+            let plan = try HybridISOWriter(project: test, field: .blank()).plan
+            #expect(plan.radialMap.mediaRange.isEmpty)
+            #expect(plan.usesDirectPhysicalRadius == (stock == .cdR700))
+        }
+        #expect(original.mediaFiles.count == 1)
+        #expect(original.tileGrid?.enabled == true)
+        #expect(original.title == "Work in progress")
+    }
+
     @Test func hardwareSpanWidthsAndBurnTime() {
         func map(_ span: DiscSpan) -> DiscRadialMap {
             var project = DiscProject.starter()
@@ -242,5 +302,232 @@ struct EjectAndCoverageTests {
         let plainProbe = try BurnSession(transport: plainDrive).probe()
         #expect(plainProbe.mediaID == nil)
         #expect(plainProbe.detectedMediaPreset == nil)
+    }
+}
+
+@Suite("Project media, drive selection and write time")
+struct DiscFormatSafetyTests {
+    @Test func headlessBurnRequiresOneUnambiguousPhysicalWriter() {
+        var a = OpticalDrive.virtualDryRun
+        a.isVirtual = false
+        a.id = 42
+        var b = a
+        b.id = UInt64.max - 1
+        let drives: [OpticalDrive] = [.virtualDryRun, a, b]
+        #expect(OpticalDrive.physicalWriter(in: drives) == nil)
+        #expect(OpticalDrive.physicalWriter(in: drives, requestedID: "0") == nil)
+        #expect(OpticalDrive.physicalWriter(in: [a], requestedID: "9") == nil)
+        #expect(OpticalDrive.physicalWriter(in: [a], requestedID: "") == nil)
+        #expect(OpticalDrive.physicalWriter(in: [.virtualDryRun, a]) == a)
+        #expect(OpticalDrive.physicalWriter(in: drives, requestedID: String(b.id)) == b)
+    }
+
+    @Test func sameFormatSwapsAreRejectedBeforeAnyWriteSetupEvenAtMax() throws {
+        let fullField = try labWriter().field
+        let formats: [(BluRayMediaPreset, UInt16)] = [(.cmcmagBA5, 0x41), (.dvdR47, 0x11), (.cdR700, 0x0A)]
+        for (stock, profile) in formats {
+            var project = DiscProject.starter()
+            project.mediaPreset = stock
+            project.discSpan = .lab
+            var writer = try HybridISOWriter(project: project, field: fullField)
+            let original = try BurnSession(transport: VirtualBurnerTransport(mediaID: "CMCMAG BA5", profile: profile)).probe()
+            let changes: [(inout DiscProbe) -> Void] = [
+                { $0.vendor += "B" }, { $0.product += "B" }, { $0.revision += "B" },
+                { $0.profile = profile == 0x11 ? 0x1B : 0x09 }, { $0.mediaID = "OTHER" }, { $0.freeBlocks -= 1 }
+            ]
+            for change in changes {
+                var previous = original
+                change(&previous)
+                writer.selectedDisc = previous.selection
+                let transport = VirtualBurnerTransport(mediaID: "CMCMAG BA5", profile: profile)
+                let result = runBurn(transport, .writer(writer), speed: .max)
+                #expect(result.isFailure)
+                #expect(result.last?.clustersWritten == 0)
+                #expect(transport.writeCommandCount == 0 && !transport.finalized)
+                #expect(!transport.log.contains { [0x55, 0x54, 0xBB, 0xB6].contains($0.first ?? 0) })
+            }
+            var ratesChanged = original
+            ratesChanged.writeSpeedsKBs = []
+            ratesChanged.maxWriteSpeedKBs = nil
+            #expect(original.selection == ratesChanged.selection)
+        }
+    }
+
+    @Test func quickAndHalfUseTheSameCountsInTheSheetAndWriter() throws {
+        let field = try labWriter().field
+        let spans: [(BluRayMediaPreset, DiscSpan, Int)] = [
+            (.cmcmagBA5, .quickRing, 56_000), (.cmcmagBA5, .halfDisc, 190_928),
+            (.dvdR47, .quickRing, 9_000), (.dvdR47, .halfDisc, 34_000),
+            (.dvdR47, .full, 71_722)
+        ]
+        for (stock, span, expected) in spans {
+            var project = DiscProject.starter()
+            project.mediaPreset = stock
+            project.discSpan = span
+            project.trimUnusedOuterMargin = false
+            let plan = try HybridISOWriter(project: project, field: field).plan
+            #expect(plan.totalClusters == expected)
+            #expect(project.radialMap().totalClusters == expected)
+            let rate = stock.discFormat.oneXKilobytesPerSecond * 2_000
+            let seconds = Double(expected * BD.payloadBytesPerCluster) / rate
+            #expect(abs(plan.radialMap.estimatedBurnSeconds(speed: .x2) - seconds) < 1e-6)
+        }
+    }
+
+    @Test func dryRunsAndChangedDesignsDoNotMarkTiles() {
+        var original = DiscProject.starter()
+        original.tileGrid = TileGridConfig(enabled: true, activeCol: 0, activeRow: 0)
+        var hardware = OpticalDrive.virtualDryRun
+        hardware.isVirtual = false
+        var current = original
+        #expect(TileWall.completedLabel(original: original, current: current, drive: .virtualDryRun) == nil)
+        #expect(TileWall.completedLabel(original: original, current: current, drive: hardware) == "A1")
+        current.tileGrid?.activeCol = 1
+        #expect(TileWall.completedLabel(original: original, current: current, drive: hardware) == "A1")
+        current.tileGrid?.tileStatus["A1"] = .skipped
+        #expect(TileWall.completedLabel(original: original, current: current, drive: hardware) == nil)
+        current = original
+        current.title = "Another wall"
+        #expect(TileWall.completedLabel(original: original, current: current, drive: hardware) == nil)
+        current = original
+        current.layers.removeAll()
+        #expect(TileWall.completedLabel(original: original, current: current, drive: hardware) == nil)
+    }
+
+    @Test func cancellingOneJobKeepsItsTerminalEventAndTheNextJob() async throws {
+        let burner = OpticalBurner()
+        let writer = try labWriter()
+        let cancellation = OpticalBurner.Cancellation()
+        cancellation.cancel()
+        let first = await burner.burn(.writer(writer), drive: .virtualDryRun, cancellation: cancellation)
+        let second = await burner.burn(.writer(writer), drive: .virtualDryRun)
+        var result: [BurnProgress] = []
+        for await p in first { result.append(p) }
+        #expect(result.last?.stage == .cancelled)
+        #expect(result.last?.clustersWritten == 0)
+        var final: BurnProgress?
+        for await p in second { final = p }
+        #expect(final?.stage == .completed)
+        #expect(final?.clustersWritten == writer.plan.totalClusters)
+    }
+
+    @Test func cancelledBusyRetryFlushesBeforeTheTerminalEventAndUsesTheCorrectRadius() throws {
+        for stock in [BluRayMediaPreset.dvdR47, .cdR700, .cmcmagBA5] {
+            var project = stock == .cdR700 ? DiscProject.cdRWCalibrationSpoke() : DiscProject.starter()
+            project.mediaPreset = stock
+            project.discSpan = .lab
+            let field = AnimationComposer.compose(project, options: .init(radialBins: 16, angularBins: 64, rasterSize: 64))
+            let writer = try HybridISOWriter(project: project, field: field)
+            let raw = try OpticalBurner.makeTransport(.virtualDrive(for: stock.discFormat), simulatedMBs: nil)
+            let transport = ScriptedTransport(try #require(raw as? VirtualBurnerTransport))
+            let stop = OpticalBurner.Cancellation()
+            var flushed = false
+            transport.intercept = { packet, _ in
+                if packet[0] == 0x35 { flushed = true }
+                if [0xAA, 0x2A].contains(packet[0]), MMCCDB.be32(packet, 2) != 0 {
+                    stop.cancel()
+                    return .check(0x02, 0x04, 0x01)
+                }
+                return nil
+            }
+            let session = BurnSession(transport: transport, isCancelled: { stop.isCancelled }, pollInterval: 0.001)
+            var terminal: BurnProgress?
+            do {
+                try session.run(source: .writer(writer), speed: .x2) { event in
+                    if event.stage.isTerminal {
+                        #expect(flushed)
+                        terminal = event
+                    }
+                }
+                Issue.record("Expected cancellation during busy retry")
+            } catch BurnError.cancelled {}
+            let last = try #require(terminal)
+            #expect(last.stage == .cancelled)
+            #expect(transport.writes.count == 2)
+            #expect(transport.count(0x35) == 1)
+            #expect(transport.closes.isEmpty)
+            #expect(last.clustersWritten == 4)
+            let expected: Double = switch stock.discFormat {
+            case .bdr25: BD.geometry.radiusAfterClusters(4)
+            case .dvdr47: DVD.geometry.radiusAfterClusters(4)
+            case .cdr700: CD.radius(afterClusters: 4)
+            }
+            #expect(last.radiusMm == expected)
+        }
+    }
+
+    @Test func unpluggingOrReplacingADriveNeverSelectsAnotherWriter() {
+        var a = OpticalDrive.virtualDryRun
+        a.isVirtual = false
+        a.id = 41
+        a.product = "Writer A"
+        var b = a
+        b.id = 42
+        b.product = "Writer B"
+        let initial = OpticalDrive.selection(in: [a, b], previous: nil, format: .bdr25)
+        #expect(initial == a)
+        let disconnected = OpticalDrive.selection(in: [b], previous: initial, format: .bdr25)
+        #expect(disconnected == .virtualDryRun)
+        #expect(OpticalDrive.selection(in: [a, b], previous: disconnected, format: .bdr25) == .virtualDryRun)
+        #expect(OpticalDrive.selection(in: [a, b], previous: disconnected, format: .dvdr47) == .virtualDVDDryRun)
+        #expect(OpticalDrive.selection(in: [a, b], previous: disconnected, format: .cdr700) == .virtualCDDryRun)
+        b.id = a.id
+        #expect(OpticalDrive.selection(in: [b], previous: a, format: .bdr25) == .virtualDryRun)
+        a.bsdName = "disk6"
+        #expect(OpticalDrive.selection(in: [a], previous: initial, format: .bdr25) == a)
+    }
+
+    @Test func eachVirtualDriveWritesOnlyItsOwnProjectFormat() throws {
+        let media: [BluRayMediaPreset] = [.cmcmagBA5, .dvdR47, .cdR700]
+        for stock in media {
+            var project = stock == .cdR700 ? DiscProject.cdRWCalibrationSpoke() : DiscProject.starter()
+            project.mediaPreset = stock
+            project.discSpan = .lab
+            let field = AnimationComposer.compose(project, options: .init(radialBins: 16, angularBins: 64, rasterSize: 64))
+            let writer = try HybridISOWriter(project: project, field: field)
+            for format in DiscFormat.allCases {
+                let drive = OpticalDrive.virtualDrive(for: format)
+                let raw = try OpticalBurner.makeTransport(drive, simulatedMBs: nil)
+                let transport = try #require(raw as? VirtualBurnerTransport)
+                let session = BurnSession(transport: transport, pollInterval: 0.001)
+                let probe = try session.probe()
+                #expect(probe.ready)
+                #expect(probe.detectedDiscFormat == format)
+                if format == stock.discFormat {
+                    try session.run(source: .writer(writer), speed: .x2) { _ in }
+                    #expect(transport.finalized)
+                    #expect(transport.bytesWritten == Int64(writer.plan.totalClusters * BD.payloadBytesPerCluster))
+                } else {
+                    do {
+                        try session.run(source: .writer(writer), speed: .x2) { _ in }
+                        Issue.record("Accepted \(stock) on \(format)")
+                    } catch BurnError.notReady(let reason) {
+                        #expect(reason.contains(stock.discFormat.shortLabel))
+                    }
+                    #expect(transport.writeCommandCount == 0)
+                    #expect(!transport.finalized && !transport.ejected)
+                    #expect(!transport.log.contains { [0x55, 0x54, 0xBB, 0xB6].contains($0.first ?? 0) })
+                }
+            }
+        }
+    }
+
+    @Test func estimatesUseProjectPayloadEvenWithoutAMatchingProbe() throws {
+        let bdr = try BurnSession(transport: VirtualBurnerTransport(maxWriteSpeedKBs: 8992)).probe()
+        let rates: [(BluRayMediaPreset, Double, Double)] = [
+            (.cmcmagBA5, 8_990_000, 53_940_000), (.dvdR47, 2_770_000, 11_080_000), (.cdR700, 307_200, 1_843_200)
+        ]
+        for (stock, twoX, fallback) in rates {
+            var project = DiscProject.starter()
+            project.mediaPreset = stock
+            project.discSpan = .full
+            let map = project.radialMap()
+            let bytes = Double(map.totalClusters * BD.payloadBytesPerCluster)
+            #expect(map.discFormat == stock.discFormat)
+            #expect(abs(map.estimatedBurnSeconds(speed: .x2) - bytes / twoX) < 1e-6)
+            #expect(abs(map.estimatedBurnSeconds(speed: .max) - bytes / fallback) < 1e-6)
+            let probedRate = stock == .cmcmagBA5 ? 8_992_000 : fallback
+            #expect(abs(map.estimatedBurnSeconds(speed: .max, probe: bdr) - bytes / probedRate) < 1e-6)
+        }
     }
 }

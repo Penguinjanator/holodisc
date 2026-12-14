@@ -108,6 +108,52 @@ export const DVD_CARRIER_LADDER: readonly DvdCarrierRung[] = [
 ];
 
 export const DVD_DARK_FILLER_BYTE = 0x00;
+export const DVD_CHUNK_BYTES = 128;
+
+/** Apply the same dark cutoff as the preview and Smart Trim before rounding for native IPC. */
+export function quantizeDvdBrightness(value: number): number {
+  return value >= 0.05 ? Math.min(255, Math.round(value * 255)) : 0;
+}
+
+/** Match DVDChannel.swift and the native stream. A Blu-ray grating is not an EFMPlus pattern. */
+export function dvdCarrierByte(brightness: number): number {
+  if (!(brightness >= 0.05)) return DVD_DARK_FILLER_BYTE;
+  const last = DVD_CARRIER_LADDER.length - 1;
+  return DVD_CARRIER_LADDER[Math.min(last, Math.max(1, Math.round(brightness * last)))].byte;
+}
+
+/** Evaluate sixteen chunk centers with a single spiral inversion per sector.
+ * The second-order angular advance also gives the radius change b * advance.
+ * Use the real band for direct mapping and the planned band for compressed images.
+ */
+export function fillDvdArtworkSector(
+  target: Uint8Array, lba: number, lo: number, hi: number, shearRad: number,
+  field: { radialBins: number; angularBins: number; field: Float32Array },
+): void {
+  const { radiusMm: r, thetaRad } = DVD_GEOMETRY.locateSector(lba);
+  const b = DVD_GEOMETRY.b;
+  const speed2 = r * r + b * b;
+  const angleStep = DVD_GEOMETRY.sectorLengthMm / (DVD_BYTES_PER_SECTOR / DVD_CHUNK_BYTES) / Math.sqrt(speed2);
+  const curvature = 0.5 * b * r / speed2;
+  const span = Math.max(hi - lo, 1e-9);
+  const twoPi = 2 * Math.PI;
+  for (let offset = 0; offset < DVD_BYTES_PER_SECTOR; offset += DVD_CHUNK_BYTES) {
+    const step = (offset / DVD_CHUNK_BYTES + 0.5) * angleStep;
+    const advance = step * (1 - curvature * step);
+    const frac = (r - lo + b * advance) / span;
+    let byte = DVD_DARK_FILLER_BYTE;
+    if (frac >= 0 && frac <= 1) {
+      const theta = (thetaRad + advance + shearRad * frac) % twoPi;
+      const row = Math.min(field.radialBins - 1, Math.floor(frac * field.radialBins));
+      const col = Math.min(field.angularBins - 1,
+        Math.floor((theta < 0 ? theta + twoPi : theta) / twoPi * field.angularBins));
+      const value = field.field[row * field.angularBins + col];
+      // The desktop bridge transmits brightness at eight-bit precision.
+      byte = dvdCarrierByte(quantizeDvdBrightness(value) / 255);
+    }
+    target.fill(byte, offset, offset + DVD_CHUNK_BYTES);
+  }
+}
 
 /**
  * Archimedean spiral geometry for a 4.7 GB single-layer DVD-R / DVD+R

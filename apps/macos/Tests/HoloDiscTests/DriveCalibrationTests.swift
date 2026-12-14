@@ -161,7 +161,16 @@ extension ParallaxTests {
         let wrong = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x4))
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
         defer { try? FileManager.default.removeItem(at: file) }
-        for kind in [DriveTestImage.Kind.registration, .parallax] {
+        #if HOLODISC_NIGHTLY
+        let kinds: [DriveTestImage.Kind] = [.registration, .parallax, .radial]
+        #expect(DriveTestImage.Kind.radial.viewingInstruction?.contains("Center a 532 nm") == true)
+        #expect(DriveTestImage.Kind.parallax.viewingInstruction?.contains("60 mm to the right") == true)
+        #expect(DriveTestImage.Kind.registration.viewingInstruction == nil)
+        #else
+        #expect(DriveTestImage.Kind(rawValue: "HD_FP_RADIAL") == nil)
+        let kinds: [DriveTestImage.Kind] = [.registration, .parallax]
+        #endif
+        for kind in kinds {
             var pvd = Data(repeating: 32, count: 2048)
             pvd.replaceSubrange(0..<7, with: [1, 67, 68, 48, 48, 49, 1])
             pvd.replaceSubrange(40..<(40 + kind.rawValue.utf8.count), with: kind.rawValue.utf8)
@@ -177,6 +186,18 @@ extension ParallaxTests {
             try handle.truncate(atOffset: size)
             try handle.seek(toOffset: 32768)
             try handle.write(contentsOf: pvd)
+            #if HOLODISC_NIGHTLY
+            if kind == .radial {
+                // A normal full-disc export named "HD FP Radial" has the same volume ID.
+                #expect(throws: BurnError.self) {
+                    _ = try DriveTestImage(url: file, key: key, driveID: 8, fullParallax: true)
+                }
+                let marker = "HD_BA5_532NM_R0_Z530".utf8
+                pvd.replaceSubrange(8..<(8 + marker.count), with: marker)
+                try handle.seek(toOffset: 32768)
+                try handle.write(contentsOf: pvd)
+            }
+            #endif
             #expect(throws: BurnError.self) { _ = try DriveTestImage(url: file, key: key, driveID: 8) }
             #expect(throws: BurnError.self) {
                 _ = try DriveTestImage(url: file, key: wrong, driveID: 8, fullParallax: true)
@@ -185,6 +206,18 @@ extension ParallaxTests {
             #expect(image.kind == kind)
             #expect(try BurnSource.driveTest(image).validatedClusterCount() == kind.clusters)
             #expect(image.result(after: .completed, bars: 3) == nil)
+            #if HOLODISC_NIGHTLY
+            if kind == .radial {
+                var other = Data(repeating: 32, count: 32)
+                let offset = DriveTestImage.Kind.parallax.rawValue.utf8
+                other.replaceSubrange(0..<offset.count, with: offset)
+                try handle.seek(toOffset: 32768 + 40)
+                try handle.write(contentsOf: other)
+                #expect(throws: BurnError.self) { try image.validate() }
+                try handle.seek(toOffset: 32768 + 40)
+                try handle.write(contentsOf: pvd[40..<72])
+            }
+            #endif
             for offset in [8, 80, 84, 128, 130] {
                 try handle.seek(toOffset: UInt64(32768 + offset))
                 try handle.write(contentsOf: Data([pvd[offset] ^ 1]))

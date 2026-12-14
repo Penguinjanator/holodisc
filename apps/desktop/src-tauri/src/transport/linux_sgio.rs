@@ -109,7 +109,7 @@ fn shared_handle_allows(cdb: &[u8], direction: TransferDirection) -> bool {
 fn open_error_message(canonical: &str, block_device: Option<&str>, err: &std::io::Error) -> String {
     match err.raw_os_error() {
         Some(e) if e == libc::EACCES || e == libc::EPERM => format!(
-            "Permission denied opening {canonical}. Install HoloDisc udev rules or add your user to the cdrom group (sudo usermod -aG cdrom $USER; on Arch Linux use the optical group), then replug the drive or log back in."
+            "Permission denied opening {canonical}. The DEB and RPM include drive rules. If you use the AppImage, open Linux drive setup for permission instructions. Sign out and back in after a group change."
         ),
         Some(e) if e == libc::EBUSY => {
             let unmount_target = block_device.unwrap_or(canonical);

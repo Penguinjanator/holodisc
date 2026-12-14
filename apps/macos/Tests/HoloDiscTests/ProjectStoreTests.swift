@@ -1507,6 +1507,22 @@ struct ProjectStoreCorruptionTests {
         #expect(try ProjectStore.load(from: url).project == project)
     }
 
+    @Test func nonFiniteModelNormalsStopTheLoadWithoutChangingThePackage() throws {
+        let scratch = try StoreScratch("bad-normals")
+        defer { scratch.remove() }
+        let (url, project) = try savedPackage(in: scratch)
+        let reference = project.layers[0].meshReference
+        for (axis, value) in [Float.nan, .infinity, -.infinity].enumerated() {
+            var mesh = Sample.quad
+            mesh.normals[2][axis] = value
+            try ProjectStore.encodeMesh(mesh).write(to: url.appending(path: reference))
+            let before = try Package.files(in: url)
+            let reason = corruptReason(in: reference) { _ = try ProjectStore.load(from: url) }
+            #expect(reason == "vertex 2 has a normal that is not a finite number")
+            #expect(try Package.files(in: url) == before)
+        }
+    }
+
     @Test func assetReferencesMayOnlyNameFilesInsideAssets() throws {
         let scratch = try StoreScratch("traversal")
         defer { scratch.remove() }
@@ -1851,6 +1867,34 @@ struct ProjectStoreAtomicSaveTests {
         #expect(message?.contains(".tmp-") == false, "the message must not name the staging folder: \(message ?? "")")
         #expect(try Package.names(in: scratch.dir) == ["plain.txt"])
         #expect(try Data(contentsOf: file) == Data("plain".utf8))
+    }
+
+    @Test func modelNormalsAreCheckedAfterRecalculationAndBeforeReplacement() throws {
+        let scratch = try StoreScratch("save-normals")
+        defer { scratch.remove() }
+        let url = scratch.package()
+        var project = Sample.compactProject()
+        var mesh = Sample.quad
+        mesh.normals.removeLast()
+        project.layers[0].content = .model3D(mesh)
+        try ProjectStore.save(project, to: url, savedAt: Sample.savedAt)
+        mesh.recalculateNormals()
+        #expect(try ProjectStore.load(from: url).project.layers[0].storedMesh == mesh)
+        let before = try Package.files(in: url)
+
+        // The second mesh has finite positions, but the cross product overflows during recalculation.
+        var overflow = Sample.quad
+        overflow.positions[1].x = .greatestFiniteMagnitude
+        overflow.positions[2] = SIMD3(0, 2, 0)
+        overflow.indices = [0, 1, 2]
+        overflow.normals = []
+        mesh.normals[0].z = .infinity
+        for invalid in [mesh, overflow] {
+            project.layers[0].content = .model3D(invalid)
+            let message = writeFailure { try ProjectStore.save(project, to: url) }
+            #expect(message?.contains("vertex 0 has a normal that is not a finite number") == true)
+            #expect(try Package.files(in: url) == before)
+        }
     }
 
     @Test func whatCouldNotBeReadBackIsNotSaved() throws {

@@ -15,7 +15,8 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            --read-only             Expose only read-only tools (list_projects, inspect_project, render_preview, list_drives)\n\
-           --allow-physical-burn   Allow physical optical burns when burn_disc is called with dry_run:false & confirm_physical_burn:true\n\
+           --allow-physical-burn   Allow the original CD calibration template only. Requires dry_run:false and confirm_physical_burn:true.\n\
+         Use HoloDisc Studio to review, export or burn artwork. The CLI preview shows approximate placement only.\n\
            --projects-dir <PATH>   Override the .holodisc Projects library directory\n\
            --version               Print version and exit\n\
            --help, -h              Print help and exit"

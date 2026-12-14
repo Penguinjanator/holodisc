@@ -35,7 +35,9 @@
 
 ## Quick Start
 
-Requirements: **Universal (Apple Silicon & Intel, macOS 14.0+)** and **Xcode / Swift 6**. On-device Depth Anything V2 (Core ML) needs Apple Silicon and macOS 15+; on Intel Macs, cloud BYOK depth works instead.
+HoloDisc runs on **macOS 14.0+** on Apple silicon and Intel Macs. To build from source, use **Xcode 26+ and Swift 6**.
+
+On-device Depth Anything V2 (Core ML) requires Apple silicon and macOS 15+. On Intel Macs, use your own API key to get depth estimates from the cloud.
 
 Release builds are Universal (`arm64` + `x86_64`). Debug builds use the native architecture (`uname -m`). Use `--arch universal|arm64|x86_64` or `HOLODISC_ARCHS="arm64 x86_64"` to choose.
 

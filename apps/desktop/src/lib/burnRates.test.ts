@@ -3,7 +3,45 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { BurnSheetModal, writeSpeedOptions } from "../components/BurnSheetModal";
 import { expect, test } from "vitest";
 import type { BurnProgress } from "../tauriBridge";
-import { formatBurnEta, formatDriveRates } from "./burnRates";
+import { opticalImageInfo } from "../tauriBridge";
+import { burnPhase, estimateBurnSeconds, formatBurnEta, formatBytes, formatDriveRates } from "./burnRates";
+import { studioTargetClusters } from "./studioIso";
+
+test("the setup sheet and the disc plan use the same physical capacity and decimal rate", () => {
+  const full = studioTargetClusters({ format: "bdr", span: "full" }) * 65_536;
+  expect(full).toBe(25_025_314_816);
+  expect(formatBytes(full)).toBe("25.03 GB");
+  expect(formatBytes(65_536)).toBe("65.5 kB");
+  expect(formatBytes(65_536 * 1024)).toBe("67.1 MB");
+  expect(estimateBurnSeconds(full, "bdr", "x2", null)).toBeCloseTo(full / 8_990_000, 6);
+  expect(estimateBurnSeconds(2_770_000 * 90, "dvdr", "x2", null)).toBe(90);
+  expect(estimateBurnSeconds(75 * 2048 * 4 * 60, "cdr700", "x4", null)).toBe(60);
+  const props = {
+    field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr",
+    renderStyle: "stereoParallax3D", drives: [{ id: "E:", isVirtual: false }], selectedDriveId: "E:",
+    speed: "x2", isoPlan: { totalBytes: full, coveredRadiusMm: [24, 58] },
+    probe: null, busyMessage: null, burnProgress: null,
+  } as unknown as Parameters<typeof BurnSheetModal>[0];
+  const html = renderToStaticMarkup(createElement(BurnSheetModal, props));
+  expect(html).toContain("25.03 GB (~46 min to write at 2×)");
+});
+
+test("Max uses the reported kB/s for matching media and native fallbacks otherwise", () => {
+  const disc = { detectedFormat: "bdr", maxWriteSpeedKbs: 8992 } as const;
+  expect(estimateBurnSeconds(89_920_000, "bdr", "max", disc)).toBeCloseTo(10, 7);
+  expect(estimateBurnSeconds(110_800_000, "dvdr", "max", disc)).toBe(10);
+  expect(estimateBurnSeconds(539_400_000, "bdr", "max", null)).toBe(10);
+  expect(estimateBurnSeconds(18_432_000, "cdr700", "max", null)).toBe(10);
+  expect(estimateBurnSeconds(7_680_000, "cdr700", "max",
+    { detectedFormat: "cdr700", maxWriteSpeedKbs: 882 })).toBe(10);
+});
+
+test("quick and half disc estimates use the same span sizes as the Mac and native encoders", () => {
+  for (const [format, quick, half] of [["bdr", 56_000, 190_928], ["dvdr", 9_000, 34_000]] as const) {
+    expect(studioTargetClusters({ format, span: "quickRing" })).toBe(quick);
+    expect(studioTargetClusters({ format, span: "halfDisc" })).toBe(half);
+  }
+});
 
 const progress: BurnProgress = {
   stage: "writing", bytesWritten: 64 * 65536, totalBytes: 3264 * 65536,
@@ -17,6 +55,30 @@ test("distinguishes requested speed, the drive profile and actual throughput", (
   expect(formatBurnEta(progress)).toBe("~1m 40s left");
   expect(formatBurnEta({ ...progress, requestedKbs: 8992, driveEndKbs: 26970 })).toBe("~1m 40s left");
   expect(formatBurnEta({ ...progress, speedMbS: 4 })).toBe("~50s left");
+});
+
+test("preparing the last byte is separate from writing the first cluster", () => {
+  const staging: BurnProgress = { ...progress, stage: "probing", clustersWritten: 0, bytesWritten: 0,
+    speedMbS: 0, preparationPercent: 75, requestedKbs: null, message: "Preparing disc image 75%. No data written yet." };
+  for (const preparationPercent of [0, 75, 100]) {
+    expect(burnPhase({ ...staging, preparationPercent })).toEqual({ preparing: true, percent: preparationPercent });
+  }
+  expect(burnPhase({ ...staging, stage: "writing" })).toEqual({ preparing: false, percent: 0 });
+  expect(burnPhase({ ...progress, clustersWritten: 3263 })).toEqual({ preparing: false, percent: 99 });
+  expect(burnPhase({ ...progress, stage: "completed" })).toEqual({ preparing: false, percent: 100 });
+  const props = {
+    field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D",
+    drives: [{ id: "E:", isVirtual: false }], selectedDriveId: "E:", speed: "x2",
+    isoPlan: { totalBytes: progress.totalBytes, coveredRadiusMm: [24, 58] },
+    busyMessage: null, burnProgress: staging,
+  } as Parameters<typeof BurnSheetModal>[0];
+  const html = renderToStaticMarkup(createElement(BurnSheetModal, props));
+  expect(html).toContain("Preparing disc image");
+  expect(html).toContain("No data written yet.");
+  expect(html.match(/>75%<\/span>/g)).toHaveLength(1);
+  expect(html).toContain("width:75%");
+  expect(html).not.toContain("Burning Hologram Disc");
+  expect(html).not.toContain("405 nm");
 });
 
 test("does not invent rates or an ETA when measurements are missing", () => {
@@ -66,6 +128,7 @@ test("the drive test records only a completed test with the captured identity, e
       field: { rMinMm: 24, rMaxMm: 58 }, open: true, isTauri: true, title: "Test", format: "bdr", renderStyle: "stereoParallax3D",
       drives: [], selectedDriveId: "", probe: null, speed: "x2", busyMessage: null,
       burnProgress: { ...progress, stage }, driveTest: { tag, key, mediaPreset: "cmcmagBA5" },
+      viewingInstruction: "Project white light",
     } as unknown as Parameters<typeof BurnSheetModal>[0];
     return renderToStaticMarkup(createElement(BurnSheetModal, props));
   };
@@ -79,6 +142,20 @@ test("the drive test records only a completed test with the captured identity, e
     expect(html).toContain("Full parallax");
     expect(html).not.toContain("straightest group");
     expect(html).not.toContain('type="file"');
+  }
+  if (import.meta.env.MODE === "nightly") {
+    const radial = render("completed", null, "HD_FP_RADIAL");
+    expect(radial).toContain("Center a 532 nm point light 530 mm above the disc.");
+    expect(radial).not.toContain("Project white light");
+    expect(radial).not.toContain("straightest group");
+    expect(opticalImageInfo("HD_FP_RADIAL")).toMatchObject({
+      clusters: 381856, mediaPreset: "cmcmagBA5", parallax: true,
+    });
+    expect(render("completed", null, "HD_FP_EXPERIMENT")).toContain("60 mm to the right of center");
+    expect(render("completed", null, "HD_FP_CAL")).not.toContain("532 nm");
+  } else {
+    expect(() => opticalImageInfo("HD_FP_RADIAL")).toThrow(/Unsupported/);
+    expect(render("completed", null, "HD_FP_EXPERIMENT")).toContain("Project white light");
   }
 });
 

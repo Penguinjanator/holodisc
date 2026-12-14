@@ -187,7 +187,22 @@ final class StudioModel {
     var render = DiscRenderSettings()
     var stereoEyePreview: StereoEyePreview = .center
     private(set) var stereoEyeAngles: (left: Double, center: Double, right: Double) = (5.3, 0.0, -5.3)
-    var spinning = false
+    // Only the artwork guides observe the live angle. Keep the saved camera,
+    // inspector and project history independent of the Metal frame clock.
+    var playbackOffsetDeg = 0.0
+    var displayedRender: DiscRenderSettings {
+        var pose = render
+        pose.spinDeg = (pose.spinDeg + playbackOffsetDeg).truncatingRemainder(dividingBy: 360)
+        return pose
+    }
+    var spinning = false {
+        didSet {
+            if oldValue && !spinning && playbackOffsetDeg != 0 {
+                render.spinDeg = displayedRender.spinDeg
+                playbackOffsetDeg = 0
+            }
+        }
+    }
     var rocking = false
     var snapEnabled = true
     var showGuides = true
@@ -226,6 +241,8 @@ final class StudioModel {
 
     var drives: [OpticalDrive] = [.virtualDryRun]
     var selectedDrive: OpticalDrive = .virtualDryRun
+    @ObservationIgnored private var hasDriveSelection = false
+    @ObservationIgnored private var driveScan = 0
     var driveProbe: DiscProbe?
     private(set) var burnedCalibration: DriveCalibration?
     private(set) var burnedDriveTest: DriveTestImage?
@@ -255,13 +272,27 @@ final class StudioModel {
     private(set) var burnProjectTitle: String = ""
     /// Disc format of the project being burned (snapshot at burn start) for the chamber laser color, readout and VoiceOver.
     private(set) var burnedDiscFormat: DiscFormat?
+    private(set) var burnedRenderStyle: HologramRenderStyle?
     private(set) var burnField: HologramField?
     private(set) var burnFieldVersion = 0
     @ObservationIgnored private nonisolated(unsafe) var burnTask: Task<Void, Never>?
+    @ObservationIgnored private var burnCancellation: OpticalBurner.Cancellation?
+    private var burnedTileDocument: Int?
 
     var isBurnActive: Bool { isBurning || burnTask != nil }
     var isBurnCompleted: Bool { burnProgress?.stage == .completed }
     var hasBurnSession: Bool { isBurnActive || burnProgress != nil }
+    var canCancelBurn: Bool {
+        guard isBurnActive, !burnCancelling else { return false }
+        guard let p = burnProgress else { return true }
+        switch p.stage {
+        case .probing, .calibrating, .settingSpeed: return true
+        case .writing: return p.clustersWritten < p.totalClusters
+        default: return false
+        }
+    }
+    var displayedBurnDrive: OpticalDrive { hasBurnSession ? burnedDrive ?? selectedDrive : selectedDrive }
+    var canAdvanceBurnedTile: Bool { isBurnCompleted && burnedTileDocument == documentToken }
 
     // MARK: - Multi-Disc Hologram Wall (up to 12×12 = 144 discs)
 
@@ -312,6 +343,14 @@ final class StudioModel {
         let physical = drives.filter { !$0.isVirtual }
         if !selectedDrive.isVirtual, let selected = physical.first(where: { $0.id == selectedDrive.id }) { return selected }
         return physical.first
+    }
+
+    var monitoringConnectedDrive: Bool {
+        !selectedDrive.isVirtual && connectedDrive == selectedDrive
+    }
+
+    var connectedProbe: DiscProbe? {
+        monitoringConnectedDrive ? driveProbe : nil
     }
     let burner = OpticalBurner()
     @ObservationIgnored private nonisolated(unsafe) var driveMonitor: Task<Void, Never>?
@@ -385,13 +424,14 @@ final class StudioModel {
     private var lastChange = Date.distantPast
     @ObservationIgnored private nonisolated(unsafe) var previewPumpTask: Task<Void, Never>?
     @ObservationIgnored private var pendingPreviewSnapshot: DiscProject?
+    private(set) var previewDocument: UInt64 = 0
     @ObservationIgnored private nonisolated(unsafe) var draftFieldPumpTask: Task<Void, Never>?
     @ObservationIgnored private var pendingDraftInput: (generation: UInt64, snapshot: DiscProject, placed: [TriangleMesh])?
     @ObservationIgnored private nonisolated(unsafe) var refineFieldTask: Task<Void, Never>?
     @ObservationIgnored private var recomputeGeneration: UInt64 = 0
     @ObservationIgnored private var latestFullFieldGeneration: UInt64 = 0
     @ObservationIgnored private nonisolated(unsafe) var exportTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingInteractiveSave = false
+    @ObservationIgnored private var deferringAutosave = false
 
     deinit {
         driveMonitor?.cancel()
@@ -561,9 +601,30 @@ final class StudioModel {
     private func show(_ next: DiscProject, remember: Bool = true) {
         autosaveTask?.cancel()
         documentToken &+= 1
+        // Retire the previous document's preview immediately. Its pending
+        // projection can finish after the new project's layers have loaded.
+        previewDocument &+= 1
+        dragGrab = nil
+        activeSnap = nil
+        playbackOffsetDeg = 0
+        recomputeGeneration &+= 1
+        pendingPreviewSnapshot = nil
+        pendingDraftInput = nil
+        refineFieldTask?.cancel()
+        placedPreviewLayers = []
+        framePreviews = []
+        field = .blank()
+        isFieldDraft = true
+        fullFieldSnapshot = nil
+        cachedActiveOuterRadiusMm = nil
+        meshVersion &+= 1
+        fieldVersion &+= 1
         adoptingDocument = true
+        suppressNextRecompute = true
         project = next
+        suppressNextRecompute = false
         adoptingDocument = false
+        scheduleRecompute(debounce: false)
         history.clear()
         checkpoint()
         selection = next.layers.last?.id
@@ -576,8 +637,15 @@ final class StudioModel {
     /// Every project change lands here: mark it unsaved and auto-save once
     /// the edits pause for `autosaveDelay`.
     private func projectDidChange() {
+        // Record each revision immediately. New, Open, Save and Quit can all
+        // happen before mouse-up. Only the background write waits for it.
         session.noteChange()
         if !hasUnsavedChanges { hasUnsavedChanges = true }
+        if deferringAutosave {
+            autosaveTask?.cancel()
+            autosaveTask = nil
+            return
+        }
         scheduleAutosave()
     }
 
@@ -679,7 +747,7 @@ final class StudioModel {
         savedProjects = session.store.savedProjects()
         if let activeURL = currentDocumentURL ?? (FileManager.default.fileExists(atPath: session.store.autosaveURL.path) ? session.store.autosaveURL : nil),
            let savedEntry = savedProjects.first(where: { $0.url.standardizedFileURL == activeURL.standardizedFileURL }),
-           !field.brightness.isEmpty {
+           !isComputing, !isFieldDraft, !field.brightness.isEmpty {
             ProjectThumbnailStore.shared.storeLiveThumbnail(
                 field: field,
                 preview: preview,
@@ -916,9 +984,11 @@ final class StudioModel {
                 guard let self else { return }
                 while let snap = self.pendingPreviewSnapshot {
                     self.pendingPreviewSnapshot = nil
+                    let document = self.previewDocument
                     let placedLayers = await Task.detached(priority: .high) {
                         MultiviewProjector.placedLayerMeshes(snap)
                     }.value
+                    guard document == self.previewDocument else { continue }
                     self.placedPreviewLayers = placedLayers
                     self.meshVersion &+= 1
                     self.enqueueFieldUpdates(snapshot: snap, placed: placedLayers.map(\.mesh), debounce: debounce)
@@ -1259,62 +1329,39 @@ final class StudioModel {
         }
     }
 
-    /// Load the 30-second Quick 7 mm calibration spoke pattern onto the canvas (undoable via ⌘Z).
-    func previewCalibrationSpokes() {
-        checkpoint()
-        project = DiscProject.calibrationSpokes(
-            preset: project.mediaPreset,
-            shearTrimDeg: project.spiralShearTrimDeg
-        )
-        selection = nil
-        mode = .design
-        status = project.discFormat == .cdr700 ? DiscProject.cdRWCalibrationSpokeTitle : "Loaded 30s Calibration Spokes (⌘Z restores your design)"
+    /// Like opening a template, give the editable preview its own autosave target.
+    /// An untouched preview should not replace the last named document on next launch.
+    private func openPreview(_ preview: DiscProject, mode: StudioMode = .design) {
+        guard documentActionsAllowed(), let departure = leaveCurrentDocument() else { return }
+        openRequestID &+= 1
+        session.adoptNew()
+        show(preview, remember: false)
+        stereoEyePreview = .center
+        self.mode = mode
+        showHome = false
+        status = "Opened \(preview.title)" + departure.note
     }
 
-    /// Load the `HOLODISC_3D_DEPTH_V1` rotating 3D parallax showcase onto the canvas (undoable via ⌘Z).
+    func previewCalibrationSpokes(using settings: DiscProject? = nil) {
+        openPreview((settings ?? project).calibrationProject())
+    }
+
     func previewRotating3DShowcase(preset: BluRayMediaPreset? = nil, shearTrimDeg: Double? = nil) {
-        checkpoint()
-        let resolvedPreset = preset ?? .cmcmagBA5
-        let resolvedShear = shearTrimDeg ?? -3.0
-        project = DiscProject.rotating3DShowcase(
-            preset: resolvedPreset,
-            shearTrimDeg: resolvedShear
-        )
-        selection = nil
-        mode = .animate
-        status = "Loaded \(DiscProject.rotating3DShowcaseTitle) (\(resolvedPreset.label) · ⌘Z restores your design)"
+        openPreview(.rotating3DShowcase(preset: preset ?? .cmcmagBA5, shearTrimDeg: shearTrimDeg ?? -3),
+                    mode: .animate)
     }
 
-    /// Load the `HOLODISC_STEREO_V2` true binocular stereo showcase onto the canvas (undoable via ⌘Z).
     func previewTrueStereoShowcase(preset: BluRayMediaPreset? = nil,
                                    shearTrimDeg: Double? = nil,
                                    viewPreset: StereoViewPreset = .ultraBrightPair) {
-        checkpoint()
-        let resolvedPreset = preset ?? .cmcmagBA5
-        let resolvedShear = shearTrimDeg ?? -3.0
-        project = DiscProject.trueStereoShowcase(
-            preset: resolvedPreset,
-            shearTrimDeg: resolvedShear,
-            viewPreset: viewPreset
-        )
-        selection = nil
-        mode = .design
-        status = "Loaded \(DiscProject.trueStereoShowcaseTitle) (\(resolvedPreset.label) · \(viewPreset.shortLabel) · ⌘Z restores your design)"
+        openPreview(.trueStereoShowcase(preset: preset ?? .cmcmagBA5,
+                                        shearTrimDeg: shearTrimDeg ?? -3, viewPreset: viewPreset))
     }
 
-    /// Load the full-disc `HOLODISC_CAL_V1` diagnostic pattern (12 clock spokes, 5 radius target rings,
-    /// and 6-sector Vernier shear sweep) onto the canvas (undoable via ⌘Z).
     func previewCalibrationDiagnostic(preset: BluRayMediaPreset? = nil, shearTrimDeg: Double? = nil) {
-        checkpoint()
         let resolvedPreset = preset ?? project.mediaPreset
         let resolvedShear = shearTrimDeg ?? SpiralCalibrationStore.shearTrimDeg(for: resolvedPreset)
-        project = DiscProject.calibrationDiagnostic(
-            preset: resolvedPreset,
-            shearTrimDeg: resolvedShear
-        )
-        selection = nil
-        mode = .design
-        status = "Loaded \(DiscProject.calibrationDiagnosticTitle) Diagnostic (\(resolvedPreset.label) · ⌘Z restores your design)"
+        openPreview(.calibrationDiagnostic(preset: resolvedPreset, shearTrimDeg: resolvedShear))
     }
 
     /// Optional CLI launch flags for automated/manual calibration workflows:
@@ -1332,11 +1379,7 @@ final class StudioModel {
            let parsed = Double(args[idx + 1]), parsed.isFinite {
             shear = parsed
         }
-        adoptingDocument = true
-        project = DiscProject.calibrationDiagnostic(preset: preset, shearTrimDeg: shear)
-        adoptingDocument = false
-        mode = .design
-        status = "Loaded \(DiscProject.calibrationDiagnosticTitle) (\(preset.label))"
+        previewCalibrationDiagnostic(preset: preset, shearTrimDeg: shear)
     }
 
     func duplicateSelection() {
@@ -1591,16 +1634,11 @@ final class StudioModel {
         var next = project
         edit(&next)
         if next.layers.count < project.layers.count { next.normalizeGroups() }
-        let previousAdopting = adoptingDocument
         suppressNextEqualityCheck = true
         suppressNextRecompute = true
-        if deferAutosave {
-            if !previousAdopting { recordHistory(project) }
-            adoptingDocument = true
-            pendingInteractiveSave = true
-        }
+        deferringAutosave = deferAutosave
         project = next
-        adoptingDocument = previousAdopting
+        deferringAutosave = false
         suppressNextEqualityCheck = false
         suppressNextRecompute = false
         scheduleRecompute(debounce: debounce)
@@ -1763,12 +1801,10 @@ final class StudioModel {
     }
 
     func endDiscDrag() {
+        guard dragGrab != nil else { return }
         dragGrab = nil
         activeSnap = nil
-        if pendingInteractiveSave {
-            pendingInteractiveSave = false
-            projectDidChange()
-        }
+        if session.hasUnsavedChanges { scheduleAutosave() }
     }
 
     func clickEmptyDisc() {
@@ -1788,7 +1824,7 @@ final class StudioModel {
         preset.apply(to: &render)
         showBowtieGuide = preset.showsBowtieGuide
         if preset == .bdTurntable360 {
-            spinning = true
+            spinning = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         } else if preset == .bdWideStereo || preset == .dvdStereo {
             spinning = false
         }
@@ -1906,7 +1942,7 @@ final class StudioModel {
     }
 
     func commitCoverPan() {
-        scheduleAutosave()
+        if session.hasUnsavedChanges { scheduleAutosave() }
         scheduleRecompute(debounce: false)
     }
 
@@ -2529,15 +2565,26 @@ final class StudioModel {
 
     // MARK: Optical drives
 
+    // The UI test modes exercise real app code with virtual devices only.
+    // Do not probe a connected USB burner when running a download check.
+    private nonisolated static func discoverDrives() -> [OpticalDrive] {
+        let env = ProcessInfo.processInfo.environment
+        if env["HOLODISC_E2E_FLOW"] == "1" || env["HOLODISC_VERIFY_LIVE_ACTIVITY"] == "1" {
+            return [.virtualCDDryRun, .virtualDVDDryRun, .virtualDryRun]
+        }
+        return OpticalBurner.availableDrives()
+    }
+
     /// Poll attached drives every 3 s (cheap IORegistry walk, never during a
     /// burn or eject). Probing only happens when the attached set changes.
     private func startDriveMonitor() {
         driveMonitor?.cancel()
         driveMonitor = Task { [weak self] in
             while !Task.isCancelled {
-                if let self, !self.isBurning, !self.isEjecting {
-                    let found = await Task.detached(priority: .utility) { OpticalBurner.availableDrives() }.value
-                    self.applyDrives(found, forceProbe: false)
+                if let self, !self.isBurnActive, !self.isEjecting {
+                    let scan = self.driveScan
+                    let found = await Task.detached(priority: .utility) { Self.discoverDrives() }.value
+                    if scan == self.driveScan { self.applyDrives(found, forceProbe: false) }
                 }
                 try? await Task.sleep(for: .seconds(3))
             }
@@ -2549,54 +2596,64 @@ final class StudioModel {
     }
 
     private func applyDrives(_ found: [OpticalDrive], forceProbe: Bool) {
+        guard !isBurnActive, !isEjecting else { return }
         let changed = Self.signature(found) != Self.signature(drives)
         drives = found
         let previous = selectedDrive
-        if let refreshed = found.first(where: { $0.id == previous.id && $0.isVirtual == previous.isVirtual }) {
-            selectedDrive = refreshed
-        } else {
-            selectedDrive = found.first { !$0.isVirtual } ?? .virtualDryRun
-        }
-        // A newly attached real drive takes over from the virtual burner.
-        if changed, selectedDrive.isVirtual, let real = found.first(where: { !$0.isVirtual }) { selectedDrive = real }
-        let selectionChanged = selectedDrive.id != previous.id || selectedDrive.isVirtual != previous.isVirtual
-        if forceProbe {
+        selectedDrive = .selection(in: found, previous: hasDriveSelection ? previous : nil, format: project.discFormat)
+        hasDriveSelection = true
+        if forceProbe || selectedDrive != previous || (changed && !selectedDrive.isVirtual) {
             probeSelectedDrive()
-        } else if changed || selectionChanged {
-            if selectedDrive.isVirtual {
-                probeTask?.cancel()
-                isProbingDrive = false
-                driveProbe = nil
-                driveProbeError = nil
-            } else {
-                probeSelectedDrive()
-            }
         }
     }
 
     func refreshDrives(probe: Bool = false) {
+        guard !isBurnActive, !isEjecting else { return }
+        driveScan += 1
+        let scan = driveScan
+        if probe {
+            probeTask?.cancel()
+            driveProbe = nil
+            driveProbeError = nil
+            isProbingDrive = true
+        }
         Task {
-            let found = await Task.detached(priority: .userInitiated) { OpticalBurner.availableDrives() }.value
+            let found = await Task.detached(priority: .userInitiated) { Self.discoverDrives() }.value
+            guard scan == driveScan else { return }
             applyDrives(found, forceProbe: probe)
         }
     }
 
     func selectDrive(_ drive: OpticalDrive) {
-        selectedDrive = drive
+        guard !isBurnActive, !isEjecting else { return }
+        driveScan += 1
+        hasDriveSelection = true
+        selectedDrive = drive.isVirtual ? .virtualDrive(for: project.discFormat) : drive
         probeSelectedDrive()
     }
 
     // MARK: Background-Capable Burn Orchestration
 
-    func startBurn(overrideProject: DiscProject? = nil) {
-        guard !isBurnActive else { return }
-        let drive = selectedDrive
+    func startBurn(overrideProject: DiscProject? = nil, expectedDrive: OpticalDrive? = nil, calibrationRing: Bool = false) {
+        guard !isBurnActive, !isEjecting, expectedDrive == nil || expectedDrive == selectedDrive else { return }
         let speed = burnSpeed
+        let document = documentToken
+        let original = project
         let snapshot = overrideProject ?? project
+        let drive = selectedDrive.isVirtual ? OpticalDrive.virtualDrive(for: snapshot.discFormat) : selectedDrive
+        if !drive.isVirtual {
+            guard let probe = driveProbe, probe.ready, !isProbingDrive,
+                  probe.detectedDiscFormat == snapshot.discFormat else {
+                fail(BurnError.notReady("The selected disc does not match the project format."))
+                return
+            }
+        }
+        let selectedDisc = drive.isVirtual ? nil : driveProbe?.selection
         let key = DriveCalibrationKey(probe: driveProbe, isVirtual: drive.isVirtual, speed: speed)
         let candidate = key.flatMap { DriveCalibration(key: $0, project: snapshot) }
         burnedCalibration = candidate
         burnedDriveTest = nil
+        burnedTileDocument = nil
         burnProgress = nil
         burnProgressReceivedAt = Date()
         burnCancelling = false
@@ -2605,7 +2662,8 @@ final class StudioModel {
         burnedViewingInstruction = snapshot.viewingInstruction
         burnProjectTitle = snapshot.title.isEmpty ? "Untitled Disc" : snapshot.title
         burnedDiscFormat = snapshot.discFormat
-        burnField = field
+        burnedRenderStyle = snapshot.renderStyle
+        burnField = calibrationRing ? .blank() : field
         burnFieldVersion &+= 1
         let plannedMap = snapshot.radialMap(
             activeOuterRadiusMm: overrideProject == nil && snapshot.trimUnusedOuterMargin
@@ -2622,27 +2680,19 @@ final class StudioModel {
             speedLabel: speedText,
             initialEstimatedSeconds: initialETA
         )
+        let cancellation = OpticalBurner.Cancellation()
+        burnCancellation = cancellation
         isBurning = true
         burnTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                self.isBurning = false
-                self.burnPreparing = false
-                self.burnTask = nil
-                self.burnCancelling = false
-            }
-            let masterField: HologramField
-            if overrideProject != nil {
-                masterField = await Task.detached(priority: .userInitiated) {
-                    AnimationComposer.compose(snapshot, options: .burnMaster)
-                }.value
-            } else {
-                masterField = await self.ensureFullResField(burnMaster: true)
-            }
-            guard !Task.isCancelled else {
-                BurnLiveActivityController.shared.clearSession()
-                return
-            }
+            defer { self.finishBurnJob() }
+            guard !cancellation.isCancelled else { return }
+            // Studio allows edits in the background. Render exactly the
+            // document the user approved, even before the first task hop.
+            let masterField = await Task.detached(priority: .userInitiated) {
+                AnimationComposer.compose(snapshot, options: .burnMaster)
+            }.value
+            guard !cancellation.isCancelled else { return }
             self.burnField = masterField
             self.burnFieldVersion &+= 1
 
@@ -2650,9 +2700,9 @@ final class StudioModel {
             do {
                 writer = try HybridISOWriter(project: snapshot, field: masterField)
                 writer.calibrationKey = candidate?.key
+                writer.selectedDisc = selectedDisc
             } catch {
                 self.fail(error)
-                BurnLiveActivityController.shared.clearSession()
                 return
             }
             self.burnedMap = writer.plan.radialMap
@@ -2666,7 +2716,13 @@ final class StudioModel {
                 simulated = drive.isVirtual && writer.plan.totalClusters <= 4096
                     ? Double(targetKBs) / 1000 * 4 : nil
             }
-            await self.runBurn(.writer(writer), drive: drive, speed: speed, simulated: simulated, markTile: true)
+            await self.runBurn(.writer(writer), drive: drive, speed: speed, simulated: simulated, cancellation: cancellation)
+            if self.isBurnCompleted, !calibrationRing, document == self.documentToken,
+               snapshot.tileGrid == original.tileGrid,
+               let label = TileWall.completedLabel(original: original, current: self.project, drive: drive) {
+                self.updateTileGrid { $0.tileStatus[label] = .burned }
+                self.burnedTileDocument = document
+            }
         }
     }
 
@@ -2682,37 +2738,50 @@ final class StudioModel {
         let speed = burnSpeed
         burnedDriveTest = image
         burnedCalibration = nil
+        burnedTileDocument = nil
         burnProgress = nil
         burnProgressReceivedAt = Date()
         burnCancelling = false
         burnPreparing = false
         burnedDrive = drive
         burnedDiscFormat = .bdr25
+        burnedRenderStyle = nil
         burnProjectTitle = image.url.lastPathComponent
         burnedViewingInstruction = image.kind == .calibration
             ? "Compare the five solid rings and three brightness steps under one small white light. Tilt and rotate the disc."
             : "Tilt the disc under one small white light to check the result."
+        #if HOLODISC_NIGHTLY
+        if let tip = image.kind.viewingInstruction { burnedViewingInstruction = tip }
+        #endif
         burnField = nil
         burnedMap = image.map
         BurnLiveActivityController.shared.beginBurn(
             projectTitle: burnProjectTitle, driveName: drive.displayName, isVirtual: false,
             speedLabel: speed.label, initialEstimatedSeconds: image.map.estimatedBurnSeconds(speed: speed, probe: driveProbe))
+        let cancellation = OpticalBurner.Cancellation()
+        burnCancellation = cancellation
         isBurning = true
         burnTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                self.isBurning = false
-                self.burnTask = nil
-                self.burnCancelling = false
-            }
-            await self.runBurn(.driveTest(image), drive: drive, speed: speed, simulated: nil, markTile: false)
+            defer { self.finishBurnJob() }
+            await self.runBurn(.driveTest(image), drive: drive, speed: speed, simulated: nil, cancellation: cancellation)
         }
     }
 
-    private func runBurn(_ source: BurnSource, drive: OpticalDrive, speed: BurnSpeed, simulated: Double?, markTile: Bool) async {
+    private func finishBurnJob() {
+        isBurning = false
+        burnTask = nil
+        burnCancellation = nil
+        burnPreparing = false
+        burnCancelling = false
+        if burnProgress == nil { clearBurnSession() }
+    }
+
+    private func runBurn(_ source: BurnSource, drive: OpticalDrive, speed: BurnSpeed,
+                         simulated: Double?, cancellation: OpticalBurner.Cancellation) async {
         let speedText = speed.label
-        let stream = await self.burner.burn(source, drive: drive, speed: speed, simulatedMBs: simulated)
-        if Task.isCancelled { await self.burner.cancel() }
+        let stream = await self.burner.burn(source, drive: drive, speed: speed, simulatedMBs: simulated,
+                                           cancellation: cancellation)
         for await p in stream {
             self.burnProgress = p
             self.burnProgressReceivedAt = Date()
@@ -2728,19 +2797,13 @@ final class StudioModel {
         var didAutoEject = false
         if self.burnProgress?.stage == .completed {
             HapticManager.shared.confirmation()
-            if markTile, let g = self.project.tileGrid?.normalized, g.isActive {
-                let lbl = TileWall.label(col: g.activeCol, row: g.activeRow)
-                self.updateTileGrid { cfg in
-                    cfg.tileStatus[lbl] = .burned
-                }
-            }
             if !drive.isVirtual {
                 if self.autoEjectAfterBurn {
                     do {
                         try await self.burner.eject(drive)
                         didAutoEject = true
                         self.driveProbe = nil
-                        self.driveProbeError = "Tray open · insert a blank BD-R"
+                        self.driveProbeError = "Tray open · insert a blank disc"
                         self.status = "Burn completed and disc ejected from \(drive.displayName)"
                     } catch {
                         self.status = "Burn completed on \(drive.displayName)"
@@ -2759,10 +2822,15 @@ final class StudioModel {
     }
 
     func cancelBurn() {
-        guard isBurnActive, !burnCancelling else { return }
+        guard canCancelBurn else { return }
         burnCancelling = true
-        burnTask?.cancel()
-        Task { await burner.cancel() }
+        // Keep consuming progress until the writer has flushed and closed.
+        // Cancelling the consumer would make the studio look idle too soon.
+        burnCancellation?.cancel()
+    }
+
+    func waitForBurnToFinish() async {
+        await burnTask?.value
     }
 
     func clearBurnSession() {
@@ -2771,12 +2839,14 @@ final class StudioModel {
         burnPreparing = false
         burnCancelling = false
         burnedDrive = nil
+        burnedTileDocument = nil
         burnedCalibration = nil
         burnedDriveTest = nil
         burnedMap = nil
         burnedViewingInstruction = nil
         burnProjectTitle = ""
         burnedDiscFormat = nil
+        burnedRenderStyle = nil
         burnField = nil
         BurnLiveActivityController.shared.clearSession()
     }
@@ -2879,13 +2949,13 @@ final class StudioModel {
                 ejected = true
                 if !selectedDrive.isVirtual, selectedDrive.id == target.id {
                     driveProbe = nil
-                    driveProbeError = "Tray open · insert a blank BD-R"
+                    driveProbeError = "Tray open · insert a blank disc"
                 }
                 status = "Ejected disc from \(target.displayName)"
             } catch {
                 fail(error)
             }
-            let found = await Task.detached(priority: .utility) { OpticalBurner.availableDrives() }.value
+            let found = await Task.detached(priority: .utility) { Self.discoverDrives() }.value
             drives = found
             if !selectedDrive.isVirtual, selectedDrive.id == target.id,
                let refreshed = found.first(where: { $0.id == target.id }) {
@@ -2903,7 +2973,17 @@ final class StudioModel {
 
     // MARK: Camera
 
+    func orbitCamera(dx: Double, dy: Double) {
+        if cameraAxisLock == .free || cameraAxisLock == .horizontalOnly {
+            render.cameraYawDeg -= dx * 0.4
+        }
+        if cameraAxisLock == .free || cameraAxisLock == .verticalOnly {
+            render.cameraPitchDeg = min(89, max(8, render.cameraPitchDeg + dy * 0.3))
+        }
+    }
+
     func resetView() {
+        spinning = false
         let lamp = (project.lightAzimuthDeg, project.lightElevationDeg)
         let flags = (render.twinOrders, render.dvdGlare, render.showOverlay)
         render = DiscRenderSettings()
@@ -2913,7 +2993,6 @@ final class StudioModel {
         render.lightElevationDeg = lamp.1
         (render.twinOrders, render.dvdGlare, render.showOverlay) = flags
         stereoEyePreview = .center
-        spinning = false
     }
 
     func commitLamp() {

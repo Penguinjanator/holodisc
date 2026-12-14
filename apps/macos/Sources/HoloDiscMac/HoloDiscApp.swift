@@ -36,7 +36,7 @@ public struct HoloDiscApp: App {
         // from Finder must not put a second window onto the same model.
         Window("HoloDisc", id: "studio") {
             ContentView(model: model)
-                .frame(minWidth: 1120, minHeight: 700)
+                .frame(minWidth: 960, minHeight: 620)
                 .onAppear { appearance.applyCurrentAppearance() }
         }
         .defaultSize(width: 1460, height: 900)
@@ -48,6 +48,7 @@ public struct HoloDiscApp: App {
                     Button("Install to Applications…") {
                         installer.showInstallSheet = true
                     }
+                    .disabled(model.isBurnActive || model.exportProgress != nil || installer.isInstalling)
                 }
             }
             CommandGroup(replacing: .undoRedo) {
@@ -143,7 +144,7 @@ public struct HoloDiscApp: App {
                     model.previewCalibrationDiagnostic(preset: .cmcmagBA5, shearTrimDeg: 0)
                 }
                 .disabled(model.showHome)
-                Button("Load 30s Calibration Spokes") { model.previewCalibrationSpokes() }
+                Button("Preview Spokes") { model.previewCalibrationSpokes() }
                     .disabled(model.showHome)
             }
             CommandGroup(after: .toolbar) {
@@ -258,21 +259,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if model.isBurnActive, model.burnedDrive?.isVirtual == false {
                 let burnAlert = NSAlert()
                 burnAlert.alertStyle = .critical
-                burnAlert.messageText = "A Blu-ray disc is currently burning."
-                burnAlert.informativeText = "Quitting HoloDisc before the burn finishes will abort the laser write and permanently ruin this disc."
+                burnAlert.messageText = "HoloDisc is burning a disc."
+                guard model.canCancelBurn else {
+                    burnAlert.informativeText = "The drive is finishing the disc. Wait for it to finish before quitting."
+                    burnAlert.runModal()
+                    return .terminateCancel
+                }
+                burnAlert.informativeText = "If you cancel now, the disc may be unusable. HoloDisc waits for the drive to finish before it quits."
                 burnAlert.addButton(withTitle: "Keep Burning")
                 burnAlert.addButton(withTitle: "Cancel Burn & Quit")
                 guard burnAlert.runModal() == .alertSecondButtonReturn else {
                     return .terminateCancel
                 }
-                _ = model.saveNowSync()
+                guard model.saveNowSync() else { return .terminateCancel }
                 model.cancelBurn()
                 Task { @MainActor in
-                    // Give the optical burner a brief window to flush cache cleanly before quitting.
-                    for _ in 0..<25 where model.isBurnActive {
-                        try? await Task.sleep(for: .milliseconds(120))
-                    }
-                    NSApp.reply(toApplicationShouldTerminate: true)
+                    // The drive can still be flushing or finalizing after a cancel.
+                    await model.waitForBurnToFinish()
+                    NSApp.reply(toApplicationShouldTerminate: !model.isBurnActive && model.saveNowSync())
                 }
                 return .terminateLater
             }
@@ -356,29 +360,8 @@ struct ContentView: View {
                     .modifier(HiddenWindowToolbarBackground())
                     .modifier(HiddenToolbarTitle())
             } else {
-                NavigationSplitView(columnVisibility: $model.columnVisibility) {
-                    SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 276)
-                } detail: {
-                    DiscCanvas(model: model)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .modifier(HiddenWindowToolbarBackground())
-                        .toolbar { toolbar }
-                        .modifier(HiddenToolbarTitle())
-                }
-                .navigationSplitViewStyle(.balanced)
-                .inspector(isPresented: $model.showInspector) {
-                    InspectorView(model: model)
-                        .inspectorColumnWidth(310)
-                        .modifier(HiddenWindowToolbarBackground())
-                        .toolbar {
-                            if #available(macOS 26.0, *) {
-                                ToolbarSpacer(.flexible, placement: .primaryAction)
-                            }
-                            ToolbarItem(placement: .primaryAction) {
-                                inspectorToggleButton
-                            }
-                        }
+                GeometryReader { available in
+                    studio(compact: available.size.width < 1264)
                 }
                 .background { StudioKeyMonitor(model: model) }
             }
@@ -413,6 +396,41 @@ struct ContentView: View {
             Button("OK") { model.errorMessage = nil }
         } message: {
             Text(model.errorMessage ?? "")
+        }
+    }
+
+    // At 1024 pt the split toolbar and native inspector together request a
+    // 1263 pt window. Share the detail toolbar on narrow screens so both
+    // panels stay on screen. Keep the same model, selection and shortcuts.
+    private func studio(compact: Bool) -> some View {
+        NavigationSplitView(columnVisibility: $model.columnVisibility) {
+            SidebarView(model: model)
+                .navigationSplitViewColumnWidth(min: 224, ideal: compact ? 224 : 248, max: compact ? 236 : 276)
+        } detail: {
+            HStack(spacing: 0) {
+                DiscCanvas(model: model)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                if compact && model.showInspector {
+                    Divider()
+                    InspectorView(model: model)
+                        .frame(width: 310)
+                }
+            }
+            .modifier(HiddenWindowToolbarBackground())
+            .toolbar { toolbar }
+            .modifier(HiddenToolbarTitle())
+        }
+        .navigationSplitViewStyle(.balanced)
+        .inspector(isPresented: compact ? .constant(false) : $model.showInspector) {
+            InspectorView(model: model)
+                .inspectorColumnWidth(310)
+                .modifier(HiddenWindowToolbarBackground())
+                .toolbar {
+                    if #available(macOS 26.0, *), !compact {
+                        ToolbarSpacer(.flexible, placement: .primaryAction)
+                    }
+                    ToolbarItem(placement: .primaryAction) { inspectorToggleButton }
+                }
         }
     }
 
@@ -565,6 +583,9 @@ private struct StudioModePicker: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(mode.label))
+                .accessibilityIdentifier("studio-mode-\(mode.rawValue)")
+                .accessibilityAddTraits(active ? .isSelected : [])
                 .onHover { on in
                     if on {
                         hovered = mode
@@ -575,6 +596,7 @@ private struct StudioModePicker: View {
             }
         }
         .padding(2)
+        .accessibilityElement(children: .contain)
 
         if reduceTransparency {
             buttons
@@ -738,9 +760,16 @@ private struct BurnCapsuleGlassModifier: ViewModifier {
 struct DriveStatusMenu: View {
     @Bindable var model: StudioModel
 
+    private var readyProbe: DiscProbe? {
+        guard !model.isEjecting, !model.isBurning, !model.isProbingDrive,
+              let probe = model.connectedProbe, probe.ready,
+              probe.detectedDiscFormat == model.project.discFormat else { return nil }
+        return probe
+    }
+
     private var dotColor: NSColor {
-        if model.driveProbe?.ready == true && !model.selectedDrive.isVirtual { return .systemGreen }
-        if model.connectedDrive != nil { return model.isProbingDrive ? .controlAccentColor : .systemOrange }
+        if readyProbe != nil { return .systemGreen }
+        if model.monitoringConnectedDrive { return model.isProbingDrive ? .controlAccentColor : .systemOrange }
         return .tertiaryLabelColor
     }
 
@@ -759,25 +788,26 @@ struct DriveStatusMenu: View {
     private var label: String {
         guard let drive = model.connectedDrive else { return "No Drive" }
         if model.isEjecting { return "Ejecting…" }
+        guard model.monitoringConnectedDrive else { return "Check Disc" }
         if model.isBurning { return "Burning…" }
         if model.isProbingDrive { return "Checking…" }
-        if model.driveProbe?.ready == true && !model.selectedDrive.isVirtual {
-            return model.driveProbe?.isDVDR == true ? "DVD-R Ready" : "BD-R Ready"
+        if let probe = readyProbe {
+            return probe.isBDRSRM ? "BD-R Ready" : "\(probe.profileName) Ready"
         }
-        return drive.bsdName == nil && model.driveProbe == nil ? "Drive Empty" : "Check Disc"
+        return drive.bsdName == nil && model.connectedProbe == nil ? "Drive Empty" : "Check Disc"
     }
 
     private var probeSummary: String {
+        if model.isEjecting { return "Ejecting…" }
+        guard model.monitoringConnectedDrive else { return "Choose this drive in Burn Disc to check the disc." }
+        if model.isBurning { return "Burning…" }
         if model.isProbingDrive { return "Checking disc…" }
-        if let probe = model.driveProbe {
-            if probe.ready { return "Blank \(probe.profileName) · ready to burn" }
-            var issues: [String] = [probe.profileName]
-            if !probe.isBlank { issues.append("not blank") }
-            if !probe.zeroSpareAreas { issues.append("spare areas") }
-            if probe.trackStartLBA != 0 { issues.append("track not at LBA 0") }
-            if !probe.nwaValid || probe.nextWritableAddress != 0 { issues.append("not writable from LBA 0") }
-            if !probe.isSingleLayerCapacity { issues.append("not 25 GB single-layer") }
-            return issues.joined(separator: " · ")
+        if let probe = model.connectedProbe {
+            if let reason = probe.notReadyReason { return "\(probe.profileName) · \(reason)" }
+            if probe.detectedDiscFormat != model.project.discFormat {
+                return "This project needs \(model.project.discFormat.shortLabel). The drive contains \(probe.profileName)."
+            }
+            return "Blank \(probe.profileName) · ready to burn"
         }
         return model.driveProbeError ?? "Not probed yet"
     }

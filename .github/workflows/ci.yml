@@ -18,13 +18,15 @@ jobs:
       - run: npm test
 
   macos-swift:
-    runs-on: macos-15
+    runs-on: macos-26
     defaults:
       run:
         working-directory: apps/macos
     steps:
       - uses: actions/checkout@v4
-      - run: swift test
+      - run: xcodebuild -version
+      # The full Swift suite can time out when optical tests run concurrently.
+      - run: swift test --no-parallel
       - name: Intel (x86_64) compile check
         run: swift build --arch x86_64 --build-tests
 

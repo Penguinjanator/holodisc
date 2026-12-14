@@ -48,7 +48,7 @@ holodisc/
 
 ### macOS Studio (`apps/macos/`)
 
-Requires macOS 14.0+ (Apple Silicon or Intel) and Xcode / Swift 6 toolchain. Release builds are Universal (`arm64` + `x86_64`); debug builds use the native architecture:
+HoloDisc runs on macOS 14.0+ on Apple silicon and Intel Macs. To build from source, use Xcode 26+ and Swift 6. Release builds are Universal (`arm64` + `x86_64`). Debug builds use the native architecture.
 
 ```bash
 cd apps/macos

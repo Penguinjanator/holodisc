@@ -447,16 +447,27 @@ struct DesignInspector: View {
             }
             if isCover {
                 let layerID = layer.wrappedValue.id
+                let document = model.previewDocument
                 CoverPanPad(
                     offsetX: layer.wrappedValue.coverOffsetXMm,
                     offsetY: layer.wrappedValue.coverOffsetYMm,
                     range: DiscLayer.coverOffsetRange,
                     snapEnabled: model.snapEnabled,
-                    onPanStart: { model.checkpoint() },
-                    onPan: { nx, ny in model.setCoverOffset(layerID: layerID, x: nx, y: ny, debounce: true) },
-                    onPanEnd: { model.commitCoverPan() },
-                    onReset: { model.resetCoverOffset(layerID: layerID) }
+                    onPanStart: {
+                        if model.previewDocument == document { model.checkpoint() }
+                    },
+                    onPan: { nx, ny in
+                        guard model.previewDocument == document else { return }
+                        model.setCoverOffset(layerID: layerID, x: nx, y: ny, debounce: true)
+                    },
+                    onPanEnd: {
+                        if model.previewDocument == document { model.commitCoverPan() }
+                    },
+                    onReset: {
+                        if model.previewDocument == document { model.resetCoverOffset(layerID: layerID) }
+                    }
                 )
+                .id(document)
                 InstrumentSlider(
                     label: "Offset X",
                     value: layer.coverOffsetXMm,
@@ -2325,5 +2336,11 @@ private struct CoverPanPad: View {
             .frame(height: 112)
         }
         .onHover { hovered = $0 }
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onPanEnd()
+            }
+        }
     }
 }

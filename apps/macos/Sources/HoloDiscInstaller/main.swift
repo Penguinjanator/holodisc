@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import HoloDiscInstallerSupport
 
 @MainActor
 final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -9,7 +10,8 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var progressBar: NSProgressIndicator!
     private var actionButton: NSButton!
     private var cancelled = false
-    private var finished = false
+    private var busy = true
+    private var replacing = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -24,8 +26,16 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         true
     }
 
-    func windowWillClose(_ notification: Notification) {
-        cancelled = true
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard busy else { return true }
+        handleAction()
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard busy else { return .terminateNow }
+        handleAction()
+        return .terminateCancel
     }
 
     private func buildWindow() {
@@ -59,11 +69,12 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         content.addSubview(titleLabel)
 
         statusLabel = NSTextField(labelWithString: "Preparing application bundle...")
-        statusLabel.frame = NSRect(x: 28, y: 84, width: 404, height: 22)
+        statusLabel.frame = NSRect(x: 28, y: 75, width: 404, height: 36)
+        statusLabel.maximumNumberOfLines = 2
         statusLabel.alignment = .center
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         statusLabel.textColor = NSColor(srgbRed: 0.65, green: 0.70, blue: 0.79, alpha: 1.0)
-        statusLabel.lineBreakMode = .byTruncatingMiddle
+        statusLabel.lineBreakMode = .byWordWrapping
         content.addSubview(statusLabel)
 
         progressBar = NSProgressIndicator(frame: NSRect(x: 44, y: 58, width: 372, height: 12))
@@ -81,8 +92,11 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func handleAction() {
+        guard busy else { NSApp.terminate(nil); return }
+        guard !replacing else { return }
+        // Let the copy unwind so it can discard its own staging directory.
         cancelled = true
-        NSApp.terminate(nil)
+        actionButton.isEnabled = false
     }
 
     private func updateUI(title: String? = nil, status: String, progress: Double, indeterminate: Bool = false) {
@@ -104,58 +118,44 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         }
 
-        let sourcePath = sourceApp.path
         let installerVolume = detectMountedDMGVolume()
 
-        Task.detached(priority: .userInitiated) {
+        Task {
             do {
-                await MainActor.run {
-                    self.updateUI(status: "Closing any running copy of HoloDisc...", progress: 20)
-                }
-                await self.terminateRunningHoloDisc()
-
-                if await MainActor.run(body: { self.cancelled }) { return }
-
-                await MainActor.run {
-                    self.updateUI(status: "Copying HoloDisc to Applications...", progress: 45, indeterminate: true)
-                }
-                let installedURL = try Self.installApp(from: sourcePath)
-
-                if await MainActor.run(body: { self.cancelled }) { return }
-
-                await MainActor.run {
-                    self.updateUI(title: "Opening HoloDisc", status: "Installed in \(installedURL.deletingLastPathComponent().path)", progress: 92)
-                }
+                try await waitForStudio()
+                let installedURL = try await installApp(from: sourceApp)
+                updateUI(title: "Opening HoloDisc", status: "Installed in \(installedURL.deletingLastPathComponent().path)", progress: 92)
 
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
                 config.createsNewApplicationInstance = false
                 try await NSWorkspace.shared.openApplication(at: installedURL, configuration: config)
 
-                await MainActor.run {
-                    self.finished = true
-                    self.updateUI(title: "HoloDisc Installed", status: "Ready in Applications.", progress: 100)
-                    self.actionButton.title = "Done"
-                }
+                busy = false
+                updateUI(title: "HoloDisc Installed", status: "Ready in Applications.", progress: 100)
+                actionButton.title = "Done"
+                actionButton.isEnabled = true
 
                 if let vol = installerVolume {
                     Self.scheduleVolumeDetach(vol)
                 }
 
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                await MainActor.run {
-                    NSApp.terminate(nil)
-                }
+                try? await Task.sleep(for: .milliseconds(900))
+                NSApp.terminate(nil)
             } catch {
-                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                await MainActor.run {
-                    self.showFailure(message)
+                busy = false
+                if cancelled || error is CancellationError {
+                    NSApp.terminate(nil)
+                } else {
+                    showFailure(error.localizedDescription)
                 }
             }
         }
     }
 
     private func showFailure(_ message: String) {
+        busy = false
+        actionButton.isEnabled = true
         updateUI(title: "Installation Failed", status: message, progress: 0)
         actionButton.title = "Close"
         let alert = NSAlert()
@@ -168,126 +168,70 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
-    private func terminateRunningHoloDisc() async {
-        let running = await MainActor.run {
-            NSRunningApplication.runningApplications(withBundleIdentifier: "org.holodisc.studio")
-        }
-        guard !running.isEmpty else { return }
-        await MainActor.run {
-            for app in running { app.terminate() }
-        }
-        for _ in 0..<25 {
-            let alive = await MainActor.run {
-                !NSRunningApplication.runningApplications(withBundleIdentifier: "org.holodisc.studio").isEmpty
+    private func waitForStudio() async throws {
+        try await InstallGate.waitForExit(
+            isOpen: { InstallGate.otherStudioIsOpen },
+            cancelled: { self.cancelled },
+            showWaiting: {
+                self.updateUI(title: "Waiting for HoloDisc to quit",
+                              status: "Wait for any burn to finish. Save your changes and quit HoloDisc.",
+                              progress: 20, indeterminate: true)
             }
-            if !alive { return }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-        await MainActor.run {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: "org.holodisc.studio") {
-                app.forceTerminate()
-            }
-        }
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        )
+        updateUI(title: "Installing HoloDisc", status: "Copying HoloDisc to Applications...",
+                 progress: 45, indeterminate: true)
     }
 
-    nonisolated private static func installApp(from sourcePath: String) throws -> URL {
+    private func beginReplacement() async throws {
+        try await waitForStudio()
+        replacing = true
+        actionButton.isEnabled = false
+    }
+
+    private func installApp(from source: URL) async throws -> URL {
         let fm = FileManager.default
-        let systemApps = URL(fileURLWithPath: "/Applications", isDirectory: true)
-        let targetApp = systemApps.appendingPathComponent("HoloDisc.app", isDirectory: true)
-
-        if fm.isWritableFile(atPath: systemApps.path) {
-            try atomicCopy(from: sourcePath, into: systemApps, finalName: "HoloDisc.app")
-            return targetApp
-        }
-
-        // Standard non-admin user: request native macOS administrator approval to install to /Applications.
-        if try installWithAdminPrivileges(from: sourcePath, targetPath: targetApp.path) {
-            return targetApp
-        }
-
-        // Fallback to ~/Applications if admin authorization was cancelled.
-        let userApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
-        try fm.createDirectory(at: userApps, withIntermediateDirectories: true)
-        try atomicCopy(from: sourcePath, into: userApps, finalName: "HoloDisc.app")
-        return userApps.appendingPathComponent("HoloDisc.app", isDirectory: true)
-    }
-
-    nonisolated private static func atomicCopy(from sourcePath: String, into appsDir: URL, finalName: String) throws {
-        let fm = FileManager.default
-        let staging = appsDir.appendingPathComponent(".HoloDisc.installing.\(ProcessInfo.processInfo.processIdentifier).app")
-        let finalURL = appsDir.appendingPathComponent(finalName)
-        let backup = appsDir.appendingPathComponent(".HoloDisc.backup.\(ProcessInfo.processInfo.processIdentifier).app")
-
-        try? fm.removeItem(at: staging)
-        try? fm.removeItem(at: backup)
-
-        try runProcess("/usr/bin/ditto", arguments: [sourcePath, staging.path])
-        _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", staging.path])
-
-        if fm.fileExists(atPath: finalURL.path) {
-            try fm.moveItem(at: finalURL, to: backup)
-        }
-        do {
-            try fm.moveItem(at: staging, to: finalURL)
-            try? fm.removeItem(at: backup)
-        } catch {
-            if fm.fileExists(atPath: backup.path) && !fm.fileExists(atPath: finalURL.path) {
-                try? fm.moveItem(at: backup, to: finalURL)
+        var directory = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        if !fm.isWritableFile(atPath: directory.path) {
+            let target = directory.appendingPathComponent("HoloDisc.app")
+            try await beginReplacement()
+            if try await Self.installWithAdminPrivileges(from: source, to: target) {
+                return target
             }
-            try? fm.removeItem(at: staging)
-            throw error
+            // If admin approval was declined, retain the per-user install option.
+            replacing = false
+            actionButton.isEnabled = true
+            try await waitForStudio()
+            directory = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         }
+        let target = directory.appendingPathComponent("HoloDisc.app")
+        try await BundleInstall.copy(from: source, to: target) { try await self.beginReplacement() }
+        return target
     }
 
-    nonisolated private static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    nonisolated private static func installWithAdminPrivileges(from sourcePath: String, targetPath: String) throws -> Bool {
-        let staging = "/Applications/.HoloDisc.installing.\(ProcessInfo.processInfo.processIdentifier).app"
-        let cmd = [
-            "/bin/rm -rf \(shellQuote(staging))",
-            "/usr/bin/ditto \(shellQuote(sourcePath)) \(shellQuote(staging))",
-            "/usr/bin/xattr -dr com.apple.quarantine \(shellQuote(staging)) 2>/dev/null || true",
-            "/bin/rm -rf \(shellQuote(targetPath))",
-            "/bin/mv \(shellQuote(staging)) \(shellQuote(targetPath))",
-        ].joined(separator: " && ")
-
-        let escaped = cmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges with prompt \"HoloDisc needs permission to install into Applications.\""
-
+    nonisolated private static func installWithAdminPrivileges(from source: URL, to target: URL) async throws -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
+        proc.arguments = ["-e", BundleInstall.administratorScript, BundleInstall.administratorCommand(source: source, destination: target)]
+        let output = Pipe()
+        proc.standardOutput = output
+        proc.standardError = output
         try proc.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        return proc.terminationStatus == 0
-    }
-
-    nonisolated private static func runProcess(_ path: String, arguments: [String]) throws {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = arguments
-        let stderrPipe = Pipe()
-        proc.standardError = stderrPipe
-        try proc.run()
-        proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw NSError(
-                domain: "org.holodisc.installer",
-                code: Int(proc.terminationStatus),
-                userInfo: [
-                    NSLocalizedDescriptionKey: errText.isEmpty
-                        ? "\(URL(fileURLWithPath: path).lastPathComponent) exited with status \(proc.terminationStatus)."
-                        : errText,
-                ]
-            )
+        let result = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if proc.terminationStatus == 0 {
+            if result == "installed" { return true }
+            if result == "declined" { return false }
         }
+        let message = switch result {
+        case "busy": "HoloDisc is still open. Wait for any burn to finish. Save your changes, quit HoloDisc and try again."
+        case "conflict": "A different copy of HoloDisc appeared in Applications during the update. We kept your previous copy."
+        case "": "HoloDisc couldn’t finish the update. Quit HoloDisc and try again."
+        default: result
+        }
+        throw NSError(domain: "org.holodisc.installer", code: Int(proc.terminationStatus),
+                      userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     private func detectMountedDMGVolume() -> String? {
@@ -310,7 +254,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     nonisolated private static func scheduleVolumeDetach(_ volumePath: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", "sleep 2 && /usr/bin/hdiutil detach -quiet \(shellQuote(volumePath)) >/dev/null 2>&1 || true"]
+        proc.arguments = ["-c", "sleep 2 && /usr/bin/hdiutil detach -quiet -- \"$1\"", "_", volumePath]
         try? proc.run()
     }
 }

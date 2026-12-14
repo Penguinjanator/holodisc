@@ -1,4 +1,4 @@
-import { formatBurnEta, formatDriveRates } from "../lib/burnRates";
+import { burnPhase, formatBurnEta, formatDriveRates } from "../lib/burnRates";
 import { useEffect, useState } from "react";
 import type { BurnProgress, OpticalDrive } from "../tauriBridge";
 import {
@@ -91,12 +91,8 @@ export function ActivityQueueDrawer({
 
   if (!hasBurnSession && jobs.length === 0) return null;
 
-  const isVirtual = burnDrive?.isVirtual ?? false;
-  const burnPct = burnCompleted
-    ? 100
-    : burnProgress && burnProgress.totalClusters > 0
-      ? Math.min(100, Math.round((burnProgress.clustersWritten / burnProgress.totalClusters) * 100))
-      : 0;
+  const isVirtual = burnProgress?.isVirtual ?? burnDrive?.isVirtual ?? false;
+  const { preparing, percent: burnPct } = burnPhase(burnProgress);
   const primaryJob = jobs.find((j) => j.status === "running") ?? jobs.find((j) => j.status === "queued") ?? jobs[0];
 
   const headerPct = hasBurnSession ? burnPct : (primaryJob?.progress ?? 0);
@@ -111,9 +107,9 @@ export function ActivityQueueDrawer({
   const burnTitle = (() => {
     const t = burnProjectTitle || "HOLODISC";
     if (burnCompleted) return isVirtual ? `Dry-Run Done · ${t}` : `Burn Done · ${t}`;
-    if (burnFailed) return `Burn Failed · ${t}`;
-    if (burnCancelled) return `Burn Cancelled · ${t}`;
-    if (burnBusyMessage) return `Preparing · ${t}`;
+    if (burnFailed) return `${isVirtual ? "Dry Run" : "Burn"} Failed · ${t}`;
+    if (burnCancelled) return `${isVirtual ? "Dry Run" : "Burn"} Cancelled · ${t}`;
+    if (burnBusyMessage || preparing) return `Preparing · ${t}`;
     return isVirtual ? `Dry-Run · ${t}` : `Burning · ${t}`;
   })();
 
@@ -126,6 +122,7 @@ export function ActivityQueueDrawer({
     if (hasBurnSession) {
       if (burnCompleted && burnProgress) return formatElapsedClock(burnProgress.elapsedSecs);
       if (burnBusyMessage) return burnBusyMessage;
+      if (preparing) return burnProgress?.message;
       if (burnFailed || burnCancelled) return burnProgress?.message ?? "Stopped";
       const parts = [`${burnPct}%`];
       if (eta) parts.push(eta);
@@ -253,11 +250,11 @@ export function ActivityQueueDrawer({
               </div>
 
               <div className="queue-meta-row">
-                <span>
+                {!preparing && <span>
                   r {radiusMm.toFixed(1)} / {coveredEndMm.toFixed(1)} mm
-                </span>
+                </span>}
                 <span>
-                  {burnProgress
+                  {preparing && burnProgress ? formatElapsedClock(burnProgress.elapsedSecs) : burnProgress
                     ? `${burnProgress.speedMbS.toFixed(1)} MiB/s · ${formatElapsedClock(burnProgress.elapsedSecs)}`
                     : "Starting…"}
                 </span>

@@ -738,16 +738,30 @@ public enum DiscSpan: Sendable, Hashable, Identifiable, CaseIterable {
         }
     }
 
-    /// Fixed cluster count (nil for auto-fit).
-    public var fixedClusters: Int? {
+    /// Blu-ray counts for callers that don't have a project.
+    public var fixedClusters: Int? { fixedClusters(for: .bdr25) }
+
+    /// Match the desktop encoder's physical spans. CDs use the calibrated
+    /// radii in cdDiscClusters when the project has a measured track pitch.
+    public func fixedClusters(for format: DiscFormat) -> Int? {
         switch self {
         case .lab: 64
         case .band: 1024
         case .track: 2048
         case .autoFit: nil
-        case .quickRing: 56_000        // ≈ 3.67 GB · r 24.0–31.4 mm
-        case .halfDisc: 190_928        // ≈ 12.5 GB · r 24.0–44.4 mm
-        case .full: BD.clustersPerLayer
+        case .quickRing:
+            switch format {
+            case .bdr25: 56_000
+            case .dvdr47: 9_000
+            case .cdr700: CD.nominalCalibration.clusters(toRadius: 32)
+            }
+        case .halfDisc:
+            switch format {
+            case .bdr25: 190_928
+            case .dvdr47: 34_000
+            case .cdr700: CD.nominalCalibration.clusters(toRadius: 45)
+            }
+        case .full: format.clustersPerLayer
         }
     }
 
@@ -771,17 +785,35 @@ public struct DiscRadialMap: Sendable, Hashable {
     public var hologramRadiusMm: ClosedRange<Double>
     /// True when Smart Outer-Ring Trim shortened a `.full` disc while keeping exact 1:1 physical coordinates.
     public var isTrimmed1to1: Bool = false
+    /// Also true for a CD calibration spoke and for an enabled trim that found no blank margin.
+    public var usesDirectPhysicalRadius: Bool = false
+
+    /// Physical bounds of the texture. A short burn fits the entire design inside the written band.
+    public func previewFieldRadii(_ field: HologramField) -> ClosedRange<Double> {
+        usesDirectPhysicalRadius ? field.rMinMm...max(field.rMinMm, field.rMaxMm) : coveredRadiusMm
+    }
+
+    /// Keep the project medium even before a probe, or after ejection.
+    public var discFormat: DiscFormat = .bdr25
 
     public var fits: Bool { totalClusters <= BD.clustersPerLayer && hologramClusters >= 0 }
 
     /// Physical radial width of the written band (mm).
     public var coveredWidthMm: Double { coveredRadiusMm.upperBound - coveredRadiusMm.lowerBound }
 
-    /// Rough wall-clock burn time at a constant `speed` (uses `probe`'s
-    /// reported top BD-R write speed when `speed == .max`).
+    /// Estimated writing time, excluding preparation and finalization.
     public func estimatedBurnSeconds(speed: BurnSpeed, probe: DiscProbe? = nil) -> Double {
-        let kbs = speed.resolvedKilobytesPerSecond(probe: probe)
-        return Double(totalClusters) * Double(BD.payloadBytesPerCluster) / (Double(kbs) * 1000.0)
+        let oneX = discFormat.oneXKilobytesPerSecond
+        let multiplier: Double
+        if speed == .max, probe?.detectedDiscFormat == discFormat,
+           let maximum = probe?.maxWriteSpeedKBs, maximum > 0 {
+            multiplier = Double(maximum) / oneX
+        } else {
+            multiplier = speed == .max && discFormat == .dvdr47 ? 8 : Double(speed.rawValue)
+        }
+        // CD reports 2352 raw bytes per sector but the ISO holds only 2048.
+        let bytesPerSecond = discFormat == .cdr700 ? 75 * Double(BD.bytesPerSector) : oneX * 1000
+        return Double(totalClusters) * Double(BD.payloadBytesPerCluster) / (bytesPerSecond * multiplier)
     }
 }
 
@@ -949,7 +981,7 @@ public struct DiscProject: Sendable, Hashable {
         if discFormat == .cdr700 {
             return cdDiscClusters(calibration: CD.nominalCalibration)
         }
-        if let fixed = discSpan.fixedClusters {
+        if let fixed = discSpan.fixedClusters(for: discFormat) {
             return min(discFormat.clustersPerLayer, max(fixed, minimumClusters))
         }
         return autoFitClusters
@@ -960,7 +992,7 @@ public struct DiscProject: Sendable, Hashable {
         case .quickRing: calibration.clusters(toRadius: 32)
         case .halfDisc: calibration.clusters(toRadius: 45)
         case .full: CD.clustersPerLayer
-        default: discSpan.fixedClusters ?? CD.clustersPerLayer
+        default: discSpan.fixedClusters(for: .cdr700) ?? CD.clustersPerLayer
         }
         return min(CD.clustersPerLayer, max(minimumClusters, count))
     }
@@ -1386,10 +1418,13 @@ public struct DiscProject: Sendable, Hashable {
         return project
     }
 
-    /// Fast `Quick 7 mm` (r 24 → 31.4 mm, ~30 s burn) spiral-straightness
-    /// calibration disc: 12 crisp radial clock spokes (30° apart), inner/outer
-    /// bounding rings, and ±15° outer reference hash ticks so any BD-R spindle
-    /// can be calibrated to < 1° straightness in one quick test ring.
+    /// A separate test image. Only the displayed medium and spiral adjustment carry over.
+    public func calibrationProject() -> DiscProject {
+        Self.calibrationSpokes(preset: mediaPreset, shearTrimDeg: spiralShearTrimDeg)
+    }
+
+    /// A Quick ring with twelve clock spokes, two bounding rings and reference
+    /// ticks. CD uses its own 35–45 mm pattern. Write time depends on the drive.
     public static func calibrationSpokes(preset: BluRayMediaPreset = .verbatimHTL,
                                          shearTrimDeg: Double = 0) -> DiscProject {
         if preset == .cdR700 { return cdRWCalibrationSpoke(shearTrimDeg: shearTrimDeg) }
@@ -1487,6 +1522,9 @@ public struct DiscProject: Sendable, Hashable {
         let maxClusters = discFormat.clustersPerLayer
         let total = discClusters(activeOuterRadiusMm: activeOuterRadiusMm, cdCalibration: cdCalibration)
         let isTrimmed = trimUnusedOuterMargin && discSpan == .full && activeOuterRadiusMm != nil && total < maxClusters
+        let calibrationSpoke = discFormat == .cdr700 && layers.contains {
+            $0.isVisible && $0.name == Self.cdRWCalibrationSpokeTitle
+        }
         let meta = min(total, max(0, overrideMeta ?? HybridISOLayout.estimatedMetadataClusters(self)))
         let media = mediaClusters
         let metaRange = 0..<meta
@@ -1517,7 +1555,9 @@ public struct DiscProject: Sendable, Hashable {
             metadataRadiusMm: inner...r(meta),
             mediaRadiusMm: mediaRange.isEmpty ? nil : r(mediaRange.lowerBound)...r(mediaRange.upperBound),
             hologramRadiusMm: r(holoRange.lowerBound)...max(r(holoRange.lowerBound), r(holoRange.upperBound)),
-            isTrimmed1to1: isTrimmed
+            isTrimmed1to1: isTrimmed,
+            usesDirectPhysicalRadius: (trimUnusedOuterMargin && discSpan == .full) || calibrationSpoke,
+            discFormat: discFormat
         )
     }
 

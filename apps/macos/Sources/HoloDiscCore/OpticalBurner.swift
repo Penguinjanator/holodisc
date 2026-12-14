@@ -10,7 +10,7 @@ public enum DriveKind: String, Sendable, Codable {
 }
 
 public struct OpticalDrive: Sendable, Hashable, Identifiable {
-    /// IORegistry entry ID of the authoring service; 0 for the virtual burner.
+    /// IORegistry entry ID for hardware. Virtual drive IDs are local to the app.
     public var id: UInt64
     public var vendor: String
     public var product: String
@@ -21,21 +21,64 @@ public struct OpticalDrive: Sendable, Hashable, Identifiable {
     public var isVirtual: Bool
 
     public var displayName: String {
-        isVirtual ? (kind == .cd ? "Virtual CD-RW Burner" : "Virtual Dry-Run Burner") : [vendor, product].filter { !$0.isEmpty }.joined(separator: " ")
+        guard isVirtual else { return [vendor, product].filter { !$0.isEmpty }.joined(separator: " ") }
+        switch kind {
+        case .cd: return "Virtual CD-RW Burner"
+        case .dvd: return "Virtual DVD-R Burner"
+        case .bd: return "Virtual Dry-Run Burner"
+        }
     }
 
     public var detail: String {
-        if isVirtual { return kind == .cd ? "Simulated CD-RW · no hardware" : "Simulated BD-R SRM · no hardware" }
+        if isVirtual {
+            switch kind {
+            case .cd: return "Simulated CD-RW · no hardware"
+            case .dvd: return "Simulated DVD-R · no hardware"
+            case .bd: return "Simulated BD-R SRM · no hardware"
+            }
+        }
         var parts = [kind.rawValue, interconnect, revision].filter { !$0.isEmpty }
         parts.append(bsdName.map { "/dev/\($0)" } ?? "tray empty")
         return parts.joined(separator: " · ")
     }
+
+    public static let virtualDVDDryRun = OpticalDrive(id: 2, vendor: "HoloDisc", product: "DVD-R",
+                                                      revision: "1.0", bsdName: nil, interconnect: "Simulated", kind: .dvd, isVirtual: true)
 
     public static let virtualCDDryRun = OpticalDrive(id: 1, vendor: "HoloDisc", product: "CD-RW",
                                                      revision: "1.0", bsdName: nil, interconnect: "Simulated", kind: .cd, isVirtual: true)
 
     public static let virtualDryRun = OpticalDrive(id: 0, vendor: "HoloDisc", product: "Virtual BD-R", revision: "1.0",
                                                    bsdName: nil, interconnect: "Simulated", kind: .bd, isVirtual: true)
+
+    public static func virtualDrive(for format: DiscFormat) -> OpticalDrive {
+        switch format {
+        case .bdr25: .virtualDryRun
+        case .dvdr47: .virtualDVDDryRun
+        case .cdr700: .virtualCDDryRun
+        }
+    }
+
+    /// Headless callers have no picker. Only infer the target when there is
+    /// exactly one physical writer. Never fall back from an explicit ID.
+    static func physicalWriter(in drives: [OpticalDrive], requestedID: String? = nil) -> OpticalDrive? {
+        let matches = drives.filter { drive in
+            !drive.isVirtual && (requestedID == nil || requestedID == String(drive.id))
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    /// Only the initial scan may select hardware automatically. A hot-plug
+    /// must never replace a dry run or redirect a write to another drive.
+    public static func selection(in drives: [OpticalDrive], previous: OpticalDrive?, format: DiscFormat) -> OpticalDrive {
+        let simulation = virtualDrive(for: format)
+        guard let previous else { return drives.first { !$0.isVirtual } ?? simulation }
+        guard !previous.isVirtual else { return simulation }
+        return drives.first {
+            !$0.isVirtual && $0.id == previous.id && $0.vendor == previous.vendor
+                && $0.product == previous.product && $0.revision == previous.revision
+        } ?? simulation
+    }
 }
 
 public enum BurnSpeed: Int, Sendable, CaseIterable, Identifiable {
@@ -183,7 +226,7 @@ final class IOKitTransport: MMCTransport {
     }
 }
 
-/// Simulated blank BD-R SRM drive for previews and tests.
+/// Simulated blank optical drive for previews and tests.
 public final class VirtualBurnerTransport: MMCTransport {
     /// Write CDBs kept in `log`; a full-disc dry run issues ~380 000 of them.
     public static let loggedWriteLimit = 1024
@@ -259,7 +302,9 @@ public final class VirtualBurnerTransport: MMCTransport {
             var b = [UInt8](repeating: 0x20, count: 36)
             b[0] = 0x05; b[1] = 0x80; b[2] = 0x05; b[3] = 0x32; b[4] = 31
             for (i, c) in "HOLODISC".utf8.enumerated() { b[8 + i] = c }
-            for (i, c) in "Virtual BD-R".utf8.enumerated() { b[16 + i] = c }
+            let product = MMCCDB.isCDProfile(profile) ? "Virtual CD-RW"
+                : (profile == 0x0011 || profile == 0x001B ? "Virtual DVD-R" : "Virtual BD-R")
+            for (i, c) in product.utf8.enumerated() { b[16 + i] = c }
             for (i, c) in "1.0 ".utf8.enumerated() { b[32 + i] = c }
             return fill(b)
         case .getConfiguration:
@@ -401,6 +446,22 @@ public final class VirtualBurnerTransport: MMCTransport {
 // MARK: - Probe & progress
 
 public struct DiscProbe: Sendable, Hashable {
+    /// Stable facts which can be compared after a long render. Speed
+    /// descriptors can change between probes. They do not identify a disc.
+    public struct Selection: Sendable, Hashable, Codable {
+        let vendor: String
+        let product: String
+        let revision: String
+        let profile: UInt16
+        let mediaID: String?
+        let freeBlocks: UInt32
+    }
+
+    public var selection: Selection {
+        Selection(vendor: vendor, product: product, revision: revision, profile: profile,
+                  mediaID: mediaID, freeBlocks: freeBlocks)
+    }
+
     public var revision: String = ""
     public var writeSpeedsKBs: [UInt32] = []
 
@@ -763,38 +824,45 @@ public actor OpticalBurner {
                 revision: string(&info.revision), bsdName: bsd.isEmpty ? nil : bsd, interconnect: string(&info.interconnect),
                 kind: info.kind == 2 ? .bd : (info.kind == 1 ? .dvd : .cd), isVirtual: false))
         }
-        if includeVirtual { drives += [.virtualCDDryRun, .virtualDryRun] }
+        if includeVirtual { drives += [.virtualCDDryRun, .virtualDVDDryRun, .virtualDryRun] }
         return drives
     }
 
     static func makeTransport(_ drive: OpticalDrive, simulatedMBs: Double?) throws -> MMCTransport {
         if drive.isVirtual {
-            return VirtualBurnerTransport(simulatedMBs: simulatedMBs,
-                                          maxWriteSpeedKBs: drive.kind == .cd ? 4_234 : 53_940,
-                                          profile: drive.kind == .cd ? MMCCDB.cdRWProfile : 0x0041)
+            switch drive.kind {
+            case .cd:
+                return VirtualBurnerTransport(simulatedMBs: simulatedMBs, maxWriteSpeedKBs: 4_234, profile: MMCCDB.cdRWProfile)
+            case .dvd:
+                return VirtualBurnerTransport(supportsWrite12Streaming: false, simulatedMBs: simulatedMBs,
+                                              maxWriteSpeedKBs: 11_080, profile: 0x0011)
+            case .bd:
+                return VirtualBurnerTransport(simulatedMBs: simulatedMBs)
+            }
         }
         return try IOKitTransport(entryID: drive.id)
     }
 
     /// Thread-safe cancellation flag bridged from Swift Task cancellation into
     /// blocking `ioQueue` work (since GCD threads do not carry Task context).
-    private final class CancelFlag: Sendable {
+    public final class Cancellation: Sendable {
         private let state = OSAllocatedUnfairLock(initialState: false)
-        var isCancelled: Bool { state.withLock { $0 } }
-        func cancel() { state.withLock { $0 = true } }
+        public init() {}
+        public var isCancelled: Bool { state.withLock { $0 } }
+        public func cancel() { state.withLock { $0 = true } }
     }
 
     /// Queue `work` behind every drive operation issued so far, running the
     /// blocking SCSI / IOKit / sleep work on `ioQueue` rather than Swift's
     /// cooperative thread pool. A cancelled link still waits its turn so
     /// exclusive drive access holds.
-    private func enqueue<T: Sendable>(_ work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) throws -> T) -> Task<T, Error> {
+    private func enqueue<T: Sendable>(flag: Cancellation = .init(),
+                                     _ work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) throws -> T) -> Task<T, Error> {
         let previous = tail
         let queue = ioQueue
         let task = Task<T, Error>(priority: .userInitiated) {
             await previous?.value
             try Task.checkCancellation()
-            let flag = CancelFlag()
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     queue.async {
@@ -857,11 +925,11 @@ public actor OpticalBurner {
     /// source is validated before the drive is opened. A burn requested
     /// while another is running waits for it; it never interrupts it.
     public func burn(_ source: BurnSource, drive: OpticalDrive, speed: BurnSpeed = .x2,
-                     simulatedMBs: Double? = nil) -> AsyncStream<BurnProgress> {
+                     simulatedMBs: Double? = nil, cancellation: Cancellation = .init()) -> AsyncStream<BurnProgress> {
         cancelProbes()
         let (stream, continuation) = AsyncStream<BurnProgress>.makeStream(bufferingPolicy: .bufferingNewest(64))
         let id = UUID()
-        let ioTask: Task<(log: [[UInt8]], bytes: Int64)?, Error> = enqueue { isCancelled in
+        let ioTask: Task<(log: [[UInt8]], bytes: Int64)?, Error> = enqueue(flag: cancellation) { isCancelled in
             var last: BurnProgress?
             var dryRun: (log: [[UInt8]], bytes: Int64)?
             do {
@@ -1266,9 +1334,6 @@ struct BurnSession {
         do {
             try burn(source: source, speed: speed, progress: &progress, emit: emit)
         } catch {
-            if progress.clustersWritten > 0 {
-                progress.radiusMm = BD.geometry.radiusAfterClusters(progress.clustersWritten)
-            }
             progress.stage = (error as? BurnError) == .cancelled ? .cancelled : .failed(error.localizedDescription)
             progress.estimatedRemainingSeconds = nil
             emit(progress)
@@ -1285,6 +1350,16 @@ struct BurnSession {
         emit(progress)
 
         let probe = try probe(cancellable: true)
+        func radius(_ count: Int) -> Double {
+            switch probe.detectedDiscFormat {
+            case .cdr700: CD.radius(afterClusters: count)
+            case .dvdr47: DVD.geometry.radiusAfterClusters(count)
+            default: BD.geometry.radiusAfterClusters(count)
+            }
+        }
+        progress.radiusMm = radius(0)
+        // Include partial fallback batches even if no live event was due.
+        defer { progress.radiusMm = radius(progress.clustersWritten) }
         // The user can exchange media while the burn master is being prepared.
         let expected: DriveCalibrationKey?
         switch source {
@@ -1298,10 +1373,13 @@ struct BurnSession {
         }
         guard probe.isSupportedWritableProfile else { throw BurnError.wrongProfile(probe.profileName) }
         guard probe.isBlank else { throw BurnError.notBlank }
-        if case .writer(let writer) = source,
-           writer.plan.discFormat != probe.detectedDiscFormat,
-           writer.plan.discFormat == .cdr700 || probe.isCD {
-            throw BurnError.wrongProfile(probe.profileName)
+        if case .writer(let writer) = source {
+            guard writer.plan.discFormat == probe.detectedDiscFormat else {
+                throw BurnError.notReady("This project needs \(writer.plan.discFormat.shortLabel). The drive contains \(probe.profileName).")
+            }
+            if let approved = writer.selectedDisc, approved != probe.selection {
+                throw BurnError.notReady("The drive or disc changed. Check both before burning.")
+            }
         }
         guard probe.isDVDR || probe.isCD || probe.zeroSpareAreas else { throw BurnError.spareAreasFormatted }
         guard probe.trackStartLBA == 0 else { throw BurnError.trackNotAtZero(probe.trackStartLBA) }
@@ -1333,6 +1411,7 @@ struct BurnSession {
         // not implement them. Any other failure stops here, disc untouched.
         progress.stage = .settingSpeed
         emit(progress)
+        if isCancelled() { throw BurnError.cancelled }
         let targetKBs = speed.resolvedKilobytesPerSecond(probe: probe)
         let fast = probe.isBDRSRM && (speed == .x4 || speed == .x6)
         if fast && !probe.offersFixedSpeed(speed) {
@@ -1357,6 +1436,7 @@ struct BurnSession {
 
         progress.stage = .calibrating
         emit(progress)
+        if isCancelled() { throw BurnError.cancelled }
         try runOnceAndPollReady("SEND OPC INFORMATION", MMCCDB.sendOpcInformation(), timeout: 120_000,
                                 pollDeadlineSeconds: 120, skipIf: { $0.isUnsupportedCommand })
 
@@ -1374,6 +1454,7 @@ struct BurnSession {
         let sampleLBAs: [UInt32] = fast || expected != nil ? [0, UInt32(sectors / 2), UInt32(sectors - 1)] : []
         var samples: [UInt32: [UInt8]] = [:]
 
+        if isCancelled() { throw BurnError.cancelled }
         progress.stage = .writing
         // WRITE(12) streaming only on drives that advertise feature 0107h.
         var useWrite10 = probe.isCD || !probe.supportsStreamingWrite
@@ -1384,15 +1465,17 @@ struct BurnSession {
         var eta = BurnETATracker(startTime: started)
         var lastEmit = -TimeInterval.infinity
         var lba: UInt32 = 0
-        try forEachClusterBatch(source, limit: total, maxBatchClusters: { batchSize }) { raw, batchCount in
-            if isCancelled() {
-                // Let the drive land what it already took; the disc stays open.
-                if progress.clustersWritten > 0 {
-                    _ = try? runOnceAndPollReady("SYNCHRONIZE CACHE", MMCCDB.synchronizeCache(), timeout: Self.longTimeout,
-                                                 pollDeadlineSeconds: 120)
-                }
-                throw BurnError.cancelled
+        // A cancellation can land during encoding, a busy retry or a
+        // single-cluster fallback. Flush accepted data once in all cases.
+        // A fully written disc proceeds through normal finalization.
+        defer {
+            if isCancelled(), progress.clustersWritten > 0, progress.clustersWritten < total {
+                _ = try? runOnceAndPollReady("SYNCHRONIZE CACHE", MMCCDB.synchronizeCache(),
+                                            timeout: Self.longTimeout, pollDeadlineSeconds: 120)
             }
+        }
+        try forEachClusterBatch(source, limit: total, maxBatchClusters: { batchSize }) { raw, batchCount in
+            if isCancelled() { throw BurnError.cancelled }
             let expectedBytes = batchCount * BD.payloadBytesPerCluster
             guard raw.count == expectedBytes else {
                 throw BurnError.command("WRITE", "source produced a \(raw.count)-byte batch (expected \(expectedBytes))")
@@ -1414,11 +1497,7 @@ struct BurnSession {
                 progress.elapsedSeconds = live.elapsedSeconds
                 progress.recentThroughputMBs = live.recentThroughputMBs
                 progress.estimatedRemainingSeconds = live.estimatedRemainingSeconds
-                switch probe.detectedDiscFormat {
-                case .cdr700: progress.radiusMm = CD.radius(afterClusters: progress.clustersWritten)
-                case .dvdr47: progress.radiusMm = DVD.geometry.radiusAfterClusters(progress.clustersWritten)
-                default: progress.radiusMm = BD.geometry.radiusAfterClusters(progress.clustersWritten)
-                }
+                progress.radiusMm = radius(progress.clustersWritten)
                 emit(progress)
             }
         }
@@ -1495,7 +1574,7 @@ struct BurnSession {
         let cdb = useWrite10 ? MMCCDB.write10(lba: lba, blocks: UInt16(blocks))
                              : MMCCDB.write12(lba: lba, blocks: blocks)
         let r = try attempt(cdb, direction: .write, buffer: raw, timeout: Self.writeTimeout, retries: 400,
-                            retryUnitAttention: false)
+                            retryUnitAttention: false, cancellable: true)
         if r.ok && r.transferred == expectedBytes {
             lba += blocks
             progress.clustersWritten += batchCount
@@ -1518,13 +1597,6 @@ struct BurnSession {
         }
         writeBatchClusters = 1
         for i in 0..<batchCount {
-            if i > 0, isCancelled() {
-                if progress.clustersWritten > 0 {
-                    _ = try? runOnceAndPollReady("SYNCHRONIZE CACHE", MMCCDB.synchronizeCache(),
-                                                 timeout: Self.longTimeout, pollDeadlineSeconds: 120)
-                }
-                throw BurnError.cancelled
-            }
             let slice = UnsafeMutableRawBufferPointer(
                 start: raw.baseAddress!.advanced(by: i * BD.payloadBytesPerCluster),
                 count: BD.payloadBytesPerCluster
@@ -1545,7 +1617,7 @@ struct BurnSession {
         }
         if !useWrite10 {
             let r = try attempt(MMCCDB.write12(lba: lba, blocks: UInt32(BD.sectorsPerCluster)), direction: .write,
-                                buffer: raw, timeout: Self.writeTimeout, retries: 400, retryUnitAttention: false)
+                                buffer: raw, timeout: Self.writeTimeout, retries: 400, retryUnitAttention: false, cancellable: true)
             if r.ok { return try requireFullTransfer("WRITE(12)", r) }
             // Fall back to WRITE(10) only for the very first cluster, only
             // when the drive rejects the command itself, and only if a fresh
@@ -1560,7 +1632,7 @@ struct BurnSession {
             useWrite10 = true
         }
         let r = try attempt(MMCCDB.write10(lba: lba, blocks: UInt16(BD.sectorsPerCluster)), direction: .write,
-                            buffer: raw, timeout: Self.writeTimeout, retries: 400, retryUnitAttention: false)
+                            buffer: raw, timeout: Self.writeTimeout, retries: 400, retryUnitAttention: false, cancellable: true)
         guard r.ok else { throw BurnError.command("WRITE(10)", Self.describe(r)) }
         try requireFullTransfer("WRITE(10)", r)
     }

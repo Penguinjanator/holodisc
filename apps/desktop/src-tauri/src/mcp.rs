@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -124,14 +124,14 @@ fn clusters_for_project(project: &HoloDiscProject) -> u64 {
     };
     let count = match project.disc_span.as_str() {
         "lab" => 64,
-        "band" if format == "cdr700" => 1_024,
-        "track" if format == "cdr700" => 2_048,
-        "band" => 4_096,
-        "track" => 16_384,
+        "band" => 1_024,
+        "track" => 2_048,
         "ring" | "quickRing" if format == "cdr700" => crate::cd_channel::clusters_to_radius(32.0),
         "halfDisc" if format == "cdr700" => crate::cd_channel::clusters_to_radius(45.0),
-        "ring" | "quickRing" => (full / 4).max(256),
-        "halfDisc" => (full / 2).max(512),
+        "ring" | "quickRing" if format == "dvdr" => 9_000,
+        "halfDisc" if format == "dvdr" => 34_000,
+        "ring" | "quickRing" => 56_000,
+        "halfDisc" => 190_928,
         _ => full,
     };
     count.min(full)
@@ -158,32 +158,77 @@ fn field_dimensions(project: &HoloDiscProject, fallback: (usize, usize)) -> (usi
     }
 }
 
-fn project_stream_spec(
-    project: &HoloDiscProject,
-    total_clusters: u64,
-    fallback_grid: (usize, usize),
-) -> crate::iso_encoder::HologramStreamSpec {
-    let (radial_bins, angular_bins) = field_dimensions(project, fallback_grid);
-    let mut spec = minimal_stream_spec(
-        stream_format(project),
-        total_clusters,
-        Some(project.title.clone()),
-        Some(project.media_preset.clone()),
-        Some(project.spiral_shear_trim_deg),
-        compose_field_u8(project, radial_bins, angular_bins),
-        radial_bins,
-        angular_bins,
-    );
-    spec.uses_direct_physical_radius = has_cd_calibration_spokes(project);
-    spec
+const PREVIEW_NOTICE: &str = "The command-line preview shows approximate placement only. Open the project in HoloDisc Studio to see the actual artwork.";
+const ARTWORK_REQUIRES_STUDIO: &str = "Use HoloDisc Studio to export or burn this project. The desktop MCP preview doesn't render the original artwork.";
+const VIRTUAL_NOTICE: &str = "The virtual test checks the drive workflow with a small sample. It can't check the artwork.";
+
+/// The only project with an exact encoder here is the CD calibration target.
+/// Check the original JSON, including fields the portable reader would ignore,
+/// and the actual mesh bytes. A layer name alone never authorizes output.
+fn calibration_output(path: &Path) -> Result<(HoloDiscProject, HologramIsoReader), String> {
+    let (json_path, raw) = crate::project::read_project_json(path)?;
+    let project: HoloDiscProject = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid HoloDisc project JSON: {e}"))?;
+    let [layer] = project.layers.as_slice() else {
+        return Err(ARTWORK_REQUIRES_STUDIO.into());
+    };
+    if !has_cd_calibration_spokes(&project)
+        || !(-60.0..=60.0).contains(&project.spiral_shear_trim_deg)
+    {
+        return Err(ARTWORK_REQUIRES_STUDIO.into());
+    }
+    let mut expected = make_template_project(&project.title, "cdrw_calibration_spoke");
+    expected.spiral_shear_trim_deg = project.spiral_shear_trim_deg;
+    let spoke = &mut expected.layers[0];
+    spoke.id.clone_from(&layer.id);
+    if let Some(asset) = &layer.mesh {
+        if !crate::project::is_safe_asset_ref(asset) || layer.obj_text.is_some() {
+            return Err(ARTWORK_REQUIRES_STUDIO.into());
+        }
+        let canonical = crate::project::encode_obj_to_hdm1(
+            &spoke.obj_text.take().expect("calibration template contains OBJ geometry"),
+        )?;
+        let parent = json_path.parent().ok_or(ARTWORK_REQUIRES_STUDIO)?;
+        if crate::project::read_asset(parent, asset, canonical.len() as u64).ok().as_ref() != Some(&canonical)
+        {
+            return Err(ARTWORK_REQUIRES_STUDIO.into());
+        }
+        // Old calibration bundles predate the optional explicit coordinate marker.
+        if let Some(space) = &layer.mesh_space {
+            if space != "project" { return Err(ARTWORK_REQUIRES_STUDIO.into()); }
+            spoke.mesh_space = Some(space.clone());
+        }
+        spoke.mesh = Some(asset.clone());
+    }
+    if serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?
+        != serde_json::to_value(expected).map_err(|e| e.to_string())?
+    {
+        return Err(ARTWORK_REQUIRES_STUDIO.into());
+    }
+    let reader = HologramIsoReader::cd_calibration_spokes(
+        clusters_for_project(&project), project.title.clone(), project.spiral_shear_trim_deg,
+    )?;
+    Ok((project, reader))
+}
+
+fn select_writer(
+    drives: Vec<crate::transport::OpticalDrive>,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let mut matching = drives.into_iter()
+        .filter(|d| !d.is_virtual && requested.is_none_or(|id| id == d.id));
+    let selected = matching.next().ok_or("No matching physical drive. Check list_drives.")?;
+    if matching.next().is_some() {
+        return Err("Choose a drive_id from list_drives before burning.".into());
+    }
+    Ok(selected.id)
 }
 
 fn compose_field_u8(project: &HoloDiscProject, radial_bins: usize, angular_bins: usize) -> Vec<u8> {
     let mut field = vec![0u8; radial_bins * angular_bins];
     let r_min = 24.0_f64;
     let r_max = 58.0_f64;
-    // The MCP proxy samples angular footprints. Expand the group once per layer,
-    // before sampling, so preview and streamed output use the same centers.
+    // Placement guide only. This approximation must never reach an ISO or a drive.
     let visible_layers: Vec<_> = project.layers.iter().filter(|l| l.is_visible).map(|layer| {
         let angle = layer.angle_deg.unwrap_or(90.0);
         let repeat = layer.repeat_count.unwrap_or(1).clamp(1, 12);
@@ -374,8 +419,10 @@ fn make_template_project(title: &str, template: &str) -> HoloDiscProject {
         model_id: model_id.map(str::to_string),
         obj_text: None,
         mesh: None,
+        mesh_space: None,
         text: None,
         image_data_url: None,
+        image: Default::default(),
     };
 
     match template.to_ascii_lowercase().as_str() {
@@ -569,7 +616,7 @@ impl McpServer {
                             "title": "HoloDisc Studio",
                             "version": MCP_SERVER_VERSION
                         },
-                        "instructions": "Headless HoloDisc BD-R/DVD-R 3D hologram studio. Inspect or edit .holodisc projects, render multi-angle optical previews, export hybrid ISO images, and run dry-run or physical optical burns."
+                        "instructions": "Inspect and edit .holodisc projects, check approximate placement and test a virtual drive. Only the original CD calibration template supports ISO export and physical burning here. Use HoloDisc Studio to review and burn artwork."
                     }),
                 )
             }
@@ -596,7 +643,7 @@ impl McpServer {
                         {
                             "uri": PREVIEW_RESOURCE_URI,
                             "name": "HoloDisc Optical Preview",
-                            "description": "Optical multi-angle diffraction and stereo depth preview metadata.",
+                            "description": "Approximate layer placement. Review artwork in HoloDisc Studio.",
                             "mimeType": "text/html"
                         },
                         {
@@ -632,7 +679,7 @@ impl McpServer {
                     "prompts": [
                         {
                             "name": "design_hologram_disc",
-                            "description": "Design a new 3D hologram disc from a brief, render its optical preview, and verify clearances.",
+                            "description": "Create a HoloDisc project from a brief. Check approximate placement and review the artwork in Studio.",
                             "arguments": [
                                 { "name": "brief", "description": "What the hologram disc should depict", "required": true },
                                 { "name": "title", "description": "Project title", "required": false }
@@ -640,7 +687,7 @@ impl McpServer {
                         },
                         {
                             "name": "pre_burn_audit",
-                            "description": "Inspect a saved .holodisc project, render its preview, and verify disc readiness before burning.",
+                            "description": "Inspect a saved .holodisc project and test the virtual drive. Review the artwork in Studio.",
                             "arguments": [
                                 { "name": "project_path", "description": "Path or name of the .holodisc project", "required": true }
                             ]
@@ -712,8 +759,8 @@ impl McpServer {
             }),
             json!({
                 "name": "render_preview",
-                "title": "Render Optical Diffraction Preview",
-                "description": "Compose the hologram field for a .holodisc project and render optical diffraction and stereo depth anaglyph previews with clearance diagnostics.",
+                "title": "Preview Approximate Layer Placement",
+                "description": PREVIEW_NOTICE,
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -800,8 +847,8 @@ impl McpServer {
                 }),
                 json!({
                     "name": "export_iso",
-                    "title": "Export Hybrid Optical ISO",
-                    "description": "Stream a hybrid ISO-9660 + Joliet image to disk. CD-R/RW uses 2D Reflective Etching.",
+                    "title": "Export CD Calibration ISO",
+                    "description": "Export the unmodified cdrw_calibration_spoke template. Use HoloDisc Studio for artwork.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -822,12 +869,13 @@ impl McpServer {
                 json!({
                     "name": "burn_disc",
                     "title": "Burn or Dry-Run Optical Disc",
-                    "description": "Run a virtual dry-run (default dry_run: true) or burn a physical blank disc. Physical burns require --allow-physical-burn PLUS dry_run: false and confirm_physical_burn: true.",
+                    "description": "Test the virtual drive with a small sample by default. Only the unmodified cdrw_calibration_spoke template supports physical output. This requires --allow-physical-burn, dry_run: false and confirm_physical_burn: true. Use HoloDisc Studio for artwork.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "project_path": { "type": "string" },
                             "dry_run": { "type": "boolean" },
+                            "drive_id": { "type": "string", "description": "An ID from list_drives. Required when more than one physical drive is connected." },
                             "confirm_physical_burn": { "type": "boolean" },
                             "speed": { "type": "string", "enum": ["2x", "4x", "6x", "8x", "max"] },
                             "eject_when_done": { "type": "boolean" }
@@ -1015,11 +1063,14 @@ impl McpServer {
         let opt_b64 = base64_encode(&metrics.optical_png);
         let dep_b64 = base64_encode(&metrics.anaglyph_png);
         let summary = format!(
-            "Rendered {}: {:.1}% disc coverage, outer r={:.1}mm.",
+            "{PREVIEW_NOTICE} {}: {:.1}% estimated coverage, outer r={:.1}mm.",
             project.title, metrics.coverage_percent, metrics.active_outer_radius_mm
         );
 
         let mut structured = json!({
+            "approximate": true,
+            "artworkRendered": false,
+            "notice": PREVIEW_NOTICE,
             "path": path.display().to_string(),
             "title": project.title,
             "renderStyle": project.render_style,
@@ -1064,6 +1115,7 @@ impl McpServer {
             }
             let mut item = json!({
                 "id": d.id,
+                "drive_id": d.id,
                 "displayName": d.display_name,
                 "vendor": d.vendor,
                 "product": d.product,
@@ -1232,7 +1284,7 @@ impl McpServer {
                         .get("id")
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
-                        .unwrap_or_else(|| format!("layer-{}", project.layers.len() + 1));
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     let name = op_obj
                         .get("name")
                         .or_else(|| op_obj.get("shape"))
@@ -1245,6 +1297,13 @@ impl McpServer {
                         .and_then(|v| v.as_str())
                         .unwrap_or("star")
                         .to_string();
+                    if !matches!(shape.as_str(),
+                        "star" | "crystal" | "torus" | "heart" | "crescent" | "saturn" |
+                        "cubeCrystal" | "sealRing" | "lightningBolt" | "tetrahedron" |
+                        "cube" | "octahedron" | "dodecahedron" | "icosahedron" | "spokes")
+                    {
+                        return Err(format!("Unknown shape “{shape}”. Choose a shape from the list."));
+                    }
                     project.layers.push(HoloDiscLayer {
                         id,
                         name,
@@ -1302,8 +1361,10 @@ impl McpServer {
                         model_id: Some(shape),
                         obj_text: None,
                         mesh: None,
+                        mesh_space: None,
                         text: None,
                         image_data_url: None,
+                        image: Default::default(),
                     });
                     did_change = true;
                 }
@@ -1317,7 +1378,7 @@ impl McpServer {
                         .get("id")
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
-                        .unwrap_or_else(|| format!("text-{}", project.layers.len() + 1));
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     project.layers.push(HoloDiscLayer {
                         id,
                         name: text_str.clone(),
@@ -1362,6 +1423,7 @@ impl McpServer {
                         model_id: None,
                         obj_text: None,
                         mesh: None,
+                        mesh_space: None,
                         text: Some(CurvedTextSpec {
                             text: text_str,
                             font_family: op_obj
@@ -1384,6 +1446,7 @@ impl McpServer {
                                 .unwrap_or(false),
                         }),
                         image_data_url: None,
+                        image: Default::default(),
                     });
                     did_change = true;
                 }
@@ -1416,7 +1479,7 @@ impl McpServer {
                     if let Some(tid) = op_obj.get("layerId").or_else(|| op_obj.get("id")).and_then(|v| v.as_str()) {
                         if let Some(orig) = project.layers.iter().find(|l| l.id == tid || l.name == tid).cloned() {
                             let mut copy = orig;
-                            copy.id = format!("{}-copy-{}", copy.id, project.layers.len() + 1);
+                            copy.id = uuid::Uuid::new_v4().to_string();
                             copy.name = format!("{} Copy", copy.name);
                             project.layers.push(copy);
                             did_change = true;
@@ -1428,6 +1491,7 @@ impl McpServer {
                         let before = project.layers.len();
                         project.layers.retain(|l| l.id != tid && l.name != tid);
                         if project.layers.len() < before {
+                            project.detach_missing_flipbook();
                             did_change = true;
                         }
                     }
@@ -1435,6 +1499,7 @@ impl McpServer {
                 "clearLayers" => {
                     if !project.layers.is_empty() {
                         project.layers.clear();
+                        project.detach_missing_flipbook();
                         did_change = true;
                     }
                 }
@@ -1497,27 +1562,30 @@ impl McpServer {
                 iso_path.display()
             ));
         }
-        let project = load_project(&path)?;
+        let (project, mut reader) = calibration_output(&path)?;
         let total_clusters = clusters_for_project(&project);
-        let spec = project_stream_spec(&project, total_clusters, (64, 256));
-        let mut reader = HologramIsoReader::new(spec)?;
         let total_bytes = reader.total_bytes();
-        if let Some(parent) = iso_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Could not create ISO parent directory: {e}"))?;
+        // Keep the previous image intact on encode errors and disk exhaustion.
+        let parent = iso_path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create ISO parent directory: {e}"))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        {
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file.as_file_mut());
+            let bytes = io::copy(&mut reader, &mut writer)
+                .map_err(|e| format!("Failed writing ISO '{}': {e}", iso_path.display()))?;
+            if bytes != total_bytes {
+                return Err(format!("Incomplete ISO ({bytes} of {total_bytes} bytes)."));
+            }
+            writer.flush().map_err(|e| format!("Failed flushing ISO: {e}"))?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&iso_path)
-            .map_err(|e| format!("Failed to create ISO '{}': {e}", iso_path.display()))?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        io::copy(&mut reader, &mut writer)
-            .map_err(|e| format!("Failed writing ISO '{}': {e}", iso_path.display()))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed flushing ISO '{}': {e}", iso_path.display()))?;
+        file.as_file().sync_all().map_err(|e| format!("Failed syncing ISO: {e}"))?;
+        if overwrite {
+            file.persist(&iso_path)
+        } else {
+            file.persist_noclobber(&iso_path)
+        }.map_err(|e| format!("Failed to save ISO '{}': {e}", iso_path.display()))?;
 
         Ok(Self::tool_success(
             &format!(
@@ -1575,54 +1643,67 @@ impl McpServer {
             );
         }
 
-        let project = load_project(&path)?;
+        // A virtual test exercises the transport and encoder with a bounded
+        // diagnostic pattern. No output path ever reads the placement preview.
+        let (project, mut reader) = if dry_run {
+            let project = load_project(&path)?;
+            let reader = HologramIsoReader::new(minimal_stream_spec(
+                stream_format(&project), clusters_for_project(&project).min(64),
+                Some("HoloDisc drive test".into()), None, None, vec![0, 255], 1, 2,
+            ))?;
+            (project, reader)
+        } else {
+            calibration_output(&path)?
+        };
         let format = stream_format(&project);
         let drive_id = if dry_run {
             format!("virtual://{format}")
         } else {
-            let physical = list_available_drives()
-                .into_iter()
-                .find(|d| !d.is_virtual)
-                .ok_or_else(|| {
-                    "No physical optical burner detected. Connect a USB Blu-ray burner or use dry_run: true."
-                        .to_string()
-                })?;
-            physical.id
+            let requested = args.get("drive_id")
+                .map(|v| v.as_str().ok_or("Invalid drive_id.")).transpose()?;
+            select_writer(list_available_drives(), requested)?
         };
-
-        // Keep dry-runs snappy while exercising the real CHoloDiscFast + SCSI BurnSession path
-        let total_clusters = if dry_run {
-            clusters_for_project(&project).min(64)
-        } else {
-            clusters_for_project(&project)
-        };
-        let spec = project_stream_spec(&project, total_clusters, (32, 128));
-        let mut reader = HologramIsoReader::new(spec)?;
         let total_bytes = reader.total_bytes();
         let mut transport = open_transport(&drive_id)?;
+        let selected = if dry_run { None } else {
+            Some(BurnSession::new(transport.as_mut()).probe()?)
+        };
         let mut session = BurnSession::new(transport.as_mut())
+            .with_selected_disc(selected)
             .with_expected_format(crate::mmc::DiscFormat::from_stream_name(format).unwrap());
         let outcome = session.burn_iso_reader(
             &mut reader,
             total_bytes,
             speed,
-            !dry_run && eject_when_done,
+            false, // Report ejection separately from successful writing.
             None,
             |_| {},
         )?;
+        if outcome.stage != crate::burner::BurnStage::Completed
+            || outcome.clusters_written != outcome.total_clusters
+        {
+            return Err(outcome.message);
+        }
+        let eject_requested = !dry_run && eject_when_done;
+        let eject_error = if eject_requested { session.eject().err() } else { None };
+        let warning = eject_error.as_ref()
+            .map(|error| format!(" The burn finished, but the disc did not eject. {error}"))
+            .unwrap_or_default();
 
         let label = if dry_run {
-            "Virtual dry-run"
+            VIRTUAL_NOTICE
         } else {
-            "Physical burn"
+            "CD calibration burn complete."
         };
         Ok(Self::tool_success(
             &format!(
-                "{label} completed for {} ({}/{} clusters on {drive_id}).",
+                "{label} {} ({}/{} clusters on {drive_id}).{warning}",
                 project.title, outcome.clusters_written, outcome.total_clusters
             ),
             json!({
                 "dryRun": dry_run,
+                "artworkRendered": !dry_run,
+                "notice": label,
                 "discFormat": project.disc_format,
                 "opticalEffect": cd_effect(&project),
                 "drive": drive_id,
@@ -1630,7 +1711,8 @@ impl McpServer {
                 "clustersWritten": outcome.clusters_written,
                 "totalClusters": outcome.total_clusters,
                 "radiusMm": outcome.radius_mm,
-                "ejected": !dry_run && eject_when_done
+                "ejected": eject_requested && eject_error.is_none(),
+                "ejectWarning": warning
             }),
         ))
     }
@@ -1681,7 +1763,7 @@ impl McpServer {
                         "role": "user",
                         "content": {
                             "type": "text",
-                            "text": format!("Create a new HoloDisc project titled '{title}' using create_project, apply a multi-layer DiscDesignPlan for {brief} via edit_project, then call render_preview to inspect hub/rim clearances.")
+                            "text": format!("Create a new HoloDisc project titled '{title}' using create_project, apply a multi-layer DiscDesignPlan for {brief} via edit_project, then call render_preview for approximate placement. Check the artwork and clearances in HoloDisc Studio.")
                         }
                     }]
                 }))
@@ -1692,12 +1774,12 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 Some(json!({
-                    "description": "Pre-burn optical inspection and virtual dry-run check.",
+                    "description": "Check approximate placement and test the virtual drive.",
                     "messages": [{
                         "role": "user",
                         "content": {
                             "type": "text",
-                            "text": format!("Inspect '{path}' with inspect_project, render its optical sheet with render_preview, check attached drives with list_drives(probe: true), and run a safe burn_disc(dry_run: true).")
+                            "text": format!("Inspect '{path}' with inspect_project, check approximate placement with render_preview, check drives with list_drives(probe: true), and test the virtual drive with burn_disc(dry_run: true). Review the artwork in HoloDisc Studio.")
                         }
                     }]
                 }))
@@ -1955,6 +2037,8 @@ pub struct McpClientStatus {
 pub struct McpStatusReport {
     pub binary_path: String,
     pub binary_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_error: Option<String>,
     pub clients: Vec<McpClientStatus>,
 }
 
@@ -2008,10 +2092,21 @@ impl McpInstaller {
         sibling.unwrap_or_else(|| PathBuf::from(bin_name))
     }
 
-    /// True when the resolved `holodisc-mcp` exists and can be run
-    /// (macOS `HoloDiscMCPInstaller.isBinaryAvailable()` parity).
+    fn check_binary(binary: &Path) -> Result<(), String> {
+        if binary_in_running_appimage(binary) {
+            return Err("The AppImage runs holodisc-mcp from a temporary folder. Install the DEB or RPM package so the tool stays available after you close HoloDisc.".into());
+        }
+        if !is_executable_file(binary) {
+            return Err(format!(
+                "Couldn't find the holodisc-mcp executable at '{}'. Reinstall HoloDisc, or put a holodisc-mcp build in ~/.local/bin, then connect again.",
+                binary.display()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_binary_available(&self) -> bool {
-        is_executable_file(&self.resolved_binary_path())
+        Self::check_binary(&self.resolved_binary_path()).is_ok()
     }
 
     pub fn client_status(&self, target: McpClientTarget) -> McpClientStatus {
@@ -2033,8 +2128,10 @@ impl McpInstaller {
 
     pub fn status_report(&self) -> McpStatusReport {
         let bin = self.resolved_binary_path();
+        let setup_error = Self::check_binary(&bin).err();
         McpStatusReport {
-            binary_available: is_executable_file(&bin),
+            binary_available: setup_error.is_none(),
+            setup_error,
             binary_path: bin.display().to_string(),
             clients: McpClientTarget::ALL
                 .iter()
@@ -2054,19 +2151,8 @@ impl McpInstaller {
             // Check the binary before any client config is written (macOS
             // `HoloDiscMCPInstaller.connect` parity), so no client gets a command
             // that cannot start. Disconnecting never needs the binary.
-            if !self.is_binary_available() {
-                return Err(format!(
-                    "Couldn't find the holodisc-mcp executable at '{}'. Reinstall HoloDisc, or put a holodisc-mcp build in ~/.local/bin, then connect again.",
-                    self.resolved_binary_path().display()
-                ));
-            }
             let binary = self.resolved_binary_path();
-            if binary_in_running_appimage(&binary) {
-                return Err(format!(
-                    "HoloDisc is running from an AppImage, and '{}' disappears when the app quits. Install the HoloDisc .deb or .rpm package, or copy holodisc-mcp to ~/.local/bin, then connect again.",
-                    binary.display()
-                ));
-            }
+            Self::check_binary(&binary)?;
             let cmd = binary.display().to_string();
             let args: Vec<String> = if read_only {
                 vec!["--read-only".to_string()]
@@ -2088,8 +2174,10 @@ impl McpInstaller {
         Ok(self.client_status(target))
     }
 
-    pub fn config_snippet(&self, read_only: bool) -> McpConfigSnippet {
-        let cmd = self.resolved_binary_path().display().to_string();
+    pub fn config_snippet(&self, read_only: bool) -> Result<McpConfigSnippet, String> {
+        let binary = self.resolved_binary_path();
+        Self::check_binary(&binary)?;
+        let cmd = binary.display().to_string();
         let args: Vec<&str> = if read_only { vec!["--read-only"] } else { vec![] };
         let snippet_val = json!({
             "mcpServers": {
@@ -2119,12 +2207,12 @@ impl McpInstaller {
             "cursor://anysphere.cursor-deeplink/mcp/install?name={MCP_SERVER_NAME}&config={}",
             percent_encode_query(&entry_b64)
         );
-        McpConfigSnippet {
+        Ok(McpConfigSnippet {
             binary_path: cmd,
             json_snippet,
             claude_code_command,
             cursor_deep_link,
-        }
+        })
     }
 
     fn is_connected(&self, target: McpClientTarget, config_path: &Path) -> bool {
@@ -2319,7 +2407,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn group_rotates_the_whole_member_array_in_preview_and_stream() {
+    fn group_rotates_the_whole_member_array_in_preview() {
         let group = "26f377fd-9921-49f4-a763-b7cf8b006be4";
         let project: HoloDiscProject = serde_json::from_value(json!({
             "title": "Array",
@@ -2332,7 +2420,6 @@ mod tests {
             ]
         })).unwrap();
         let field = compose_field_u8(&project, 2, 360);
-        assert_eq!(field, project_stream_spec(&project, 1, (2, 360)).field_u8);
         for angle in [350, 50, 110, 80, 140, 200] {
             assert_eq!(field[angle], 255);
         }
@@ -2344,12 +2431,108 @@ mod tests {
     }
 
     #[test]
-    fn cd_track_and_band_spans_match_desktop_studio() {
+    fn span_counts_match_desktop_and_mac_studio() {
         let mut project = make_template_project("CD Calibration", "cdrw_calibration_spoke");
-        for (span, expected) in [("track", 2_048), ("band", 1_024)] {
-            project.disc_span = span.into();
-            assert_eq!(clusters_for_project(&project), expected);
+        for (format, quick, half, full) in [
+            ("cdr700", crate::cd_channel::clusters_to_radius(32.0),
+                crate::cd_channel::clusters_to_radius(45.0), crate::cd_channel::SECTORS_PER_DISC / 32),
+            ("dvdr47", 9_000, 34_000, 71_722),
+            ("bdr25", 56_000, 190_928, 381_856),
+        ] {
+            project.disc_format = format.into();
+            for (span, expected) in [
+                ("lab", 64), ("track", 2_048), ("band", 1_024), ("ring", quick),
+                ("quickRing", quick), ("halfDisc", half), ("full", full), ("autoFit", full),
+            ] {
+                project.disc_span = span.into();
+                assert_eq!(clusters_for_project(&project), expected, "{format} {span}");
+            }
         }
+    }
+
+    #[test]
+    fn only_exact_cd_calibration_geometry_can_reach_an_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = make_template_project("CD", "cdrw_calibration_spoke");
+        target.spiral_shear_trim_deg = -10.0;
+        let json_path = dir.path().join("inline.json");
+        let package = dir.path().join("CD.holodisc");
+        for path in [&json_path, &package] {
+            save_project_atomic(path, &target, None).unwrap();
+            let (_, reader) = calibration_output(path).unwrap();
+            assert_eq!(reader.total_bytes(), clusters_for_project(&target) * 65536);
+        }
+        let original = fs::read(package.join("project.json")).unwrap();
+        let raw: Value = serde_json::from_slice(&original).unwrap();
+        for (pointer, replacement) in [
+            ("/discSpan", json!("full")),
+            ("/discFormat", json!("bdr25")),
+            ("/mediaPreset", json!("cmcmagBA5")),
+            ("/layers/0/repeatCount", json!(1)),
+            ("/layers/0/isVisible", json!(false)),
+            ("/layers/0/mesh", json!("../other.hdm1")),
+            ("/spiralShearTrimDeg", json!(61)),
+        ] {
+            let mut changed = raw.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            fs::write(package.join("project.json"), changed.to_string()).unwrap();
+            assert!(calibration_output(&package).is_err(), "{pointer}");
+        }
+        let mut edited = raw.clone();
+        edited["layers"][0]["unrecognizedArtwork"] = json!(true);
+        fs::write(package.join("project.json"), edited.to_string()).unwrap();
+        assert!(calibration_output(&package).is_err());
+        let mut extra = raw.clone();
+        extra["layers"].as_array_mut().unwrap().push(raw["layers"][0].clone());
+        fs::write(package.join("project.json"), extra.to_string()).unwrap();
+        assert!(calibration_output(&package).is_err());
+        fs::write(package.join("project.json"), original).unwrap();
+        let asset = package.join(raw["layers"][0]["mesh"].as_str().unwrap());
+        let mut mesh = fs::read(&asset).unwrap();
+        let last = mesh.len() - 1;
+        mesh[last] ^= 1;
+        fs::write(&asset, mesh).unwrap();
+        assert!(calibration_output(&package).is_err());
+        fs::remove_file(asset).unwrap();
+        assert!(calibration_output(&package).is_err());
+    }
+
+    #[test]
+    fn refused_artwork_never_touches_an_existing_iso_or_selects_a_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.json");
+        let iso = dir.path().join("existing.iso");
+        fs::write(&iso, b"saved image").unwrap();
+        let server = McpServer::new(McpConfig {
+            projects_dir: dir.path().to_owned(), read_only: false, allow_physical_burn: true,
+        });
+        for template in ["starter", "rotating_3d", "calibration", "cdrw_calibration_spoke"] {
+            let mut project = make_template_project("Art", template);
+            project.disc_span = "lab".into();
+            save_project_atomic(&path, &project, None).unwrap();
+            let args = json!({
+                "project_path": path, "output_iso_path": iso, "overwrite": true,
+                "dry_run": false, "confirm_physical_burn": true, "drive_id": "missing-device"
+            });
+            let args = args.as_object().unwrap();
+            assert_eq!(server.handle_export_iso(args).unwrap_err(), ARTWORK_REQUIRES_STUDIO);
+            assert_eq!(server.handle_burn_disc(args).unwrap_err(), ARTWORK_REQUIRES_STUDIO);
+            assert_eq!(fs::read(&iso).unwrap(), b"saved image");
+        }
+    }
+
+    #[test]
+    fn physical_writer_selection_rejects_virtual_unknown_or_ambiguous_targets() {
+        use crate::transport::OpticalDrive;
+        let writer = |id: &str| OpticalDrive {
+            id: id.into(), is_virtual: false, virtual_profile: None, ..OpticalDrive::virtual_cd()
+        };
+        let drives = vec![OpticalDrive::virtual_cd(), writer("one"), writer("two")];
+        for id in [None, Some("missing"), Some("virtual://cdr700")] {
+            assert!(select_writer(drives.clone(), id).is_err());
+        }
+        assert_eq!(select_writer(drives, Some("two")).unwrap(), "two");
+        assert_eq!(select_writer(vec![writer("one")], None).unwrap(), "one");
     }
 
     #[test]
@@ -2366,15 +2549,14 @@ mod tests {
     }
 
     #[test]
-    fn export_and_burn_calibration_fields_keep_all_twelve_spokes_on_every_row() {
+    fn calibration_preview_keeps_all_twelve_spokes_on_every_row() {
         let project = make_template_project("CD Calibration", "cdrw_calibration_spoke");
         for fallback_grid in [(64, 256), (32, 128)] {
-            let spec = project_stream_spec(&project, clusters_for_project(&project), fallback_grid);
-            assert!(spec.uses_direct_physical_radius);
+            let (radial, angular) = field_dimensions(&project, fallback_grid);
+            let field = compose_field_u8(&project, radial, angular);
             let mut rows_in_band = 0;
-            for (ri, row) in spec.field_u8.chunks_exact(spec.angular_bins).enumerate() {
-                let radius = spec.r_min_mm + (ri as f64 + 0.5)
-                    * (spec.r_max_mm - spec.r_min_mm) / spec.radial_bins as f64;
+            for (ri, row) in field.chunks_exact(angular).enumerate() {
+                let radius = 24.0 + (ri as f64 + 0.5) * 34.0 / radial as f64;
                 let spokes = row.iter().enumerate().filter(|&(ai, value)| {
                     *value != 0 && row[(ai + row.len() - 1) % row.len()] == 0
                 }).count();
@@ -2409,6 +2591,85 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn shape_edits_use_valid_ids_and_fail_atomically_for_unknown_shapes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Project.holodisc");
+        let server = McpServer::new(McpConfig {
+            projects_dir: root.path().to_owned(), read_only: false, allow_physical_burn: false,
+        });
+        let project = make_template_project("Test", "starter");
+        save_project_atomic(&path, &project, None).unwrap();
+        let edit = |operations: Value| server.handle_edit_project(json!({
+            "project_path": path, "plan": {"operations": operations}
+        }).as_object().unwrap());
+        let before = fs::read(path.join("project.json")).unwrap();
+        assert!(edit(json!([{"op":"clearLayers"}, {"op":"addShape","shape":"hexagon"}])).is_err());
+        assert_eq!(fs::read(path.join("project.json")).unwrap(), before);
+        edit(json!([{"op":"removeLayer","id":"layer-1"}, {"op":"addShape","shape":"cube"},
+                    {"op":"addCurvedText","text":"Orbit"}, {"op":"duplicateLayer","id":"layer-2"}])).unwrap();
+        let layers = load_project(&path).unwrap().layers;
+        assert_eq!(layers.len(), 4);
+        assert_eq!(layers[0].id, "layer-2");
+        assert_eq!(layers[1].model_id.as_deref(), Some("cube"));
+        for l in &layers[1..] {
+            uuid::Uuid::parse_str(&l.id).unwrap();
+        }
+    }
+
+    #[test]
+    fn manifest_and_package_edits_keep_mesh_pixels_and_frames_and_detach_only_deleted_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Sequence.holodisc");
+        let manifest = path.join("project.json");
+        let server = McpServer::new(McpConfig {
+            projects_dir: root.path().to_owned(), read_only: false, allow_physical_burn: false,
+        });
+        let first = base64_encode(b"HDB1\x01\0\0\0\x01\0\0\0\x55\xff");
+        let second = base64_encode(b"HDB1\x01\0\0\0\x01\0\0\0\xff\xff");
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3";
+        let project: HoloDiscProject = serde_json::from_value(json!({
+            "title":"Book",
+            "layers":[
+                {"id":"p","name":"Photo","kind":"design2D","bitmapData":first,
+                 "relief":{"threshold":0.2,"invert":false,"reliefHeight":0.3,
+                           "baseThickness":0.1,"resolution":100,"softness":0.1}},
+                {"id":"m","name":"Triangle","kind":"model3D","objText":obj,
+                 "image3DMode":"photoDepth","cutoutBackend":"nativeAlpha",
+                 "extrudeThickness":0.32,"extrudeBevel":0.06,"cutoutDataUrl":"data:image/png;base64,ABCD"}],
+            "animation":{"mode":"tiltFlipbook","frameCount":2,
+                "flipbook":{"name":"Orbit","layerID":"p","frameData":[first,second]}}
+        })).unwrap();
+        save_project_atomic(&path, &project, None).unwrap();
+        let edit = |target: &Path, op: Value| server.handle_edit_project(json!({
+            "project_path": target, "plan": {"operations":[op]}
+        }).as_object().unwrap()).unwrap();
+        for (target, title) in [(&path, "First"), (&manifest, "Second")] {
+            edit(target, json!({"op":"setProject","title":title}));
+            let saved: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            let read = |key: &Value| fs::read(path.join(key.as_str().unwrap())).unwrap();
+            assert_eq!(saved["title"], title);
+            assert_eq!(read(&saved["layers"][1]["mesh"]), crate::project::encode_obj_to_hdm1(obj).unwrap());
+            assert_eq!(saved["layers"][1]["image3DMode"], "photoDepth");
+            assert_eq!(saved["layers"][1]["extrudeThickness"], 0.32);
+            assert_eq!(saved["layers"][1]["extrudeBevel"], 0.06);
+            assert_eq!(saved["layers"][1]["cutoutBackend"], "nativeAlpha");
+            assert_eq!(saved["layers"][1]["cutoutDataUrl"], "data:image/png;base64,ABCD");
+            assert_eq!(base64_encode(&read(&saved["layers"][0]["bitmap"])), first);
+            let frames = &saved["animation"]["flipbook"]["frames"];
+            assert_eq!(base64_encode(&read(&frames[0])), first);
+            assert_eq!(base64_encode(&read(&frames[1])), second);
+        }
+        edit(&manifest, json!({"op":"removeLayer","id":"m"}));
+        assert!(load_project(&path).unwrap().animation.is_some());
+        for op in [json!({"op":"removeLayer","id":"p"}), json!({"op":"clearLayers"})] {
+            save_project_atomic(&path, &project, None).unwrap();
+            edit(&manifest, op);
+            assert!(load_project(&path).unwrap().animation.is_none());
+            assert!(!path.join("assets/flipbook-0.bin").exists());
         }
     }
 
@@ -2484,7 +2745,7 @@ mod tests {
         // edit_project
         let edit_resp: Value = serde_json::from_str(
             &server
-                .handle_line(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"edit_project","arguments":{"project_path":"Solar Ring","plan":{"summary":"Set lab span and add shape","operations":[{"op":"setProject","discSpan":"lab"},{"op":"addShape","shape":"hexagon","radiusMm":38.0}]}}}}"#)
+                .handle_line(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"edit_project","arguments":{"project_path":"Solar Ring","plan":{"summary":"Set lab span and add shape","operations":[{"op":"setProject","discSpan":"lab"},{"op":"addShape","shape":"cube","radiusMm":38.0}]}}}}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -2503,7 +2764,10 @@ mod tests {
         let png_bytes = crate::project::base64_decode(opt_b64).unwrap();
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
-        // export_iso (lab span = 64 clusters = 4 MiB)
+        assert_eq!(preview_resp["result"]["structuredContent"]["artworkRendered"], false);
+        assert_eq!(preview_resp["result"]["structuredContent"]["approximate"], true);
+
+        // A placement preview cannot silently become the user's artwork.
         let iso_out = root.join("solar.iso");
         let export_req = json!({
             "jsonrpc": "2.0",
@@ -2519,11 +2783,8 @@ mod tests {
         });
         let export_resp: Value =
             serde_json::from_str(&server.handle_line(&export_req.to_string()).unwrap()).unwrap();
-        assert_eq!(export_resp["result"]["isError"], false);
-        assert_eq!(
-            fs::metadata(&iso_out).unwrap().len(),
-            64 * PAYLOAD_BYTES_PER_CLUSTER as u64
-        );
+        assert_eq!(export_resp["result"]["isError"], true);
+        assert!(!iso_out.exists());
 
         // burn_disc virtual dry-run succeeds; physical burn blocked without flag
         let dry_resp: Value = serde_json::from_str(
@@ -2533,6 +2794,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dry_resp["result"]["isError"], false);
+        assert_eq!(dry_resp["result"]["structuredContent"]["artworkRendered"], false);
+        assert_eq!(dry_resp["result"]["structuredContent"]["notice"], VIRTUAL_NOTICE);
+        assert_eq!(dry_resp["result"]["structuredContent"]["ejected"], false);
+        assert_eq!(dry_resp["result"]["structuredContent"]["ejectWarning"], "");
 
         let phys_resp: Value = serde_json::from_str(
             &server
@@ -2640,6 +2905,8 @@ mod tests {
         // Missing binary: clear error, and no client config is written.
         assert!(!installer.is_binary_available());
         assert!(!installer.status_report().binary_available);
+        assert!(installer.status_report().setup_error.is_some());
+        assert!(installer.config_snippet(true).is_err());
         let err = installer
             .install_client(McpClientTarget::ClaudeCode, true, false)
             .unwrap_err();
@@ -2667,6 +2934,8 @@ mod tests {
         write_fake_mcp_binary(&bin);
         assert!(installer.is_binary_available());
         assert!(installer.status_report().binary_available);
+        assert!(installer.status_report().setup_error.is_none());
+        assert!(installer.config_snippet(true).unwrap().json_snippet.contains("--read-only"));
         let on = installer
             .install_client(McpClientTarget::ClaudeCode, true, false)
             .unwrap();

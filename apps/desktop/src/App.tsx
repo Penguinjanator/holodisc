@@ -1,22 +1,18 @@
+import { restoreDocument, serializeDocument } from "./lib/projectDocument";
+import { attachFrames, defaultMotion } from "./lib/projectArtwork";
 import { canGroup, duplicateMembers, groupEligible, groupFields, normalizeGroups, setGroup, withoutGroup } from "./lib/layerGroups";
-import { documentHistory, newHistory } from "./lib/documentHistory";
+import { documentHistory, newHistory, type StudioMedia } from "./lib/documentHistory";
 import { isTextEntry } from "./lib/textEntry";
 import { NightlyBadge } from "./components/NightlyBadge";
 import { fitParallax, focusFrontFace } from "./lib/parallax";
 import { fullCoverageLabel } from "./lib/burnCoverage";
+import { burnPhase, formatBytes } from "./lib/burnRates";
 import { driveForFormat } from "./lib/virtualDrive";
+import { driveAfterScan, driveReadiness } from "./lib/driveReadiness";
 import { CD_EFFECT_DESCRIPTION, CD_EFFECT_LABEL } from "@holodisc/optical/cd";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { DiscFormat } from "@holodisc/optical/dvd";
-import {
-  FULL_DISC_CLUSTERS,
-  FULL_DVD_CLUSTERS,
-  generateIsoClustersAsync,
-  mediaFromBytes,
-  planIso,
-  type MediaFileInput,
-  type MediaPosition,
-} from "@holodisc/optical/isoWriter";
+import { generateIsoClustersAsync } from "@holodisc/optical/isoWriter";
 import { parseObjMesh, type Mesh } from "@holodisc/optical/multiview";
 import { ActivityQueueDrawer, type StudioQueueJob } from "./components/ActivityQueueDrawer";
 import { profileKey, type DriveProfile } from "./lib/driveProfiles";
@@ -126,9 +122,12 @@ import {
   STANDARD_PRISM_TRIO,
 } from "./lib/nanoBananaPerception";
 import {
+  animationFrameCount,
+  animationFrameDocument,
   autoClampFrameCount,
   buildOpticalLutPayload,
   computeFrameClarity,
+  createCalibrationDocument,
   createCdCalibrationDocument,
   createDocumentFromMixtapeBlueprint,
   generateMixtapeBlueprint,
@@ -148,14 +147,12 @@ import {
   type MotionPreset,
 } from "./lib/opticalParity";
 import {
-  composeStudioField,
   composeStudioFramePreviewField,
   composeStudioPreviewField,
   composeWallOverviewSurface,
   createCurvedTextLayer,
   createDocumentFromTemplate,
   createShapeLayer,
-  getBuiltInShapeMesh,
   mediaDesignBandMm,
   meshToObjText,
   nextLayerId,
@@ -164,14 +161,13 @@ import {
   stereoEyePreviewTiltDeg,
 } from "./lib/studioEngine";
 import { studioStock, generateBrowserIsoClusters, studioTargetClusters, usesDirectCdRadius } from "./lib/studioIso";
+import { buildNativeStreamSpec, composeBurnField, imageForSubmission, planStudioImage, type StudioImage } from "./lib/studioBurn";
 import {
   FONT_FAMILIES,
   FONT_WEIGHTS,
   SHAPE_LABELS,
   SPECTRAL_TINT_LABELS,
   VIEWING_PRESETS,
-  parseStereoViewPreset,
-  serializeStereoViewPreset,
   viewingInstructionFor,
   type CameraAxisLock,
   type CurvedTextSpecPayload,
@@ -185,12 +181,12 @@ import {
   type StereoViewPreset,
   type StudioDocument,
   type StudioLayer,
-  type SymmetryMode,
   type TileGridConfig,
   type TileRegistrationPlacement,
   type ViewingConfigurationPreset,
 } from "./lib/studioTypes";
 import {
+  completedTileUpdate,
   computeTileWallMetrics,
   isTileWallActive,
   normalizeTileGrid,
@@ -232,10 +228,8 @@ import {
   type BurnProgress,
   type BurnSpeed,
   type DiscProbe,
-  type HologramStreamSpec,
   type HoloDiscProjectPayload,
   type HostPlatformInfo,
-  type MixtapeDiskFile,
   type OpticalDrive,
   type SavedProjectSummary,
 } from "./tauriBridge";
@@ -248,13 +242,6 @@ const RENDER_STYLE_LABELS: Record<RenderStyle, string> = {
   sculpted3D: "3D Sculpted",
   crispHologram: "2D Crisp",
 };
-
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
 
 /** Native file-manager wording: Windows Explorer, macOS Finder, Linux Files (GNOME / KDE). */
 function revealInFileManagerLabel(os: string | null | undefined): string {
@@ -423,85 +410,8 @@ function MenuShortcut({ keys }: { keys: string }) {
   );
 }
 
-function parseStereoProjectionMode(
-  raw: string | Record<string, unknown> | null | undefined,
-): StereoProjectionMode {
-  if (!raw) return "uprightTopArc";
-  if (typeof raw === "string") {
-    if (raw === "tangential") return "tangential";
-    if (raw === "sector6" || raw === "sectorUpright") return "sector6";
-    return "uprightTopArc";
-  }
-  if ("tangential" in raw) return "tangential";
-  if ("sectorUpright" in raw || "sector6" in raw) return "sector6";
-  return "uprightTopArc";
-}
-
-function serializeStereoProjectionMode(
-  mode: StereoProjectionMode | undefined,
-): Record<string, unknown> {
-  if (mode === "tangential") return { tangential: {} };
-  if (mode === "sector6") return { sectorUpright: { sectorCount: 6 } };
-  return { uprightTopArc: {} };
-}
-
-function serializeDocument(doc: StudioDocument): HoloDiscProjectPayload {
-  return {
-    schemaVersion: 1,
-    title: doc.title,
-    discFormat: doc.format === "cdr700" ? "cdr700" : doc.format === "dvdr" ? "dvdr47" : "bdr25",
-    mediaPreset: doc.format === "dvdr" ? "dvdR47" : doc.mediaPreset,
-    renderStyle: doc.renderStyle,
-    discSpan: doc.span,
-    lightElevationDeg: doc.lightElevationDeg,
-    lightAzimuthDeg: doc.lightAzimuthDeg,
-    spiralShearTrimDeg: doc.spiralShearTrimDeg,
-    stereoViewPreset: serializeStereoViewPreset(doc.stereoViewPreset),
-    stereoProjectionMode: serializeStereoProjectionMode(doc.stereoProjection),
-    trimUnusedOuterMargin: Boolean(doc.smartTrimOuterBlank),
-    tileGrid: doc.tileGrid?.enabled ? (doc.tileGrid as unknown as Record<string, unknown>) : null,
-    views: doc.views,
-    layers: doc.layers.map((l) => ({
-      id: l.id,
-      name: l.name,
-      kind: l.kind,
-      isVisible: l.isVisible,
-      fillMode: l.fillMode,
-      radiusMm: l.radiusMm,
-      angleDeg: l.angleDeg,
-      scale: l.scale,
-      rotationDeg: l.rotationDeg,
-      yaw3DDeg: l.yaw3DDeg,
-      pitch3DDeg: l.pitch3DDeg,
-      roll3DDeg: l.roll3DDeg,
-      depthScale: l.depthScale,
-      zOffsetMm: l.zOffsetMm,
-      curveAroundDisc: l.curveAroundDisc,
-      curveStrength: l.curveStrength,
-      carrierPeriodUm: l.carrierPeriodUm,
-      spectralTint: l.spectralTint,
-      stereoViewMask: l.stereoViewMask ?? 0xff,
-      ...groupFields(l),
-      symmetryMode: l.symmetryMode,
-      repeatCount: l.repeatCount,
-      symmetrySpacing: l.symmetrySpacing,
-      coverZoom: l.coverZoom,
-      coverOffsetXMm: l.coverOffsetXMm,
-      coverOffsetYMm: l.coverOffsetYMm,
-      modelId: l.customMesh ? undefined : l.modelId,
-      objText:
-        l.objText ??
-        (l.kind === "model3D"
-          ? meshToObjText(l.customMesh ?? getBuiltInShapeMesh(l.modelId ?? "star"))
-          : undefined),
-      text: l.text,
-      imageDataUrl: l.imageDataUrl,
-    })),
-  };
-}
-
 export function App() {
-  const [{ doc, undoStack, redoStack }, dispatchDoc] = useReducer(documentHistory, undefined, () => {
+  const [{ doc, media, undoStack, redoStack }, dispatchDoc] = useReducer(documentHistory, undefined, () => {
     const initial = withDriveSmartTrimDefault(createDocumentFromTemplate("starter"));
     return newHistory({ ...initial, views: 8, layers: initial.layers.map(layer => fitParallax(initial, layer)) });
   });
@@ -547,22 +457,29 @@ export function App() {
   const [showMixtapePresets, setShowMixtapePresets] = useState(false);
   const [storedApiKeys, setStoredApiKeys] = useState<StoredApiKeys>(() => loadStoredApiKeys());
 
-  // Hybrid mixtape files (browser RAM fallback + zero-RAM Rust disk streaming paths)
-  const [mediaFiles, setMediaFiles] = useState<MediaFileInput[]>([]);
-  const [diskMixtapeFiles, setDiskMixtapeFiles] = useState<MixtapeDiskFile[]>([]);
-  const [mediaPosition, setMediaPosition] = useState<MediaPosition>("inner");
+  const { mediaFiles, diskMixtapeFiles, mediaPosition } = media;
+  const activeMedia = useRef(media);
+  const browserPickerTarget = useRef<StudioMedia | null>(null);
+  useLayoutEffect(() => { activeMedia.current = media; }, [media]);
+  const updateMedia = useCallback((patch: Partial<StudioMedia>) => {
+    if (activeMedia.current !== media) return false;
+    dispatchDoc({ type: "media", target: media, patch });
+    return true;
+  }, [media]);
   const [mixtapeThemePrompt, setMixtapeThemePrompt] = useState("");
 
   // Real encoded Animate Mode state (Tilt Flipbook FISTA / Turntable 360°)
-  const [animationConfig, setAnimationConfig] = useState<AnimationConfig>({
-    mode: "static3D",
-    preset: "spin",
-    frameCount: 4,
-    illuminant: "phoneLED",
-    importedFrames: [],
-  });
+  const animationConfig = doc.animation ?? defaultMotion;
+  const motionFrameCount = animationFrameCount(animationConfig);
+  const hasImportedFrames = Boolean(animationConfig.importedFrames?.length);
+  const setAnimationConfig = useCallback((edit: (prev: AnimationConfig) => AnimationConfig) => {
+    commitDoc(prev => ({ ...prev, animation: edit(prev.animation ?? defaultMotion) }));
+  }, [commitDoc]);
   const [autoRock, setAutoRock] = useState(false);
   const [activeAnimFrame, setActiveAnimFrame] = useState(0);
+  useEffect(() => {
+    setActiveAnimFrame(frame => Math.min(frame, motionFrameCount - 1));
+  }, [motionFrameCount]);
 
   // Stage & viewing bench state
   const [viewingPresetId, setViewingPresetId] = useState<ViewingConfigurationPreset>("benchDefault");
@@ -579,6 +496,7 @@ export function App() {
   const [azimuthDeg, setAzimuthDeg] = useState(225);
   const [cameraPitchDeg, setCameraPitchDeg] = useState(86);
   const [cameraYawDeg, setCameraYawDeg] = useState(DEFAULT_CAMERA_YAW_DEG);
+  const [cameraReset, setCameraReset] = useState(0);
   const [spinDeg, setSpinDeg] = useState(0);
   const [autoSpin, setAutoSpin] = useState(false);
   // macOS "Twin ±1 Orders" preview toggle (view-only, not saved with the project)
@@ -637,15 +555,21 @@ export function App() {
   // Drive, platform & burn state (persisted defaults)
   const [hostPlatform, setHostPlatform] = useState<HostPlatformInfo | null>(null);
   const [drives, setDrives] = useState<OpticalDrive[]>([]);
-  const [driveChoice, setSelectedDriveId] = useState("virtual://bdr");
-  const selectedDriveId = driveForFormat(driveChoice, doc.format);
-  const userSelectedDriveRef = useRef(false);
-  const handleSelectDrive = useCallback((id: string) => {
-    userSelectedDriveRef.current = true;
-    setSelectedDriveId(id);
-  }, []);
-  const [probeResult, setProbeResult] = useState<{ id: string; probe: DiscProbe } | null>(null);
-  const probe = probeResult?.id === selectedDriveId ? probeResult.probe : null;
+  const [driveChoice, setSelectedDriveId] = useState<string | null>(null);
+  const selectedDriveId = driveForFormat(driveChoice ?? "", doc.format);
+  const selectedDrive = drives.find((d) => d.id === selectedDriveId);
+  const driveScan = useRef(0);
+  const activeBurn = useRef<AbortController | null>(null);
+  const [probeResult, setProbeResult] = useState<{
+    drive: OpticalDrive; probe: DiscProbe | null; error?: string;
+  } | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  // A refresh can return a different device at the very same path.
+  const currentProbe = probeResult?.drive === selectedDrive ? probeResult : null;
+  const probe = currentProbe?.probe ?? null;
+  const probeError = scanError ?? currentProbe?.error ??
+    (currentProbe && !probe ? "Insert a blank disc and select Refresh drives." : null);
+  const readiness = driveReadiness(selectedDrive, probe, doc.format, probeError);
   const [speed, setSpeed] = useState<BurnSpeed>(() => {
     try {
       const raw = localStorage.getItem(HOLODISC_DRIVE_PREFS_STORAGE_KEY);
@@ -671,7 +595,15 @@ export function App() {
     return true;
   });
   const [burnProgress, setBurnProgress] = useState<BurnProgress | null>(null);
+  const [submittedImage, setSubmittedImage] = useState<StudioImage | null>(null);
   const [driveTest, setDriveTest] = useState<DriveTestResult | null>(null);
+  const [completedTile, setCompletedTile] = useState<StudioDocument | null>(null);
+  const clearBurnSession = useCallback(() => {
+    setSubmittedImage(null);
+    setDriveTest(null);
+    setBurnProgress(null);
+    setCompletedTile(null);
+  }, []);
   const [pendingTemplate, setPendingTemplate] = useState<MacosTemplateId | null>(null);
   const [templates, setTemplates] = useState<readonly MacosStarterTemplate[]>([]);
   useEffect(() => {
@@ -838,7 +770,7 @@ export function App() {
 
   // Auto-rock preview for Animate mode (slower under prefers-reduced-motion, like macOS)
   useEffect(() => {
-    if (!autoRock) return;
+    if (!autoRock || (doc.format === "dvdr" && (showBurnSheet || showReviewModal))) return;
     let frame = 0;
     let phase = 0;
     let last = performance.now();
@@ -847,13 +779,13 @@ export function App() {
       last = now;
       const t = Math.sin(phase) * 22;
       setTiltDeg(Number(t.toFixed(1)));
-      const nFrames = Math.max(2, animationConfig.frameCount);
+      const nFrames = Math.max(2, motionFrameCount);
       setActiveAnimFrame(Math.min(nFrames - 1, Math.floor(((Math.sin(phase) + 1) * 0.5) * nFrames)));
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [autoRock, animationConfig.frameCount]);
+  }, [autoRock, motionFrameCount, doc.format, showBurnSheet, showReviewModal]);
 
   const refreshSavedProjects = useCallback(async () => {
     try {
@@ -869,6 +801,7 @@ export function App() {
       const rep = await getMcpStatus();
       setMcpStatus({
         executablePath: rep.binaryPath,
+        setupError: rep.setupError,
         clients: rep.clients.map((c) => ({
           id: c.target as "claudeCode" | "claudeDesktop" | "cursor" | "codex" | "antigravity",
           name: c.displayName,
@@ -997,8 +930,23 @@ export function App() {
     setCameraPitchDeg(spec.cameraPitchDeg);
     setCameraYawDeg(id === "bdTurntable360" ? -84 : DEFAULT_CAMERA_YAW_DEG);
     setShowBowtieGuide(spec.showsBowtieGuide);
-    setDoc((prev) => ({ ...prev, lightElevationDeg: spec.lightElevationDeg }));
-  }, []);
+    commitDoc(prev => prev.lightElevationDeg === spec.lightElevationDeg
+      ? prev : { ...prev, lightElevationDeg: spec.lightElevationDeg });
+  }, [commitDoc]);
+
+  // Camera reset is a view operation. Never reapply a preset's lamp to the saved artwork.
+  const resetCamera = useCallback(() => {
+    setAutoSpin(false);
+    setAutoRock(false);
+    setSpinDeg(0);
+    setCameraAxisLock("free");
+    setStereoEye("center");
+    setTiltDeg(activeViewingPreset.tiltDeg);
+    setAzimuthDeg(activeViewingPreset.lightAzimuthDeg);
+    setCameraPitchDeg(activeViewingPreset.cameraPitchDeg);
+    setCameraYawDeg(activeViewingPreset.id === "bdTurntable360" ? -84 : DEFAULT_CAMERA_YAW_DEG);
+    setCameraReset(count => count + 1);
+  }, [activeViewingPreset]);
 
   // Smooth auto-spin turntable loop (slower under prefers-reduced-motion)
   useEffect(() => {
@@ -1018,10 +966,9 @@ export function App() {
 
   // Compose multi-layer optical field for ISO planning, encoding, burn and review (always straight on, tilt 0)
   const staticStereo = animationConfig.mode === "static3D" && doc.format === "bdr" && doc.renderStyle === "stereoParallax3D";
-  const field = useMemo(
-    () => composeStudioField(doc, { radialBins: 240, angularBins: 960, staticStereo }),
-    [doc, staticStereo],
-  );
+  const dvdFrame = doc.format === "dvdr" && animationConfig.mode !== "static3D"
+    ? Math.max(0, Math.min(activeAnimFrame, motionFrameCount - 1)) : undefined;
+  const field = useMemo(() => composeBurnField(doc, dvdFrame), [doc, dvdFrame]);
   const parallax = useMemo(() => {
     if ((!showBurnSheet && !showReviewModal) || doc.format !== "bdr" ||
         doc.renderStyle !== "stereoParallax3D" || doc.stereoViewPreset !== "continuousFullBand8" ||
@@ -1033,8 +980,12 @@ export function App() {
   // Full-wall cartesian preview + per-tile occupancy analysis (only computed when Tile Wall is active)
   const wallActive = isTileWallActive(doc.tileGrid);
   const wallOverviewSurface = useMemo(
-    () => (wallActive ? composeWallOverviewSurface(doc, 448, staticStereo) : null),
-    [doc, wallActive, staticStereo],
+    () => {
+      if (!wallActive) return null;
+      const source = dvdFrame === undefined ? doc : animationFrameDocument(doc, animationConfig, dvdFrame);
+      return composeWallOverviewSurface(source, 448, staticStereo);
+    },
+    [doc, wallActive, staticStereo, animationConfig, dvdFrame],
   );
   // The full Tile Wall overview replaces the disc canvas on stage.
   const wallOverviewShown = wallActive && wallOverviewSurface !== null && wallCanvasMode === "wall";
@@ -1044,14 +995,15 @@ export function App() {
   // the selected stereo eye's parallax view. The "Spin 360°" turntable frames are not tilt windows.
   const motionPreviewFrame =
     !wallOverviewShown && workspaceMode === "animate" && animationConfig.mode === "tiltFlipbook"
-      ? Math.max(0, Math.min(activeAnimFrame, animationConfig.frameCount - 1))
+      ? Math.max(0, Math.min(activeAnimFrame, motionFrameCount - 1))
       : -1;
   const eyeTiltDeg = stereoEyePreviewTiltDeg(
     stereoEye,
     !staticStereo && doc.stereoViewPreset === "continuousFullBand8" ? null : doc.stereoViewPreset,
     animationConfig.illuminant,
   );
-  const previewTiltDeg = wallOverviewShown || motionPreviewFrame >= 0 ? 0 : eyeTiltDeg;
+  // An eye selected on Blu-ray must never replace a DVD frame with its base layer.
+  const previewTiltDeg = wallOverviewShown || motionPreviewFrame >= 0 || dvdFrame !== undefined ? 0 : eyeTiltDeg;
   // Preview-only composition for OpticalDiscCanvas; burn output keeps using `field`.
   const previewField = useMemo(
     () =>
@@ -1111,15 +1063,9 @@ export function App() {
     });
   }, [wallActive, doc.tileGrid, doc.title, wallOverviewSurface]);
 
-  const usesDirectPhysicalRadius = usesDirectCdRadius(doc);
   const targetClusters = useMemo(() => {
-    if (doc.format === "cdr700") return studioTargetClusters(doc);
-    if (doc.span === "lab") return 64;
-    if (doc.span === "band") return 1024;
-    if (doc.span === "track") return 2048;
-    if (doc.span === "quickRing") return doc.format === "dvdr" ? 9_000 : 56_000;
-    if (doc.span === "halfDisc") return doc.format === "dvdr" ? 34_000 : 190_928;
-    const fullClusters = doc.format === "dvdr" ? FULL_DVD_CLUSTERS : FULL_DISC_CLUSTERS;
+    const fullClusters = studioTargetClusters(doc);
+    if (doc.format === "cdr700" || doc.span !== "full") return fullClusters;
     if (doc.smartTrimOuterBlank) {
       // Match macOS DiscComposition.swift:713-738: trim clusters beyond outermost active artwork + 1.2 mm guard.
       let maxLitRow = -1;
@@ -1148,49 +1094,19 @@ export function App() {
     return fullClusters;
   }, [doc, field]);
 
-  const isoPlan = useMemo(() => {
+  const studioImage = useMemo(() => {
     try {
-      return planIso({
-        ...studioStock(doc),
-        mode: "hologram",
-        format: doc.format,
-        clusters: targetClusters,
-        volumeId: doc.title,
-        media: mediaFiles,
-        mediaPosition,
-      });
+      return planStudioImage({ doc, field, dvdFrame, clusters: targetClusters, mediaFiles, diskMixtapeFiles, mediaPosition });
     } catch {
       return null;
     }
-  }, [doc.format, doc.mediaPreset, doc.spiralShearTrimDeg, targetClusters, doc.title, mediaFiles, mediaPosition]);
+  }, [doc, field, dvdFrame, targetClusters, mediaFiles, diskMixtapeFiles, mediaPosition]);
+  const isoPlan = studioImage?.plan ?? null;
+  const mediaBandPlan = studioImage?.mediaPlan ?? null;
+  const sheetImage = submittedImage ?? studioImage;
+  const sheetDoc = sheetImage?.doc ?? doc;
 
-  // `isoPlan` only lays out in-memory Mixtape files. Disk-streamed files (the Tauri zero-RAM path) are
-  // placed by the native encoder, so plan their sizes the same way to locate the data band for the preview.
-  const mediaBandPlan = useMemo(() => {
-    if (mediaFiles.length > 0 || diskMixtapeFiles.length === 0) return isoPlan;
-    const usedPaths = new Set<string>();
-    const sizedMedia: MediaFileInput[] = diskMixtapeFiles.map((f, i) => {
-      let path = f.isoName || `FILE${i}.BIN`;
-      if (usedPaths.has(path)) path = `${i}_${path}`;
-      usedPaths.add(path);
-      return { path, sizeBytes: f.sizeBytes, readSlice: () => new Uint8Array(0) };
-    });
-    try {
-      return planIso({
-        ...studioStock(doc),
-        mode: "hologram",
-        format: doc.format,
-        clusters: targetClusters,
-        volumeId: doc.title,
-        media: sizedMedia,
-        mediaPosition,
-      });
-    } catch {
-      return isoPlan;
-    }
-  }, [isoPlan, mediaFiles.length, diskMixtapeFiles, doc.format, doc.mediaPreset, doc.spiralShearTrimDeg, doc.title, targetClusters, mediaPosition]);
-
-  // Mixtape data band in field design radius for the live canvas and burn chamber (macOS
+  // Mixtape data band in field design radius for the live canvas (macOS
   // DiscComposition.mediaDesignBand(): Smart Trim on a full disc keeps the physical radius 1:1).
   // Keyed on the field radii (not the field object) so the band keeps its identity across edits.
   const fieldRMinMm = field.rMinMm;
@@ -1206,30 +1122,19 @@ export function App() {
   );
 
   const refreshDrives = useCallback(async () => {
+    if (activeBurn.current) return;
+    const scan = ++driveScan.current;
+    setProbeResult(null);
+    setScanError(null);
     try {
       const list = await listDrives();
+      if (scan !== driveScan.current) return;
       setDrives(list);
-      const preferredPhysical =
-        list.find(
-          (d) =>
-            !d.isVirtual &&
-            !d.product.toUpperCase().includes("VIRTUAL") &&
-            !d.displayName.toUpperCase().includes("VIRTUAL"),
-        ) ?? list.find((d) => !d.isVirtual);
-      if (list.length > 0) {
-        setSelectedDriveId((prev) => {
-          const current = list.find((d) => d.id === prev);
-          if (!current) {
-            return (preferredPhysical ?? list[0]).id;
-          }
-          if (!userSelectedDriveRef.current && current.isVirtual && preferredPhysical) {
-            return preferredPhysical.id;
-          }
-          return prev;
-        });
-      }
+      setSelectedDriveId((previous) => driveAfterScan(previous, list));
     } catch (err) {
-      setStatusNotice({ kind: "error", text: String(err) });
+      if (scan !== driveScan.current) return;
+      setDrives([]);
+      setScanError(String(err));
     }
   }, []);
 
@@ -1250,22 +1155,37 @@ export function App() {
   }, [refreshDrives]);
 
   useEffect(() => {
-    if (!selectedDriveId) return;
+    if (!selectedDrive || activeBurn.current) return;
     let active = true;
+    const scan = driveScan.current;
     setProbeResult(null);
-    probeDrive(selectedDriveId)
+    probeDrive(selectedDrive.id)
       .then((res) => {
-        if (!active) return;
-        setProbeResult({ id: selectedDriveId, probe: res });
+        if (!active || scan !== driveScan.current) return;
+        setProbeResult({ drive: selectedDrive, probe: res });
       })
       .catch((err) => {
-        if (!active) return;
-        setStatusNotice({ kind: "error", text: String(err) });
+        if (!active || scan !== driveScan.current) return;
+        setProbeResult({ drive: selectedDrive, probe: null, error: String(err) });
       });
     return () => {
       active = false;
     };
-  }, [selectedDriveId, drives]);
+  }, [selectedDrive]);
+
+  const handleEjectDrive = useCallback(async () => {
+    if (!selectedDrive || selectedDrive.isVirtual || activeBurn.current) return;
+    const scan = ++driveScan.current;
+    setProbeResult(null);
+    try {
+      await ejectDrive(selectedDrive.id);
+      if (scan === driveScan.current) setProbeResult({ drive: selectedDrive, probe: null });
+    } catch (err) {
+      if (scan !== driveScan.current) return;
+      setProbeResult({ drive: selectedDrive, probe: null, error: String(err) });
+      setStatusNotice({ kind: "error", text: String(err) });
+    }
+  }, [selectedDrive]);
 
   const addLayer = useCallback(
     (layer: StudioLayer, fit = true) => {
@@ -1750,13 +1670,21 @@ export function App() {
   const savedDocument = useRef(doc);
   const activeDocument = useRef(doc);
   useLayoutEffect(() => { activeDocument.current = doc; }, [doc]);
+  const activeDvdFrame = useRef(dvdFrame);
+  useLayoutEffect(() => { activeDvdFrame.current = dvdFrame; }, [dvdFrame]);
 
   const switchProject = useCallback(async (nextDoc: StudioDocument) => {
     const current = activeDocument.current;
+    const files = activeMedia.current;
     try {
-      if (savedDocument.current !== current && !(await confirmDiscardProject(current.title))) return false;
+      if ((savedDocument.current !== current || files.mediaFiles.length || files.diskMixtapeFiles.length) &&
+          !(await confirmDiscardProject(current.title))) return false;
       // Do not discard a newer edit or switch while a confirmation was open.
-      if (activeDocument.current !== current) return false;
+      if (activeDocument.current !== current || activeMedia.current !== files) return false;
+      setMixtapeThemePrompt("");
+      setActiveAnimFrame(0);
+      setAutoRock(false);
+      setWorkspaceMode("design");
       savedDocument.current = nextDoc;
       dispatchDoc({ type: "open", doc: nextDoc });
       return true;
@@ -1766,122 +1694,32 @@ export function App() {
     }
   }, []);
 
+  const handleOpenProjectPath = useCallback(
+    async (path: string) => {
+      try {
+        const nextDoc = await restoreDocument(await loadProject(path), loadDriveSmartTrim());
+        if (!(await switchProject(nextDoc))) return;
+        selectLayer(nextDoc.layers[0]?.id ?? null);
+        setShowHome(false);
+        setStatusNotice({ kind: "ok", text: `Opened ${nextDoc.title} (${nextDoc.layers.length} layers).` });
+      } catch (error) {
+        setStatusNotice({ kind: "error", text: String(error) });
+      }
+    },
+    [selectLayer, switchProject],
+  );
+
   const handleOpenProject = useCallback(
     async (pickFolder = false) => {
       closePopovers();
       try {
         const path = await pickOpenProjectPath(pickFolder);
-        if (!path) return;
-        const loaded = await loadProject(path);
-        const restoredLayers: StudioLayer[] = [];
-        for (const l of loaded.layers) {
-          const baseLayer: StudioLayer = {
-            id: l.id || nextLayerId(),
-            name: l.name || "Layer",
-            kind:
-              l.kind === "curvedText3D"
-                ? "curvedText3D"
-                : l.kind === "design2D"
-                  ? "design2D"
-                  : "model3D",
-            isVisible: l.isVisible ?? true,
-            fillMode: l.fillMode === "cover" ? "cover" : "ring",
-            radiusMm: l.radiusMm ?? 41,
-            angleDeg: l.angleDeg ?? 90,
-            scale: l.scale ?? 10,
-            rotationDeg: l.rotationDeg ?? 0,
-            yaw3DDeg: l.yaw3DDeg ?? 0,
-            pitch3DDeg: l.pitch3DDeg ?? 0,
-            roll3DDeg: l.roll3DDeg ?? 0,
-            depthScale: l.depthScale ?? 1,
-            zOffsetMm: l.zOffsetMm ?? 0,
-            curveAroundDisc: l.curveAroundDisc ?? l.kind === "curvedText3D",
-            curveStrength: l.curveStrength ?? 1,
-            carrierPeriodUm: l.carrierPeriodUm ?? 1.19,
-            spectralTint: (l.spectralTint as SpectralTint) || "neutral",
-            stereoViewMask: l.stereoViewMask ?? 0xff,
-            ...groupFields(l),
-            symmetryMode: (l.symmetryMode as SymmetryMode) || "none",
-            repeatCount: l.repeatCount ?? 1,
-            symmetrySpacing: l.symmetrySpacing ?? 1,
-            coverZoom: l.coverZoom ?? 1,
-            coverOffsetXMm: l.coverOffsetXMm ?? 0,
-            coverOffsetYMm: l.coverOffsetYMm ?? 0,
-            modelId: (l.modelId as ShapeId) || "star",
-            objText: l.objText,
-            text: l.text ? { ...l.text, arcSpanDeg: l.text.arcSpanDeg ?? undefined } : undefined,
-            imageDataUrl: l.imageDataUrl,
-          };
-          if (baseLayer.kind === "model3D" && l.objText) {
-            try {
-              baseLayer.customMesh = parseObjMesh(l.objText, baseLayer.name);
-            } catch {
-              // Fall back to starter shape
-            }
-          }
-          if (baseLayer.kind === "design2D" && l.imageDataUrl) {
-            try {
-              const ras = await rasterizeImageDataUrl(l.imageDataUrl);
-              baseLayer.imageWidth = ras.width;
-              baseLayer.imageHeight = ras.height;
-              baseLayer.imageLuma = ras.luma;
-              baseLayer.imageAlpha = ras.alpha;
-            } catch {
-              // Ignore invalid bitmap data
-            }
-          }
-          restoredLayers.push(baseLayer);
-        }
-
-        const nextDoc: StudioDocument = {
-          title: loaded.title || "Untitled HoloDisc",
-          format:
-            loaded.discFormat === "cdr700" || loaded.mediaPreset === "cdR700"
-              ? "cdr700"
-              : loaded.discFormat === "dvdr47" || loaded.mediaPreset === "dvdR47" ? "dvdr" : "bdr",
-          mediaPreset: (loaded.mediaPreset as MediaPreset) || "cmcmagBA5",
-          renderStyle:
-            loaded.renderStyle === "sculpted3D" || loaded.renderStyle === "crispHologram"
-              ? loaded.renderStyle
-              : "stereoParallax3D",
-          stereoViewPreset: parseStereoViewPreset(loaded.stereoViewPreset) ?? "continuousFullBand8",
-          stereoProjection: parseStereoProjectionMode(loaded.stereoProjectionMode),
-          // A project without the field takes the Settings → Optical Drive Smart Trim default.
-          smartTrimOuterBlank:
-            typeof loaded.trimUnusedOuterMargin === "boolean"
-              ? loaded.trimUnusedOuterMargin
-              : loadDriveSmartTrim(),
-          tileGrid: loaded.tileGrid
-            ? normalizeTileGrid(loaded.tileGrid as Partial<TileGridConfig>)
-            : undefined,
-          views: Math.max(4, Math.min(24, loaded.views || 16)),
-          lightElevationDeg: Math.max(5, Math.min(85, loaded.lightElevationDeg || 35)),
-          lightAzimuthDeg: loaded.lightAzimuthDeg ?? 225,
-          spiralShearTrimDeg: loaded.spiralShearTrimDeg ?? 0,
-          span:
-            loaded.discSpan === "lab" ||
-            loaded.discSpan === "band" ||
-            loaded.discSpan === "track" ||
-            loaded.discSpan === "quickRing" ||
-            loaded.discSpan === "halfDisc" ||
-            loaded.discSpan === "full"
-              ? loaded.discSpan
-              : "full",
-          layers: normalizeGroups(restoredLayers),
-        };
-        if (!(await switchProject(nextDoc))) return;
-        setSelectedLayerId(restoredLayers[0]?.id ?? null);
-        setSelectedLayerIds(restoredLayers[0] ? [restoredLayers[0].id] : []);
-        setShowHome(false);
-        setStatusNotice({
-          kind: "ok",
-          text: `Opened ${nextDoc.title} (${restoredLayers.length} layers).`,
-        });
-      } catch (err) {
-        setStatusNotice({ kind: "error", text: String(err) });
+        if (path) await handleOpenProjectPath(path);
+      } catch (error) {
+        setStatusNotice({ kind: "error", text: String(error) });
       }
     },
-    [closePopovers, switchProject],
+    [closePopovers, handleOpenProjectPath],
   );
 
   const handleSaveProject = useCallback(async () => {
@@ -1911,205 +1749,9 @@ export function App() {
     }
   }, [doc, closePopovers, refreshSavedProjects]);
 
-  const handleOpenProjectPath = useCallback(
-    async (path: string) => {
-      try {
-        const loaded = await loadProject(path);
-        const restoredLayers: StudioLayer[] = [];
-        for (const l of loaded.layers) {
-          const baseLayer: StudioLayer = {
-            id: l.id || nextLayerId(),
-            name: l.name || "Layer",
-            kind:
-              l.kind === "curvedText3D"
-                ? "curvedText3D"
-                : l.kind === "design2D"
-                  ? "design2D"
-                  : "model3D",
-            isVisible: l.isVisible ?? true,
-            fillMode: l.fillMode === "cover" ? "cover" : "ring",
-            radiusMm: l.radiusMm ?? 41,
-            angleDeg: l.angleDeg ?? 90,
-            scale: l.scale ?? 10,
-            rotationDeg: l.rotationDeg ?? 0,
-            yaw3DDeg: l.yaw3DDeg ?? 0,
-            pitch3DDeg: l.pitch3DDeg ?? 0,
-            roll3DDeg: l.roll3DDeg ?? 0,
-            depthScale: l.depthScale ?? 1,
-            zOffsetMm: l.zOffsetMm ?? 0,
-            curveAroundDisc: l.curveAroundDisc ?? l.kind === "curvedText3D",
-            curveStrength: l.curveStrength ?? 1,
-            carrierPeriodUm: l.carrierPeriodUm ?? 1.19,
-            spectralTint: (l.spectralTint as SpectralTint) || "neutral",
-            stereoViewMask: l.stereoViewMask ?? 0xff,
-            ...groupFields(l),
-            symmetryMode: (l.symmetryMode as SymmetryMode) || "none",
-            repeatCount: l.repeatCount ?? 1,
-            symmetrySpacing: l.symmetrySpacing ?? 1,
-            coverZoom: l.coverZoom ?? 1,
-            coverOffsetXMm: l.coverOffsetXMm ?? 0,
-            coverOffsetYMm: l.coverOffsetYMm ?? 0,
-            modelId: (l.modelId as ShapeId) || "star",
-            objText: l.objText,
-            text: l.text ? { ...l.text, arcSpanDeg: l.text.arcSpanDeg ?? undefined } : undefined,
-            imageDataUrl: l.imageDataUrl,
-          };
-          if (baseLayer.kind === "model3D" && l.objText) {
-            try {
-              baseLayer.customMesh = parseObjMesh(l.objText, baseLayer.name);
-            } catch {
-              // fallback
-            }
-          }
-          if (baseLayer.kind === "design2D" && l.imageDataUrl) {
-            try {
-              const ras = await rasterizeImageDataUrl(l.imageDataUrl);
-              baseLayer.imageWidth = ras.width;
-              baseLayer.imageHeight = ras.height;
-              baseLayer.imageLuma = ras.luma;
-              baseLayer.imageAlpha = ras.alpha;
-            } catch {
-              // ignore
-            }
-          }
-          restoredLayers.push(baseLayer);
-        }
-        const nextDoc: StudioDocument = {
-          title: loaded.title || "Untitled HoloDisc",
-          format:
-            loaded.discFormat === "cdr700" || loaded.mediaPreset === "cdR700"
-              ? "cdr700"
-              : loaded.discFormat === "dvdr47" || loaded.mediaPreset === "dvdR47" ? "dvdr" : "bdr",
-          mediaPreset: (loaded.mediaPreset as MediaPreset) || "cmcmagBA5",
-          renderStyle:
-            loaded.renderStyle === "sculpted3D" || loaded.renderStyle === "crispHologram"
-              ? loaded.renderStyle
-              : "stereoParallax3D",
-          stereoViewPreset: parseStereoViewPreset(loaded.stereoViewPreset) ?? "continuousFullBand8",
-          stereoProjection: parseStereoProjectionMode(loaded.stereoProjectionMode),
-          // A project without the field takes the Settings → Optical Drive Smart Trim default.
-          smartTrimOuterBlank:
-            typeof loaded.trimUnusedOuterMargin === "boolean"
-              ? loaded.trimUnusedOuterMargin
-              : loadDriveSmartTrim(),
-          tileGrid: loaded.tileGrid
-            ? normalizeTileGrid(loaded.tileGrid as Partial<TileGridConfig>)
-            : undefined,
-          views: Math.max(4, Math.min(24, loaded.views || 16)),
-          lightElevationDeg: Math.max(5, Math.min(85, loaded.lightElevationDeg || 35)),
-          lightAzimuthDeg: loaded.lightAzimuthDeg ?? 225,
-          spiralShearTrimDeg: loaded.spiralShearTrimDeg ?? 0,
-          span:
-            loaded.discSpan === "lab" ||
-            loaded.discSpan === "band" ||
-            loaded.discSpan === "track" ||
-            loaded.discSpan === "quickRing" ||
-            loaded.discSpan === "halfDisc" ||
-            loaded.discSpan === "full"
-              ? loaded.discSpan
-              : "full",
-          layers: normalizeGroups(restoredLayers),
-        };
-        if (!(await switchProject(nextDoc))) return;
-        selectLayer(restoredLayers[0]?.id ?? null, false);
-        setShowHome(false);
-        setStatusNotice({ kind: "ok", text: `Opened ${nextDoc.title}.` });
-      } catch (err) {
-        setStatusNotice({ kind: "error", text: String(err) });
-      }
-    },
-    [selectLayer, switchProject],
-  );
-
-  const buildNativeStreamSpec = useCallback(async (overrideClusters?: number, profile?: DriveProfile): Promise<HologramStreamSpec> => {
-    if (!isoPlan) throw new Error("ISO plan is unavailable.");
-    // A drive profile is scoped to this burn. ISO exports and saved projects keep their own settings.
-    const source = profile ? { ...doc, mediaPreset: profile.mediaPreset, spiralShearTrimDeg: profile.spiralShearTrimDeg } : doc;
-    const coverage = profile ? planIso({
-      ...studioStock(source), mode: "hologram", format: source.format, clusters: targetClusters,
-      volumeId: source.title, mediaPosition,
-    }).coveredRadiusMm : isoPlan.coveredRadiusMm;
-    const effectiveClusters = overrideClusters ?? targetClusters;
-    // Generate cluster 0 (64 KiB ISO-9660 volume descriptors) in <1 ms;
-    // native Rust CHoloDiscFast streams clusters 1..totalClusters directly in RAM at >400 MB/s.
-    let cluster0: Uint8Array | null = null;
-    for await (const chunk of generateIsoClustersAsync({
-      ...studioStock(source),
-      mode: "hologram",
-      format: doc.format,
-      clusters: effectiveClusters,
-      field,
-      volumeId: doc.title,
-      media: [],
-      mediaPosition,
-    })) {
-      cluster0 = chunk.bytes;
-      break;
-    }
-    if (!cluster0) throw new Error("Failed to build ISO-9660 cluster 0 metadata.");
-
-    const lut = doc.format === "cdr700"
-      ? undefined
-      : buildOpticalLutPayload(source, field, animationConfig, { burnMaster: true });
-    const fieldGeometry = lut ?? field;
-    const fieldSource = lut?.centerBrightness ?? field.field;
-    const fieldU8 = new Array<number>(fieldSource.length);
-    for (let i = 0; i < fieldSource.length; i++) {
-      fieldU8[i] = Math.max(0, Math.min(255, Math.round(fieldSource[i] * 255)));
-    }
-
-    const directPhysicalTrim =
-      Boolean(doc.smartTrimOuterBlank) &&
-      doc.span === "full" &&
-      overrideClusters === undefined;
-    return {
-      format: doc.format,
-      totalClusters: effectiveClusters,
-      radialBins: fieldGeometry.radialBins,
-      angularBins: fieldGeometry.angularBins,
-      rMinMm: fieldGeometry.rMinMm,
-      rMaxMm: fieldGeometry.rMaxMm,
-      // Direct physical radius mapping when Smart Trim truncates trailing blank rings so artwork stays true-to-scale.
-      rCov0Mm: directPhysicalTrim ? fieldGeometry.rMinMm : coverage[0],
-      rCov1Mm: directPhysicalTrim ? fieldGeometry.rMaxMm : coverage[1],
-      usesDirectPhysicalRadius,
-      carrierBytes: field.cell ? [...field.cell.carrier.bytes] : [0xaa],
-      fillerBytes: field.cell ? [...field.cell.filler.bytes] : [0x00],
-      fieldU8,
-      metadataCluster0: Array.from(cluster0),
-      ...(lut ? {
-        cellKind: Array.from(lut.cellKind),
-        cellByte: Array.from(lut.cellByte),
-        cellStep: Array.from(lut.cellStep),
-        cellCarrierOffset: lut.cellCarrierOffset ? Array.from(lut.cellCarrierOffset) : undefined,
-        cellCarrierLen: lut.cellCarrierLen ? Array.from(lut.cellCarrierLen) : undefined,
-        carrierPool: lut.carrierPool ? Array.from(lut.carrierPool) : undefined,
-        animCarrierCount: lut.hasAnimation ? lut.animCarrierCount : undefined,
-        animPatternCount: lut.hasAnimation ? lut.animPatternCount : undefined,
-        animPatternIndex: lut.hasAnimation ? Array.from(lut.animPatternIndex) : undefined,
-        animPatternWeights: lut.hasAnimation ? Array.from(lut.animPatternWeights) : undefined,
-        animCarrierOffsets: lut.hasAnimation ? Array.from(lut.animCarrierOffsets) : undefined,
-        animCarrierLens: lut.hasAnimation ? Array.from(lut.animCarrierLens) : undefined,
-        animCarrierPool: lut.hasAnimation ? Array.from(lut.animCarrierPool) : undefined,
-        animCarrierPeriodsUm: lut.hasAnimation ? Array.from(lut.animCarrierPeriodsUm) : undefined,
-        useViterbiTrellis: lut.useViterbiTrellis,
-        stereoCosineWarp: lut.stereoCosineWarp,
-        stereoSectorCount: lut.stereoSectorCount,
-        stereoSectorCenterRad: lut.stereoSectorCenterRad,
-        trellisDarkPeriodUm: lut.trellisDarkPeriodUm,
-        trellisBlockGroup: lut.trellisBlockGroup,
-        stereoMaxBasePeriodUm: lut.stereoMaxBasePeriodUm,
-      } : {}),
-      mediaPreset: source.mediaPreset,
-      spiralShearTrimDeg: source.spiralShearTrimDeg,
-      volumeId: doc.title || "HOLODISC",
-      mixtapeFiles: diskMixtapeFiles.length > 0 ? diskMixtapeFiles : undefined,
-      mediaPosition,
-    };
-  }, [isoPlan, doc, targetClusters, field, animationConfig, diskMixtapeFiles, mediaPosition, usesDirectPhysicalRadius]);
-
   const streamIsoToPath = useCallback(
-    async (targetPath: string, profile?: DriveProfile): Promise<string> => {
+    async (targetPath: string, image: StudioImage): Promise<string> => {
+      const { doc, field, clusters, mediaFiles, mediaPosition } = image;
       const openedPath = await createIsoStream(targetPath);
       try {
         let written = 0;
@@ -2129,13 +1771,13 @@ export function App() {
         };
 
         for await (const chunk of generateIsoClustersAsync({
-          ...studioStock(profile ? { ...profile, format: doc.format } : doc),
+          ...studioStock(doc),
           mode: "hologram",
           format: doc.format,
-          clusters: targetClusters,
+          clusters,
           field,
           volumeId: doc.title,
-          radialMapping: usesDirectPhysicalRadius ? "physical" : "compressed",
+          radialMapping: usesDirectCdRadius(doc) ? "physical" : "compressed",
           media: mediaFiles,
           mediaPosition,
         })) {
@@ -2144,7 +1786,7 @@ export function App() {
           written++;
           if (batch.length >= 16) {
             await flushBatch();
-            setBusyMessage(`Encoding optical ISO (${written} / ${targetClusters} clusters)...`);
+            setBusyMessage(`Encoding optical ISO (${written} / ${clusters} clusters)...`);
           }
         }
         await flushBatch();
@@ -2153,12 +1795,12 @@ export function App() {
       }
       return openedPath;
     },
-    [doc.format, doc.title, doc.mediaPreset, doc.spiralShearTrimDeg, targetClusters, field, mediaFiles, mediaPosition, usesDirectPhysicalRadius],
+    [],
   );
 
   const handleExportIso = useCallback(async () => {
     closePopovers();
-    if (!isoPlan) return;
+    if (!isoPlan || !studioImage || studioImage.emptyDvd) return;
     setStatusNotice(null);
     if (!isTauriRuntime()) {
       setBusyMessage("Generating preview ISO...");
@@ -2195,8 +1837,8 @@ export function App() {
       try {
         const outPath =
           mediaFiles.length === 0
-            ? await exportHologramIso(savePath, await buildNativeStreamSpec())
-            : await streamIsoToPath(savePath);
+            ? await exportHologramIso(savePath, await buildNativeStreamSpec(studioImage))
+            : await streamIsoToPath(savePath, studioImage);
         updateJob(jobId, { status: "done", progress: 100, detail: `Saved ${outPath}` });
         setStatusNotice({ kind: "ok", text: `Exported ISO image to ${outPath}` });
       } catch (innerErr) {
@@ -2215,7 +1857,7 @@ export function App() {
     field,
     mediaFiles,
     mediaPosition,
-    buildNativeStreamSpec,
+    studioImage,
     streamIsoToPath,
     enqueueJob,
     updateJob,
@@ -2225,8 +1867,7 @@ export function App() {
     if (isTauriRuntime()) {
       try {
         const picked = await pickMixtapePaths();
-        if (picked.length > 0) {
-          setDiskMixtapeFiles((prev) => [...prev, ...picked]);
+        if (picked.length > 0 && updateMedia({ diskMixtapeFiles: [...diskMixtapeFiles, ...picked] })) {
           setStatusNotice({
             kind: "ok",
             text: `Added ${picked.length} disk file(s) for zero-RAM Mixtape streaming.`,
@@ -2237,8 +1878,9 @@ export function App() {
       }
       return;
     }
+    browserPickerTarget.current = media;
     mixtapeInputRef.current?.click();
-  }, []);
+  }, [diskMixtapeFiles, media, updateMedia]);
 
   const handleDropFiles = useCallback(
     (files: File[]) => {
@@ -2270,14 +1912,24 @@ export function App() {
     [importMeshFromFile, importImageFromFile],
   );
 
+  function handleCancelBurn() {
+    const controller = activeBurn.current;
+    if (!controller || controller.signal.aborted) return;
+    controller.abort();
+    void cancelBurn().catch((err) => setStatusNotice({ kind: "error", text: String(err) }));
+  }
+
   async function handleDriveTest(burnSpeed: BurnSpeed, key: string | null) {
-    const drive = drives.find((candidate) => candidate.id === selectedDriveId);
-    if (doc.format !== "bdr" || !drive || drive.isVirtual ||
+    const drive = selectedDrive;
+    if (activeBurn.current || !readiness.canStart || doc.format !== "bdr" || !drive || drive.isVirtual ||
         !probe?.ready || !probe.isBlank || probe.profile !== 0x41 || burnSpeed === "max" || busyMessage || burnProgress) return;
+    const controller = new AbortController();
+    activeBurn.current = controller;
     let clusters = 0;
     try {
       const chosen = await chooseDriveTest(drive.displayName, burnSpeed, key);
       if (!chosen) return;
+      setProbeResult({ drive, probe: null });
       clusters = chosen.clusters;
       setDriveTest({ key: chosen.parallax ? null : key, mediaPreset: chosen.mediaPreset, tag: chosen.tag });
       setBurnProjectTitle(chosen.label);
@@ -2291,26 +1943,28 @@ export function App() {
         throw new Error("The drive or disc changed. Refresh the drive before burning.");
       }
       const result = await burnIsoFile(selectedDriveId, chosen.path, burnSpeed, ejectAfter,
-        (progress) => { setBusyMessage(null); setBurnProgress(progress); }, false, "bdr", chosen.tag, key);
+        (progress) => { setBusyMessage(null); setBurnProgress(progress); }, false, "bdr", chosen.tag, key, controller.signal, probe);
       setBurnProgress(result);
     } catch (error) {
+      const cancelled = controller.signal.aborted && error === controller.signal.reason;
       setBurnProgress({
-        stage: "failed", clustersWritten: 0, totalClusters: clusters, bytesWritten: 0,
+        stage: cancelled ? "cancelled" : "failed", clustersWritten: 0, totalClusters: clusters, bytesWritten: 0,
         totalBytes: clusters * 65536, radiusMm: 24, speedMbS: 0, elapsedSecs: 0,
-        usedWrite10Fallback: false, message: String(error),
+        usedWrite10Fallback: false, message: cancelled ? "Cancelled before writing. The disc is unchanged." : String(error),
       });
-    } finally { setBusyMessage(null); }
+    } finally {
+      activeBurn.current = null;
+      setBusyMessage(null);
+    }
   }
 
   // `burnSpeed` is the speed the Burn sheet shows for the selected drive (its effective speed), so
   // a speed the drive cannot use never rewrites the saved Settings default in `speed`.
   const handleStartBurn = useCallback(
-    async (burnSpeed: BurnSpeed, overrideClusters?: number, profile?: DriveProfile) => {
-      if (!isoPlan) return;
+    async (burnSpeed: BurnSpeed, profile?: DriveProfile, spokes = false) => {
+      if (activeBurn.current || busyMessage || burnProgress || !readiness.canStart) return;
       setStatusNotice(null);
-      setBurnProgress(null);
-      setDriveTest(null);
-      setBurnProjectTitle(doc.title || "HOLODISC");
+      clearBurnSession();
 
       if (!isTauriRuntime()) {
         setStatusNotice({
@@ -2320,7 +1974,28 @@ export function App() {
         return;
       }
 
+      // Freeze the selected job before any asynchronous drive check. Studio can stay editable.
+      let image: StudioImage | null;
       try {
+        image = imageForSubmission(doc, studioImage, spokes, profile);
+      } catch (error) {
+        setStatusNotice({ kind: "error", text: String(error) });
+        return;
+      }
+      if (!image) return;
+      if (image.dvdFrame !== undefined) setAutoRock(false);
+      const controller = new AbortController();
+      activeBurn.current = controller;
+      // Discard the old blank-disc status for every outcome, even a failed
+      // partial burn. Keep the captured probe for the final native comparison.
+      if (selectedDrive && !selectedDrive.isVirtual) setProbeResult({ drive: selectedDrive, probe: null });
+      const onProgress = (progress: BurnProgress) => {
+        setBusyMessage(null);
+        setBurnProgress(progress);
+      };
+      try {
+        setSubmittedImage(image);
+        setBurnProjectTitle(image.doc.title || "HOLODISC");
         if (profile) {
           setBusyMessage("Checking the drive and disc…");
           const current = (await listDrives()).find((drive) => drive.id === selectedDriveId);
@@ -2329,81 +2004,84 @@ export function App() {
             throw new Error("The drive or disc changed. Refresh the drive before burning.");
           }
         }
+        controller.signal.throwIfAborted();
         let result: BurnProgress;
-        if (mediaFiles.length === 0) {
+        if (image.mediaFiles.length === 0) {
           // Direct native Rust CHoloDiscFast + disk-streaming Mixtape into Win32 SPTI / Linux SG_IO.
           setBusyMessage("Starting optical stream...");
-          const spec = await buildNativeStreamSpec(overrideClusters, profile);
-          setBusyMessage(null);
+          const spec = await buildNativeStreamSpec(image);
           result = await burnHologramStream(
             selectedDriveId,
             spec,
             burnSpeed,
             ejectAfter,
-            (progress) => setBurnProgress(progress),
+            onProgress,
             profile?.key,
+            controller.signal,
+            probe,
           );
         } else {
           setBusyMessage("Packing Hybrid Mixtape ISO stream...");
-          const tempIso = await streamIsoToPath("", profile);
-          setBusyMessage(null);
+          const tempIso = await streamIsoToPath("", image);
           result = await burnIsoFile(
             selectedDriveId,
             tempIso,
             burnSpeed,
             ejectAfter,
-            (progress) => setBurnProgress(progress),
+            onProgress,
             true,
-            doc.format,
+            image.doc.format,
             undefined,
             profile?.key,
+            controller.signal,
+            probe,
           );
         }
         setBurnProgress(result);
-        if (result.stage === "completed" && isTileWallActive(doc.tileGrid)) {
-          const doneLabel = tileLabel(doc.tileGrid.activeCol, doc.tileGrid.activeRow);
-          setDoc((prev) => {
-            if (!isTileWallActive(prev.tileGrid)) return prev;
-            return {
-              ...prev,
-              tileGrid: {
-                ...prev.tileGrid,
-                tileStatus: {
-                  ...prev.tileGrid.tileStatus,
-                  [doneLabel]: "burned",
-                },
-              },
-            };
-          });
+        const tile = spokes ? null : completedTileUpdate(doc, selectedDrive, result.stage);
+        if (tile && activeDocument.current === doc && activeDvdFrame.current === image.dvdFrame) {
+          setDoc(tile.apply);
+          setCompletedTile(tile.written);
         }
         setStatusNotice({
           kind: result.stage === "completed" ? "ok" : "info",
           text: result.message,
         });
       } catch (err) {
-        const msg = String(err);
+        const cancelled = controller.signal.aborted && err === controller.signal.reason;
+        const isVirtual = selectedDriveId.startsWith("virtual://");
+        const msg = !cancelled ? String(err) : isVirtual
+          ? "Dry run cancelled. No disc was written."
+          : "Cancelled before writing. The disc is unchanged.";
         setBurnProgress((prev) => ({
-          stage: "failed",
+          isVirtual,
+          stage: cancelled ? "cancelled" : "failed",
           clustersWritten: prev?.clustersWritten ?? 0,
-          totalClusters: prev?.totalClusters ?? Math.floor(isoPlan.totalBytes / 65536),
+          totalClusters: prev?.totalClusters ?? image.plan.clusters,
           bytesWritten: prev?.bytesWritten ?? 0,
-          totalBytes: prev?.totalBytes ?? isoPlan.totalBytes,
-          radiusMm: prev?.radiusMm ?? 24.0,
+          totalBytes: prev?.totalBytes ?? image.plan.totalBytes,
+          radiusMm: prev?.radiusMm ?? image.plan.coveredRadiusMm[0],
           speedMbS: 0,
           elapsedSecs: prev?.elapsedSecs ?? 0,
           usedWrite10Fallback: prev?.usedWrite10Fallback ?? false,
           message: msg,
         }));
-        setStatusNotice({ kind: "error", text: msg });
+        setStatusNotice({ kind: cancelled ? "info" : "error", text: msg });
       } finally {
+        activeBurn.current = null;
         setBusyMessage(null);
       }
     },
     [
-      isoPlan,
-      doc.title,
-      mediaFiles.length,
-      buildNativeStreamSpec,
+      studioImage,
+      busyMessage,
+      burnProgress,
+      readiness.canStart,
+      selectedDrive,
+      probe,
+      doc,
+      clearBurnSession,
+      setDoc,
       streamIsoToPath,
       selectedDriveId,
       ejectAfter,
@@ -2412,6 +2090,13 @@ export function App() {
 
   const isBurning =
     burnProgress !== null && !["completed", "cancelled", "failed"].includes(burnProgress.stage);
+
+  // Recheck on entry and between tiles. Keep the drive untouched during a burn
+  // and while the completion sheet is showing the result of the previous disc.
+  const needsDriveCheck = showBurnSheet && !burnProgress && !busyMessage;
+  useLayoutEffect(() => {
+    if (needsDriveCheck) void refreshDrives();
+  }, [needsDriveCheck, refreshDrives]);
 
   /**
    * Single entry point that opens the Burn sheet (Burn pill, drive menu, Ctrl+B, queue drawer).
@@ -2621,7 +2306,9 @@ export function App() {
           return;
         }
       }
-      if (mod && lower === "b" && !editing && !anyModalOpen && isoPlan) {
+      // The setup sheet can change media or run a separate calibration even
+      // when the current artwork and files do not fit. Only submission needs a plan.
+      if (mod && lower === "b" && !editing && !anyModalOpen) {
         e.preventDefault();
         openBurnSheet();
         return;
@@ -2633,7 +2320,7 @@ export function App() {
       }
       if (mod && lower === "j" && !editing && !anyModalOpen) {
         e.preventDefault();
-        void ejectDrive(selectedDriveId);
+        void handleEjectDrive();
         return;
       }
       if (mod && lower === "n" && !editing && !anyModalOpen) {
@@ -2659,12 +2346,7 @@ export function App() {
       }
       if (mod && e.key === "0" && !editing && !anyModalOpen) {
         e.preventDefault();
-        setAutoSpin(false);
-        setAutoRock(false);
-        setSpinDeg(0);
-        setCameraAxisLock("free");
-        setStereoEye("center");
-        applyViewingPreset(viewingPresetId);
+        resetCamera();
         return;
       }
       if (mod && !e.shiftKey && !editing && !anyModalOpen && (e.key === "1" || e.key === "2" || e.key === "3")) {
@@ -2759,9 +2441,8 @@ export function App() {
     commitDoc,
     selectLayer,
     addLayer,
-    applyViewingPreset,
-    viewingPresetId,
-    selectedDriveId,
+    resetCamera,
+    handleEjectDrive,
     selectedLayer,
     selectedLayerIds,
     doc.layers,
@@ -2793,10 +2474,12 @@ export function App() {
     closeReviewModal,
   ]);
 
-  const handleSelectMacosTemplate = async (nextDoc: StudioDocument) => {
+  const handleSelectMacosTemplate = async (nextDoc: StudioDocument, source: "template" | "calibration" = "template") => {
     const template = withDriveSmartTrimDefault(nextDoc);
     if (showHome) {
       if (!(await switchProject(template))) return;
+    } else if (source === "calibration") {
+      dispatchDoc({ type: "calibration", doc: template });
     } else {
       commitDoc(() => template);
     }
@@ -2812,7 +2495,7 @@ export function App() {
     if (showTemplatesPopover && !showHome) {
       const selected = templates.find((item) => item.id === pendingTemplate);
       if (!selected) return;
-      handleSelectMacosTemplate(selected.createDocument());
+      handleSelectMacosTemplate(selected.createDocument(), selected.id === "cdRWCalibrationSpoke" ? "calibration" : "template");
     }
     setPendingTemplate(null);
   }, [pendingTemplate, showTemplatesPopover, showHome, templates]);
@@ -2851,24 +2534,11 @@ export function App() {
   };
 
   // Drive badge state matching macOS top-right capsule
-  const selectedDrive = drives.find((d) => d.id === selectedDriveId) ?? null;
-  const isPhysicalDriveReady =
-    selectedDrive !== null && !selectedDrive.isVirtual && Boolean(probe?.ready) && Boolean(probe?.isBlank);
-  const burnPct =
-    burnProgress && burnProgress.totalClusters > 0
-      ? Math.round((burnProgress.clustersWritten / burnProgress.totalClusters) * 100)
-      : 0;
+  const isPhysicalDriveReady = !selectedDrive?.isVirtual && readiness.canStart;
+  const { preparing, percent: burnPct } = burnPhase(burnProgress);
   const driveStatusText = isBurning
-    ? `Burning ${burnPct}%`
-    : selectedDrive?.isVirtual
-      ? "Dry-Run Ready"
-      : selectedDrive
-        ? probe?.ready
-          ? probe.isBlank
-            ? `${probe.profileName} Ready`
-            : "Disc Not Blank"
-          : "Drive Empty"
-        : "Drive Empty";
+    ? preparing ? `Preparing ${burnPct}%` : `${burnProgress?.isVirtual ? "Dry run" : "Burning"} ${burnPct}%`
+    : readiness.label;
 
   // Radial disc map proportions (0 -> 60 mm physical disc)
   const coveredStartMm = isoPlan?.coveredRadiusMm[0] ?? 24;
@@ -2881,7 +2551,7 @@ export function App() {
   const selectedIndex = selectedLayer
     ? doc.layers.findIndex((l) => l.id === selectedLayer.id)
     : -1;
-  const animClarity = computeFrameClarity(animationConfig.frameCount, animationConfig.illuminant);
+  const animClarity = computeFrameClarity(motionFrameCount, animationConfig.illuminant);
 
   const groupIds = [...new Set(doc.layers.flatMap(layer => layer.groupId ? [layer.groupId] : []))];
   const copies = activeGroup?.groupRepeatCount ?? 1;
@@ -3042,6 +2712,7 @@ export function App() {
             const files = Array.from(e.target.files ?? []);
             e.target.value = "";
             if (files.length === 0) return;
+            const original = activeDocument.current;
             const frames: ImportedFlipbookFrame[] = [];
             for (const f of files.slice(0, 16)) {
               const dataUrl = await new Promise<string>((resolve) => {
@@ -3058,12 +2729,11 @@ export function App() {
                 alpha: ras.alpha,
               });
             }
-            setAnimationConfig((prev) => ({
-              ...prev,
-              mode: prev.mode === "static3D" ? "tiltFlipbook" : prev.mode,
-              frameCount: Math.max(2, Math.min(16, frames.length)),
-              importedFrames: frames,
-            }));
+            if (activeDocument.current !== original) return;
+            const next = attachFrames(original, frames, selectedLayerId);
+            commitDoc(prev => prev === original ? next : prev);
+            selectLayer(next.animation?.flipbookLayerId ?? null);
+            setActiveAnimFrame(0);
             setStatusNotice({ kind: "ok", text: `Loaded ${frames.length} flipbook frame(s).` });
           }}
         />
@@ -3075,13 +2745,13 @@ export function App() {
           onChange={(e) => {
             const picked = Array.from(e.target.files ?? []);
             e.target.value = "";
-            if (picked.length === 0) return;
-            Promise.all(
-              picked.map(async (f) => {
-                const bytes = new Uint8Array(await f.arrayBuffer());
-                return mediaFromBytes(f.name, bytes, new Date(f.lastModified));
-              }),
-            ).then((added) => setMediaFiles((prev) => [...prev, ...added]));
+            if (picked.length === 0 || browserPickerTarget.current !== media) return;
+            // History keeps File references. Read only the requested ISO slice.
+            updateMedia({ mediaFiles: [...mediaFiles, ...picked.map(f => ({
+              path: f.name, sizeBytes: f.size, mtime: new Date(f.lastModified),
+              readSlice: async (start: number, size: number) =>
+                new Uint8Array(await f.slice(start, start + size).arrayBuffer()),
+            }))] });
           }}
         />
       </div>
@@ -3256,7 +2926,7 @@ export function App() {
                 <button
                   type="button"
                   className="menu-item"
-                  disabled={!isoPlan || isBurning || busyMessage !== null}
+                  disabled={!isoPlan || studioImage?.emptyDvd || isBurning || busyMessage !== null}
                   onClick={() => void handleExportIso()}
                   aria-keyshortcuts="Control+E"
                 >
@@ -3402,7 +3072,7 @@ export function App() {
                     disabled={isBurning}
                     onClick={() => {
                       setShowDriveMenu(false);
-                      void ejectDrive(selectedDriveId);
+                      void handleEjectDrive();
                     }}
                     aria-keyshortcuts="Control+J"
                   >
@@ -3419,7 +3089,6 @@ export function App() {
             type="button"
             className={`burn-pill ${isBurning ? "burn-pill-active" : isPhysicalDriveReady ? "burn-pill-ready" : ""}`}
             onClick={() => openBurnSheet()}
-            disabled={!isoPlan}
           >
             <span>Burn Disc</span>
             <IconArrowUp size={12} />
@@ -3859,7 +3528,7 @@ export function App() {
                     className="template-popover-row"
                     aria-busy={pendingTemplate === tpl.id}
                     onClick={() => {
-                      if (tpl.id === "cdRWCalibrationSpoke") handleSelectMacosTemplate(createCdCalibrationDocument());
+                      if (tpl.id === "cdRWCalibrationSpoke") handleSelectMacosTemplate(createCdCalibrationDocument(), "calibration");
                       else setPendingTemplate(tpl.id);
                     }}
                   >
@@ -4003,6 +3672,7 @@ export function App() {
             />
           ) : (
             <OpticalDiscCanvas
+              cameraReset={cameraReset}
               burnSheetOpen={showBurnSheet}
               field={previewField}
               format={doc.format}
@@ -4075,9 +3745,9 @@ export function App() {
             coveredEndMm={coveredEndMm}
             jobs={queueJobs}
             onOpenBurnVisualizer={() => openBurnSheet({ viewSession: true })}
-            onCancelBurn={() => void cancelBurn()}
-            onEjectDrive={() => void ejectDrive(selectedDriveId)}
-            onDismissBurn={() => { setDriveTest(null); setBurnProgress(null); }}
+            onCancelBurn={handleCancelBurn}
+            onEjectDrive={() => void handleEjectDrive()}
+            onDismissBurn={clearBurnSession}
             onCancelJob={(id) => updateJob(id, { status: "cancelled", detail: "Cancelled" })}
             onDismissJob={dismissJob}
             onClearFinishedJobs={clearFinishedJobs}
@@ -4095,7 +3765,9 @@ export function App() {
                   : ""
             }`}
           >
-            <span>{statusNotice.text}</span>
+            <span role={statusNotice.kind === "error" ? "alert" : "status"} aria-atomic="true">
+              {statusNotice.text}
+            </span>
             <button
               type="button"
               className="icon-ghost"
@@ -4285,7 +3957,7 @@ export function App() {
                   <span className="dock-slider-label">
                     {animationConfig.mode === "static3D"
                       ? "Motion Off"
-                      : `Frame ${Math.min(activeAnimFrame + 1, animationConfig.frameCount)}/${animationConfig.frameCount}`}
+                      : `Frame ${Math.min(activeAnimFrame + 1, motionFrameCount)}/${motionFrameCount}`}
                   </span>
                   <input
                     type="range"
@@ -4299,7 +3971,7 @@ export function App() {
                       const nextTilt = Number(e.target.value);
                       setAutoRock(false);
                       setTiltDeg(nextTilt);
-                      const nFrames = Math.max(2, animationConfig.frameCount);
+                      const nFrames = Math.max(2, motionFrameCount);
                       const norm = (nextTilt + 25) / 50;
                       setActiveAnimFrame(Math.min(nFrames - 1, Math.max(0, Math.floor(norm * nFrames))));
                     }}
@@ -4356,7 +4028,7 @@ export function App() {
                   <IconFolderPlus size={13} />
                   <span>
                     {totalMixtapeCount > 0
-                      ? `${totalMixtapeCount} ${totalMixtapeCount === 1 ? "file" : "files"} · ${(mediaBytes / (1024 * 1024)).toFixed(1)} MB`
+                      ? `${totalMixtapeCount} ${totalMixtapeCount === 1 ? "file" : "files"} · ${formatBytes(mediaBytes)}`
                       : "Add Disc Files…"}
                   </span>
                 </button>
@@ -4417,15 +4089,8 @@ export function App() {
             <button
               type="button"
               className="dock-icon-btn"
-              onClick={() => {
-                setAutoSpin(false);
-                setAutoRock(false);
-                setSpinDeg(0);
-                setCameraAxisLock("free");
-                setStereoEye("center");
-                applyViewingPreset(viewingPresetId);
-              }}
-              title="Reset camera & light (Ctrl+0)"
+              onClick={resetCamera}
+              title="Reset camera (Ctrl+0)"
               aria-label="Reset camera"
             >
               <IconReset size={13} />
@@ -4486,14 +4151,14 @@ export function App() {
                   <button
                     type="button"
                     className={`mac-seg-btn ${mediaPosition === "inner" ? "mac-seg-active" : ""}`}
-                    onClick={() => setMediaPosition("inner")}
+                    onClick={() => mediaPosition !== "inner" && updateMedia({ mediaPosition: "inner" })}
                   >
                     Inner Ring
                   </button>
                   <button
                     type="button"
                     className={`mac-seg-btn ${mediaPosition === "outer" ? "mac-seg-active" : ""}`}
-                    onClick={() => setMediaPosition("outer")}
+                    onClick={() => mediaPosition !== "outer" && updateMedia({ mediaPosition: "outer" })}
                   >
                     Outer Ring
                   </button>
@@ -4554,7 +4219,7 @@ export function App() {
                             className="icon-ghost icon-danger"
                             title="Remove file"
                             onClick={() =>
-                              setDiskMixtapeFiles((prev) => prev.filter((_, i) => i !== idx))
+                              updateMedia({ diskMixtapeFiles: diskMixtapeFiles.filter((_, i) => i !== idx) })
                             }
                           >
                             <IconTrash size={12} />
@@ -4580,7 +4245,7 @@ export function App() {
                             className="icon-ghost icon-danger"
                             title="Remove file"
                             onClick={() =>
-                              setMediaFiles((prev) => prev.filter((_, i) => i !== idx))
+                              updateMedia({ mediaFiles: mediaFiles.filter((_, i) => i !== idx) })
                             }
                           >
                             <IconTrash size={12} />
@@ -4721,8 +4386,8 @@ export function App() {
 
                     <InspectorField
                       label="Frames"
-                      valueLabel={`${animationConfig.frameCount}`}
-                      canReset={animationConfig.frameCount !== 4}
+                      valueLabel={`${motionFrameCount}`}
+                      canReset={!hasImportedFrames && motionFrameCount !== 4}
                       onReset={() => setAnimationConfig((prev) => ({ ...prev, frameCount: 4 }))}
                     >
                       <input
@@ -4730,13 +4395,13 @@ export function App() {
                         min={2}
                         max={16}
                         step={1}
-                        value={animationConfig.frameCount}
-                        onChange={(e) =>
-                          setAnimationConfig((prev) => ({
-                            ...prev,
-                            frameCount: Number(e.target.value),
-                          }))
-                        }
+                        value={motionFrameCount}
+                        disabled={hasImportedFrames}
+                        title={hasImportedFrames ? "The imported images set the number of frames." : undefined}
+                        onChange={(e) => {
+                          const frameCount = Number(e.currentTarget.value);
+                          setAnimationConfig(prev => ({ ...prev, frameCount }));
+                        }}
                       />
                     </InspectorField>
 
@@ -4766,7 +4431,7 @@ export function App() {
                         Frame Clarity: <strong>{Math.round(animClarity.separationPercent)}%</strong>{" "}
                         ({animClarity.badge} · max {animClarity.recommendedMaxFrames})
                       </span>
-                      {animationConfig.frameCount > animClarity.recommendedMaxFrames && (
+                      {!hasImportedFrames && motionFrameCount > animClarity.recommendedMaxFrames && (
                         <button
                           type="button"
                           className="btn btn-compact"
@@ -4805,18 +4470,19 @@ export function App() {
 
                     <InspectorField
                       label="Frame Scrubber"
-                      valueLabel={`#${activeAnimFrame + 1} / ${animationConfig.frameCount}`}
+                      valueLabel={`#${activeAnimFrame + 1} / ${motionFrameCount}`}
                     >
                       <input
                         type="range"
                         min={0}
-                        max={Math.max(1, animationConfig.frameCount - 1)}
+                        max={Math.max(1, motionFrameCount - 1)}
                         step={1}
-                        value={Math.min(activeAnimFrame, animationConfig.frameCount - 1)}
+                        value={Math.min(activeAnimFrame, motionFrameCount - 1)}
                         onChange={(e) => {
                           const idx = Number(e.target.value);
+                          setAutoRock(false);
                           setActiveAnimFrame(idx);
-                          const frac = idx / Math.max(1, animationConfig.frameCount - 1);
+                          const frac = idx / Math.max(1, motionFrameCount - 1);
                           setTiltDeg(Math.round(-22 + frac * 44));
                         }}
                       />
@@ -6905,7 +6571,7 @@ export function App() {
                       <option value="full">
                         {fullCoverageLabel(doc.format)} {doc.format === "cdr700" ? "CD-R / CD-RW" : doc.format === "dvdr" ? "DVD-R (4.7 GB)" : "BD-R (25 GB)"}
                       </option>
-                      <option value="band">Lab test band (64 MB)</option>
+                      <option value="band">Lab test band (64 MiB)</option>
                     </select>
                   </InspectorField>
                 </section>
@@ -7122,18 +6788,20 @@ export function App() {
       <BurnSheetModal
         parallax={parallax}
         open={showBurnSheet}
-        title={doc.title}
-        field={field}
-        format={doc.format}
-        mediaPreset={doc.mediaPreset}
-        spiralShearTrimDeg={doc.spiralShearTrimDeg}
-        smartTrimOuterBlank={Boolean(doc.smartTrimOuterBlank)}
-        renderStyle={doc.renderStyle}
-        has3DModel={doc.layers.some((l) => l.isVisible && l.kind === "model3D")}
+        title={sheetDoc.title}
+        field={sheetImage?.preview.field ?? field}
+        dvdFrame={sheetImage?.dvdFrame}
+        emptyDvd={sheetImage?.emptyDvd}
+        format={sheetDoc.format}
+        mediaPreset={sheetDoc.mediaPreset}
+        spiralShearTrimDeg={sheetDoc.spiralShearTrimDeg}
+        smartTrimOuterBlank={Boolean(sheetDoc.smartTrimOuterBlank)}
+        renderStyle={sheetDoc.renderStyle}
+        has3DModel={sheetDoc.layers.some((l) => l.isVisible && l.kind === "model3D")}
         hasRadial3DTopArcMismatch={
-          doc.renderStyle === "stereoParallax3D" &&
-          (doc.stereoProjection ?? "uprightTopArc") === "uprightTopArc" &&
-          doc.layers.some(
+          sheetDoc.renderStyle === "stereoParallax3D" &&
+          (sheetDoc.stereoProjection ?? "uprightTopArc") === "uprightTopArc" &&
+          sheetDoc.layers.some(
             (l) =>
               l.isVisible &&
               l.fillMode !== "cover" &&
@@ -7141,22 +6809,23 @@ export function App() {
                 (l.groupRepeatCount ?? 1) >= 3),
           )
         }
-        span={doc.span}
-        isoPlan={isoPlan}
-        mediaBandMm={mediaBandMm}
+        span={sheetDoc.span}
+        isoPlan={sheetImage?.plan ?? null}
+        mediaBandMm={sheetImage?.preview.mediaBandMm ?? null}
         mediaBytes={mediaBytes}
         mediaPosition={mediaPosition}
         drives={drives}
         selectedDriveId={selectedDriveId}
         probe={probe}
+        probeError={probeError}
         speed={speed}
         ejectAfter={ejectAfter}
         busyMessage={busyMessage}
         burnProgress={burnProgress}
-        viewingInstruction={viewingInstructionFor(doc, animationConfig.mode)}
+        viewingInstruction={viewingInstructionFor(sheetDoc, (sheetDoc.animation ?? defaultMotion).mode)}
         isTauri={isTauriRuntime()}
         hostPlatform={hostPlatform}
-        tileGrid={wallActive ? doc.tileGrid : null}
+        tileGrid={wallActive && (!burnProgress || (completedTile === doc && sheetImage?.dvdFrame === dvdFrame)) ? doc.tileGrid : null}
         tileInfos={wallOverviewSurface?.tiles ?? []}
         onSelectTile={(col, row) => {
           updateTileGrid((g) => ({ ...g, activeCol: col, activeRow: row }));
@@ -7187,41 +6856,33 @@ export function App() {
         onSmartTrimChange={(enabled) =>
           commitDoc((prev) => ({ ...prev, smartTrimOuterBlank: enabled }))
         }
-        onPreviewCalibrationSpokes={() => {
+        onPreviewCalibrationSpokes={(profile) => {
           setShowBurnSheet(false);
-          handleSelectMacosTemplate(doc.format === "cdr700"
-            ? { ...createCdCalibrationDocument(), spiralShearTrimDeg: doc.spiralShearTrimDeg }
-            : createDocumentFromTemplate("calibration"));
+          void handleSelectMacosTemplate(createCalibrationDocument(profile ? { ...profile, format: doc.format } : doc), "calibration");
         }}
         driveTest={driveTest}
         onDriveTest={handleDriveTest}
-        onBurnCalibrationRing={
-          doc.format === "cdr700"
-            ? undefined
-            : (burnSpeed, profile) => {
-                void handleStartBurn(burnSpeed, doc.format === "dvdr" ? 6000 : 18000, profile);
-              }
-        }
+        onBurnCalibrationRing={doc.format === "cdr700" ? undefined :
+          (burnSpeed, profile) => void handleStartBurn(burnSpeed, profile, true)}
         onOpenReview={() => {
           setShowBurnSheet(false);
           setShowReviewModal(true);
         }}
         onUseStereo3D={() => commitDoc((prev) => ({ ...prev, renderStyle: "stereoParallax3D" }))}
         onUseRadial360={() => commitDoc((prev) => ({ ...prev, stereoProjection: "tangential" }))}
-        onSelectDrive={handleSelectDrive}
+        onSelectDrive={setSelectedDriveId}
         onRefreshDrives={() => void refreshDrives()}
-        onEjectDrive={() => void ejectDrive(selectedDriveId)}
+        onEjectDrive={() => void handleEjectDrive()}
         onSpeedChange={setSpeed}
         onEjectAfterChange={setEjectAfter}
         onExportIso={() => void handleExportIso()}
-        onStartBurn={(burnSpeed, profile) => void handleStartBurn(burnSpeed, undefined, profile)}
-        onCancelBurn={() => void cancelBurn()}
-        onClearBurnSession={() => { setDriveTest(null); setBurnProgress(null); }}
+        onStartBurn={(burnSpeed, profile) => void handleStartBurn(burnSpeed, profile)}
+        onCancelBurn={handleCancelBurn}
+        onClearBurnSession={clearBurnSession}
         onClose={() => {
           setShowBurnSheet(false);
           if (burnProgress && ["completed", "cancelled", "failed"].includes(burnProgress.stage)) {
-            setDriveTest(null);
-            setBurnProgress(null);
+            clearBurnSession();
           }
         }}
       />

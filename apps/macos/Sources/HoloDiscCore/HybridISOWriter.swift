@@ -378,6 +378,9 @@ public struct ISOCluster: Sendable, Hashable {
 
 public struct HybridISOWriter: Sendable {
     public var calibrationKey: DriveCalibrationKey?
+    /// Physical selection before rendering, independent of calibration or speed.
+    /// This is transient drive state and never goes into the ISO or project.
+    public var selectedDisc: DiscProbe.Selection?
     public let plan: HybridISOPlan
     public let project: DiscProject
     public let field: HologramField
@@ -404,9 +407,6 @@ public struct HybridISOWriter: Sendable {
         self.createdAt = createdAt
         self.cdCalibration = cdCalibration
         let trimsOuterMargin = project.trimUnusedOuterMargin && project.discSpan == .full
-        let hasCalibrationSpoke = project.discFormat == .cdr700 && project.layers.contains {
-            $0.isVisible && $0.name == DiscProject.cdRWCalibrationSpokeTitle
-        }
         let activeOuter = trimsOuterMargin ? field.activeOuterRadiusMm() : nil
         let total = project.discClusters(activeOuterRadiusMm: activeOuter, cdCalibration: cdCalibration)
         guard total <= project.discFormat.clustersPerLayer else { throw HybridISOError.exceedsLayer(clusters: total) }
@@ -466,13 +466,13 @@ public struct HybridISOWriter: Sendable {
         for f in tree.holoFiles {
             entries.append(.init(discPath: f.name, lba: f.lba, sizeBytes: f.sizeBytes, mediaIndex: nil))
         }
+        let map = project.radialMap(metadataClusters: metadataClusters, activeOuterRadiusMm: activeOuter,
+                                    cdCalibration: cdCalibration)
         plan = HybridISOPlan(
             volumeId: Self.volumeIdentifier(project.title), totalClusters: total, metadataEndLBA: layout.end,
             dataStartLBA: dataStart, mediaStartLBA: mediaStart, mediaEndLBA: mediaStart.map { $0 + mediaSectors },
             files: entries,
-            radialMap: project.radialMap(metadataClusters: metadataClusters, activeOuterRadiusMm: activeOuter,
-                                         cdCalibration: cdCalibration),
-            usesDirectPhysicalRadius: trimsOuterMargin || hasCalibrationSpoke,
+            radialMap: map, usesDirectPhysicalRadius: map.usesDirectPhysicalRadius,
             discFormat: project.discFormat
         )
     }

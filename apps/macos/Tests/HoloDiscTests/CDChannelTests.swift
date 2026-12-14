@@ -101,6 +101,7 @@ struct CDChannelTests {
         let writer = try HybridISOWriter(project: project, field: field)
         #expect(project.discSpan == .halfDisc)
         #expect(writer.plan.usesDirectPhysicalRadius)
+        #expect(writer.plan.radialMap.previewFieldRadii(field) == (35.0...45.0))
         #expect(writer.plan.totalClusters == CD.clusters(toRadius: band.upperBound))
 
         let etching = CDEtchingPlan(writer: writer)
@@ -127,6 +128,7 @@ struct CDChannelTests {
         project.layers[0].isVisible = false
         let hidden = try HybridISOWriter(project: project, field: field)
         #expect(!hidden.plan.usesDirectPhysicalRadius)
+        #expect(hidden.plan.radialMap.previewFieldRadii(field) == hidden.plan.radialMap.coveredRadiusMm)
     }
 
     @Test func streamedISOHasValidMetadataAndCalibratedEtching() throws {

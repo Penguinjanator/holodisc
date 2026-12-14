@@ -7,7 +7,7 @@ Thank you for contributing to HoloDisc.
 ### Requirements
 - Universal (Apple Silicon & Intel, macOS 14.0+). On-device Depth Anything V2 (Core ML) needs Apple Silicon and macOS 15+; on Intel Macs, cloud BYOK depth works instead.
 - To check Intel support on an Apple Silicon Mac, run `swift test --arch x86_64` (it runs under Rosetta 2).
-- Xcode 16+ / Swift 6 toolchain
+- Xcode 26+ / Swift 6 toolchain
 
 ### Build & Run
 ```bash

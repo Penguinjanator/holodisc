@@ -17,6 +17,7 @@ import type { ComposedStudioField } from "../lib/studioEngine";
 import type { CameraAxisLock, StereoEyePreview, StudioLayer } from "../lib/studioTypes";
 
 interface OpticalDiscCanvasProps {
+  cameraReset?: number;
   burnSheetOpen?: boolean;
   field: ComposedStudioField;
   format: DiscFormat;
@@ -564,6 +565,7 @@ function renderDiscPixels(geometry: DiscRasterGeometry, p: DiscRasterParams): vo
 }
 
 export function OpticalDiscCanvas({
+  cameraReset = 0,
   burnSheetOpen = false,
   field,
   format,
@@ -602,6 +604,7 @@ export function OpticalDiscCanvas({
   const lastRasterRef = useRef<DiscRasterParams | null>(null);
   const dragRafRef = useRef<number>(0);
   const [zoom, setZoom] = useState(1);
+  useEffect(() => setZoom(1), [cameraReset]);
   const [lampDragActive, setLampDragActive] = useState(false);
   const effectiveAxisLock: CameraAxisLock =
     cameraAxisLock ?? (cameraLocked ? "locked" : "free");

@@ -709,6 +709,40 @@ export function baseStudioDocument(overrides: Partial<StudioDocument> = {}): Stu
   };
 }
 
+/** Same dimensions as DiscProject.calibrationSpokes on macOS. Take settings only:
+ * the test disc must never inherit the current design, its animation or tile wall.
+ */
+export function createCalibrationDocument(
+  { format, mediaPreset, spiralShearTrimDeg }: Pick<StudioDocument, "format" | "mediaPreset" | "spiralShearTrimDeg">,
+): StudioDocument {
+  if (format === "cdr700") return { ...createCdCalibrationDocument(), spiralShearTrimDeg };
+
+  function part(
+    name: string, mesh: TriangleMesh, radiusMm: number, angleDeg: number,
+    scale: number, carrierPeriodUm: number, curved = false,
+  ) {
+    return createExtendedShapeLayer("cube", {
+      name, customMesh: mesh, objText: meshToObjText(mesh),
+      radiusMm, angleDeg, scale, carrierPeriodUm,
+      yaw3DDeg: 0, pitch3DDeg: 0, depthScale: 0.4,
+      curveAroundDisc: curved, curveStrength: curved ? 1 : 0,
+      repeatCount: 12, symmetryMode: "radial",
+    });
+  }
+  return baseStudioDocument({
+    title: "CALIBRATION", format,
+    mediaPreset: format === "dvdr" ? "dvdR47" : mediaPreset,
+    spiralShearTrimDeg, smartTrimOuterBlank: false,
+    renderStyle: "crispHologram", views: 1, span: "quickRing",
+    layers: [
+      part("Clock Spokes (12×)", boxMesh(0.045, 1, 0.04, "Spoke"), 41, 0, 15, 1.19),
+      part("±15° Reference Ticks", boxMesh(0.14, 1, 0.04, "Tick"), 53, 15, 3, 1.02),
+      part("Inner Bounding Ring", buildCalibrationArcSegmentMesh(1, 0.08), 26, 15, 6.85, 0.90, true),
+      part("Outer Bounding Ring", buildCalibrationArcSegmentMesh(1, 0.04), 56, 15, 14.70, 0.90, true),
+    ],
+  });
+}
+
 export function createCdCalibrationDocument(): StudioDocument {
   const spoke = boxMesh(0.06, 1, 0.04, CD_CALIBRATION_SPOKE);
   return baseStudioDocument({
@@ -764,6 +798,7 @@ export interface AnimationConfig {
   stereoSectorCount?: number;
   importedFrames?: ImportedFlipbookFrame[];
   flipbookLayerId?: string;
+  flipbookName?: string;
 }
 
 export interface GratingCarrierSpec {
@@ -1444,9 +1479,8 @@ export function animationFrameDocument(
     const clone: StudioLayer = { ...layer };
 
     if (imported.length > 0) {
-      const matchesFlipbook = animConfig.flipbookLayerId
-        ? layer.id === animConfig.flipbookLayerId
-        : layer.kind === "design2D";
+      const matchesFlipbook = layer.kind === "design2D" &&
+        (!animConfig.flipbookLayerId || layer.id === animConfig.flipbookLayerId);
       if (matchesFlipbook) {
         const src = imported[f % imported.length];
         clone.kind = "design2D";

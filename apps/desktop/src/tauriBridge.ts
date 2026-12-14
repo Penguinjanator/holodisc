@@ -4,7 +4,8 @@
  */
 
 import { expectedDrive } from "./lib/driveProfiles";
-import type { CurvedTextSpecPayload } from "./lib/studioTypes";
+import type { CurvedTextSpecPayload, ProjectRelief } from "./lib/studioTypes";
+import type { AnimationMode, IlluminantKind, MotionPreset } from "./lib/opticalParity";
 
 export interface HostPlatformInfo {
   os: string;
@@ -71,6 +72,9 @@ export interface DiscProbe {
 export type BurnSpeed = "x2" | "x4" | "x6" | "x8" | "max";
 
 export interface BurnProgress {
+  /** Captured at submission, before the user can change the selected drive. */
+  isVirtual?: boolean;
+  preparationPercent?: number;
   stage:
     | "probing"
     | "settingSpeed"
@@ -129,8 +133,28 @@ export interface HoloDiscLayerPayload {
   modelId?: string;
   objText?: string;
   mesh?: string;
+  meshSpace?: "project" | "source";
+  image3DMode?: "extrude3D" | "photoDepth";
+  extrudeThickness?: number;
+  extrudeBevel?: number;
+  cutoutDataUrl?: string;
+  cutoutBackend?: "nativeAlpha" | "solidBackdrop" | "biRefNetLite";
   text?: CurvedTextSpecPayload;
   imageDataUrl?: string;
+  bitmap?: string;
+  bitmapData?: string;
+  relief?: ProjectRelief;
+  imageThreshold?: number;
+  imageReliefHeightMm?: number;
+  imageInvert?: boolean;
+}
+
+export interface ProjectAnimation {
+  mode: AnimationMode;
+  preset?: MotionPreset | null;
+  frameCount: number;
+  illuminant?: IlluminantKind;
+  flipbook?: { name: string; layerID: string; frames?: string[]; frameData?: string[] };
 }
 
 export interface HoloDiscProjectPayload {
@@ -147,6 +171,8 @@ export interface HoloDiscProjectPayload {
   stereoProjectionMode?: string | Record<string, unknown> | null;
   trimUnusedOuterMargin?: boolean;
   tileGrid?: Record<string, unknown> | null;
+  animation?: ProjectAnimation;
+  media?: unknown[];
   views: number;
   layers: HoloDiscLayerPayload[];
 }
@@ -282,6 +308,49 @@ export async function closeIsoStream(path: string): Promise<void> {
   await tauriInvoke<void>("close_iso_stream", { path });
 }
 
+// The simulator exercises the same command sequence as a physical drive.
+// Describe the job the user submitted in both live events and the final result.
+function progressForDrive(driveId: string, progress: BurnProgress): BurnProgress {
+  if (!driveId.startsWith("virtual://")) return { ...progress, isVirtual: false };
+  let message: string;
+  switch (progress.stage) {
+    case "completed": message = "Dry run complete. No disc was written."; break;
+    case "cancelled": message = "Dry run cancelled. No disc was written."; break;
+    case "failed": message = progress.message; break;
+    case "writing": message = "Simulating the disc write…"; break;
+    case "probing":
+    case "settingSpeed":
+    case "calibrating": message = "Preparing the dry run…"; break;
+    default: message = "Finishing the dry run…";
+  }
+  return { ...progress, isVirtual: true, message };
+}
+
+// Cancellation while preparing the image or attaching the progress listener
+// must stop the handoff itself. There is no native job to cancel at that point.
+async function submitBurn(
+  command: "burn_iso_file" | "burn_hologram_stream",
+  args: Record<string, unknown> & { driveId: string },
+  onProgress: (progress: BurnProgress) => void,
+  signal?: AbortSignal,
+): Promise<BurnProgress> {
+  signal?.throwIfAborted();
+  const [{ listen }, { invoke }] = await Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core")]);
+  let started = false;
+  const unlisten = await listen<BurnProgress>("burn-progress", (event) => {
+    // Cover a cancellation that crossed the native reservation in flight.
+    if (!started && signal?.aborted) void cancelBurn();
+    started = true;
+    onProgress(progressForDrive(args.driveId, event.payload));
+  });
+  try {
+    signal?.throwIfAborted();
+    return progressForDrive(args.driveId, await invoke<BurnProgress>(command, args));
+  } finally {
+    unlisten();
+  }
+}
+
 export async function burnIsoFile(
   driveId: string,
   isoPath: string,
@@ -292,32 +361,40 @@ export async function burnIsoFile(
   expectedFormat?: HologramStreamSpec["format"],
   driveTestStock?: string,
   profileKey?: string | null,
+  signal?: AbortSignal,
+  selectedDisc?: DiscProbe | null,
 ): Promise<BurnProgress> {
-  const { listen } = await import("@tauri-apps/api/event");
-  const unlisten = await listen<BurnProgress>("burn-progress", (ev) => onProgress(ev.payload));
-  try {
-    return await tauriInvoke<BurnProgress>("burn_iso_file", {
-      driveId,
-      isoPath,
-      speed,
-      ejectAfter,
-      deleteIsoAfter,
-      expectedFormat,
-      driveTestStock,
-      expectedDrive: expectedDrive(profileKey),
-    });
-  } finally {
-    unlisten();
-  }
+  return submitBurn("burn_iso_file", {
+    driveId, isoPath, speed, ejectAfter, deleteIsoAfter, expectedFormat, driveTestStock, selectedDisc,
+    expectedDrive: expectedDrive(profileKey),
+  }, onProgress, signal);
 }
 
-export type OpticalImageTag = import("./lib/studioTypes").MediaPreset | "HD_FP_EXPERIMENT" | "HD_FP_CAL";
+type ParallaxTag = "HD_FP_EXPERIMENT" | "HD_FP_CAL" | "HD_FP_RADIAL";
+export type OpticalImageTag = import("./lib/studioTypes").MediaPreset | ParallaxTag;
 
-export function opticalImageInfo(tag: OpticalImageTag) {
-  if (tag === "HD_FP_EXPERIMENT" || tag === "HD_FP_CAL") {
-    return { parallax: true, mediaPreset: "cmcmagBA5" as const, label: tag === "HD_FP_CAL"
-      ? "Full parallax registration · 512 MiB" : "Full parallax · 23.31 GiB",
-      clusters: tag === "HD_FP_CAL" ? 8192 : 381856 };
+function isParallaxTag(tag: OpticalImageTag): tag is ParallaxTag {
+  return tag.startsWith("HD_FP_");
+}
+
+export function opticalImageInfo(tag: OpticalImageTag): {
+  parallax: boolean;
+  mediaPreset: import("./lib/studioTypes").MediaPreset;
+  label: string;
+  clusters: number;
+  viewing?: string;
+} {
+  if (isParallaxTag(tag)) {
+    const base = { parallax: true, mediaPreset: "cmcmagBA5" as const };
+    if (tag === "HD_FP_CAL")
+      return { ...base, label: "Full parallax registration · 512 MiB", clusters: 8192 };
+    if (import.meta.env.MODE === "nightly" && tag === "HD_FP_RADIAL")
+      return { ...base, label: "Full parallax · Radial · 23.31 GiB", clusters: 381856,
+        viewing: "Center a 532 nm point light 530 mm above the disc." };
+    if (tag !== "HD_FP_EXPERIMENT") throw new Error("Unsupported full parallax image.");
+    return { ...base, label: "Full parallax · 23.31 GiB", clusters: 381856,
+      viewing: import.meta.env.MODE === "nightly"
+        ? "Place a 532 nm point light 530 mm above the disc, 60 mm to the right of center." : undefined };
   }
   return { parallax: false, mediaPreset: tag, label: "HD_DRIVE_TEST · 8 GiB", clusters: 131072 };
 }
@@ -335,7 +412,7 @@ export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: stri
   const approved = await confirm(
     `This permanently uses one blank BD-R.
 
-${image.label}
+${image.label}${image.viewing ? "\n" + image.viewing : ""}
 ${path}
 ${drive} · ${speed} · ${image.mediaPreset === "sonyBD" ? "Standard" : image.mediaPreset}`,
     { title: "Burn ISO", kind: "warning", okLabel: "Burn disc", cancelLabel: "Cancel" },
@@ -487,6 +564,7 @@ export interface McpClientStatus {
 export interface McpStatusReport {
   binaryPath: string;
   binaryAvailable: boolean;
+  setupError?: string;
   clients: McpClientStatus[];
 }
 
@@ -674,25 +752,15 @@ export async function burnHologramStream(
   ejectAfter: boolean,
   onProgress: (progress: BurnProgress) => void,
   profileKey?: string,
+  signal?: AbortSignal,
+  selectedDisc?: DiscProbe | null,
 ): Promise<BurnProgress> {
   if (!isTauriRuntime()) {
     throw new Error("Direct optical burning requires the HoloDisc Desktop app (Windows or Linux).");
   }
-  const { listen } = await import("@tauri-apps/api/event");
-  const unlisten = await listen<BurnProgress>("burn-progress", (ev) => {
-    onProgress(ev.payload);
-  });
-  try {
-    return await tauriInvoke<BurnProgress>("burn_hologram_stream", {
-      driveId,
-      spec,
-      speed,
-      ejectAfter,
-      expectedDrive: expectedDrive(profileKey),
-    });
-  } finally {
-    unlisten();
-  }
+  return submitBurn("burn_hologram_stream", {
+    driveId, spec, speed, ejectAfter, selectedDisc, expectedDrive: expectedDrive(profileKey),
+  }, onProgress, signal);
 }
 
 export async function exportHologramIso(

@@ -18,6 +18,18 @@ pub const EFFECT_LABEL: &str = "2D Reflective Etching";
 pub const EFFECT_DESCRIPTION: &str = "CDs have a nominal 1.6 µm track pitch. HoloDisc uses track reflectance for flat images and line art.";
 pub const CALIBRATION_SPOKE: &str = "CD-RW Calibration Spoke";
 
+/// Match sampleCdCalibrationSpoke in the optical core at the actual CD frame,
+/// including the half-open 35–45 mm band and the 0.6 mm arc width.
+pub(crate) fn calibration_spoke(radius_mm: f64, theta: f64) -> u8 {
+    let step = TAU / 12.0;
+    let offset = theta - (theta / step).round() * step;
+    if (35.0..45.0).contains(&radius_mm) && offset.abs() * radius_mm < 0.3 {
+        255
+    } else {
+        0
+    }
+}
+
 pub fn clusters_to_radius(radius: f64) -> u64 {
     let fraction = (radius.powi(2) - INNER_RADIUS_MM.powi(2))
         / (OUTER_RADIUS_MM.powi(2) - INNER_RADIUS_MM.powi(2));

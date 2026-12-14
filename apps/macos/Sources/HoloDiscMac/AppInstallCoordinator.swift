@@ -1,4 +1,5 @@
 import AppKit
+import HoloDiscInstallerSupport
 import SwiftUI
 
 /// Handles ChatGPT-style zero-drag, one-click installation into `/Applications`
@@ -76,9 +77,8 @@ final class AppInstallCoordinator {
         showInstallSheet = false
     }
 
-    /// Copies the running `.app` atomically into `/Applications/HoloDisc.app`,
-    /// terminates any previously running instance, exits this temporary instance,
-    /// launches the installed copy as the sole instance, and detaches the DMG.
+    /// Move the temporary copy only when other instances are closed and this
+    /// instance can safely hand off its work to the installed application.
     func installAndOpen() {
         #if !HOLODISC_NIGHTLY
         guard !isInstalling else { return }
@@ -91,68 +91,38 @@ final class AppInstallCoordinator {
 
         Task {
             do {
-                if let bundleID = Bundle.main.bundleIdentifier {
-                    let currentPID = ProcessInfo.processInfo.processIdentifier
-                    let others = NSRunningApplication
-                        .runningApplications(withBundleIdentifier: bundleID)
-                        .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
-                    if !others.isEmpty {
-                        installStatus = "Closing running HoloDisc…"
-                        for app in others {
-                            app.terminate()
-                        }
-                        for _ in 0..<50 where others.contains(where: { !$0.isTerminated }) {
-                            try? await Task.sleep(for: .milliseconds(50))
-                        }
-                        if others.contains(where: { !$0.isTerminated }) {
-                            throw NSError(
-                                domain: "org.holodisc.install",
-                                code: 2,
-                                userInfo: [
-                                    NSLocalizedDescriptionKey:
-                                        "Close the running copy of HoloDisc before installing."
-                                ]
-                            )
-                        }
-                    }
-                }
-
+                try Self.requireSafeHandoff()
                 installStatus = "Installing to Applications…"
-                let installedURL = try await Task.detached(priority: .userInitiated) {
-                    try Self.performCopy(from: sourceURL, to: destinationURL)
-                }.value
+                let installedURL = try Self.installDestination(preferred: destinationURL)
+                try await BundleInstall.copy(from: sourceURL, to: installedURL) {
+                    try Self.requireSafeHandoff()
+                }
+                try Self.requireSafeHandoff()
 
                 installStatus = "Opening HoloDisc…"
 
-                // If launched from Downloads/Desktop (writable, non-DMG), move source to Trash to avoid duplicates.
-                let sourcePath = sourceURL.path
-                let isFromDMG = sourcePath.hasPrefix("/Volumes/")
-                let isTranslocated = sourcePath.contains("/AppTranslocation/")
-                if !isFromDMG && !isTranslocated {
-                    try? FileManager.default.trashItem(at: sourceURL, resultingItemURL: nil)
+                try await InstallGate.openInstalledCopy {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.createsNewApplicationInstance = true
+                    config.activates = true
+                    let launched = try await NSWorkspace.shared.openApplication(at: installedURL, configuration: config)
+                    return !launched.isTerminated && launched.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                } retireSource: {
+                    // A save, export or burn may have started while macOS asked for launch consent.
+                    try Self.requireSafeHandoff(successorLaunched: true)
+                    let sourcePath = sourceURL.path
+                    if sourcePath.hasPrefix("/Volumes/"), let volume = Self.dmgVolumeRoot(for: sourceURL) {
+                        let detach = Process()
+                        detach.executableURL = URL(fileURLWithPath: "/bin/sh")
+                        detach.currentDirectoryURL = FileManager.default.temporaryDirectory
+                        detach.arguments = Self.dmgDetachArguments(for: volume.path)
+                        try? detach.run()
+                    } else if !sourcePath.contains("/AppTranslocation/") {
+                        try? FileManager.default.trashItem(at: sourceURL, resultingItemURL: nil)
+                    }
+                    showInstallSheet = false
+                    exit(0)
                 }
-
-                _ = StudioModel.shared.saveNowSync()
-
-                // Spawn a detached handoff script from /tmp that waits for this temporary instance
-                // to exit completely before launching the single installed /Applications/HoloDisc.app
-                // and ejecting the mounted DMG (avoids duplicate instances and AppKit sheet quit blocks).
-                let volumePath = isFromDMG ? Self.dmgVolumeRoot(for: sourceURL)?.path : nil
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-                proc.currentDirectoryURL = URL(fileURLWithPath: "/tmp")
-                proc.standardInput = FileHandle.nullDevice
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                proc.arguments = Self.relaunchHandoffArguments(
-                    waitForPID: ProcessInfo.processInfo.processIdentifier,
-                    appPath: installedURL.path,
-                    volumePath: volumePath
-                )
-                try proc.run()
-
-                showInstallSheet = false
-                exit(0)
             } catch {
                 isInstalling = false
                 installStatus = nil
@@ -162,35 +132,8 @@ final class AppInstallCoordinator {
         #endif
     }
 
-    nonisolated static func relaunchHandoffArguments(
-        waitForPID pid: Int32,
-        appPath: String,
-        volumePath: String?
-    ) -> [String] {
-        // Pass PID and paths as positional arguments ($1, $2, $3) — never interpolated into
-        // the shell string — so metacharacters in crafted DMG volume names cannot inject commands.
-        let script = """
-        pid="$1"
-        app="$2"
-        vol="$3"
-        i=0
-        while [ "$i" -lt 100 ] && kill -0 "$pid" 2>/dev/null; do
-          sleep 0.05
-          i=$((i + 1))
-        done
-        /usr/bin/open -a "$app"
-        if [ -n "$vol" ]; then
-          for _ in 1 2 3 4 5; do
-            /usr/bin/hdiutil detach -quiet -- "$vol" >/dev/null 2>&1 && break
-            sleep 0.3
-          done
-        fi
-        """
-        return ["-c", script, "_", String(pid), appPath, volumePath ?? ""]
-    }
-
     nonisolated static func dmgDetachArguments(for volumePath: String) -> [String] {
-        // Kept for compatibility; pass volumePath as positional $1 (never interpolated).
+        // Pass the volume name as data, outside of the shell script.
         ["-c", "sleep 1.2 && /usr/bin/hdiutil detach -quiet -- \"$1\"", "_", volumePath]
     }
 
@@ -200,57 +143,22 @@ final class AppInstallCoordinator {
         return URL(fileURLWithPath: "/Volumes/\(comps[2])")
     }
 
-    private nonisolated static func performCopy(from source: URL, to preferredDestination: URL) throws -> URL {
+    private static func requireSafeHandoff(successorLaunched: Bool = false) throws {
+        let studio = StudioModel.shared
+        try InstallGate.requireSafeHandoff(
+            otherStudioIsOpen: !successorLaunched && InstallGate.otherStudioIsOpen,
+            burnActive: studio.isBurnActive, exportActive: studio.exportProgress != nil,
+            save: { studio.saveNowSync() },
+            saveError: studio.saveFailure ?? "The project couldn’t be written to disk."
+        )
+    }
+
+    private static func installDestination(preferred: URL) throws -> URL {
         let fm = FileManager.default
-        let appsDir = preferredDestination.deletingLastPathComponent()
-
-        // Prefer /Applications when writable; fall back to ~/Applications if /Applications is restricted.
-        let targetDir: URL
-        if fm.isWritableFile(atPath: appsDir.path) {
-            targetDir = appsDir
-        } else {
-            let userApps = fm.homeDirectoryForCurrentUser.appending(path: "Applications", directoryHint: .isDirectory)
-            try fm.createDirectory(at: userApps, withIntermediateDirectories: true)
-            targetDir = userApps
-        }
-
-        let finalURL = targetDir.appending(path: "HoloDisc.app")
-        let stagingURL = targetDir.appending(path: ".HoloDisc-install-\(UUID().uuidString).app")
-
-        defer {
-            if fm.fileExists(atPath: stagingURL.path) {
-                try? fm.removeItem(at: stagingURL)
-            }
-        }
-
-        // Preserve symlinks, code signatures, and resource forks via `ditto`.
-        let copy = Process()
-        copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        copy.arguments = [source.path, stagingURL.path]
-        let errPipe = Pipe()
-        copy.standardError = errPipe
-        try copy.run()
-        copy.waitUntilExit()
-        guard copy.terminationStatus == 0 else {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Copy failed."
-            throw NSError(domain: "org.holodisc.install", code: Int(copy.terminationStatus),
-                          userInfo: [NSLocalizedDescriptionKey: "Could not install HoloDisc: \(errText)"])
-        }
-
-        // Best-effort clear quarantine on our freshly copied destination so relaunch opens immediately.
-        let xattr = Process()
-        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattr.arguments = ["-dr", "com.apple.quarantine", stagingURL.path]
-        try? xattr.run()
-        xattr.waitUntilExit()
-
-        if fm.fileExists(atPath: finalURL.path) {
-            _ = try fm.replaceItemAt(finalURL, withItemAt: stagingURL, backupItemName: nil, options: [])
-        } else {
-            try fm.moveItem(at: stagingURL, to: finalURL)
-        }
-        return finalURL
+        if fm.isWritableFile(atPath: preferred.deletingLastPathComponent().path) { return preferred }
+        let userApps = fm.homeDirectoryForCurrentUser.appending(path: "Applications", directoryHint: .isDirectory)
+        try fm.createDirectory(at: userApps, withIntermediateDirectories: true)
+        return userApps.appending(path: "HoloDisc.app")
     }
 }
 

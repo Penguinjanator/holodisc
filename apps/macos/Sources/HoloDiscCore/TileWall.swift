@@ -144,6 +144,22 @@ public struct TileWallTileInfo: Sendable, Hashable, Identifiable {
 /// Multi-Disc Hologram Wall geometry, per-tile mesh slicing, spotlight convergence, and 12:00
 /// registration tick generation. Mirrors `desktop/src/lib/tileWall.ts` 1:1.
 public enum TileWall {
+    /// Only a physical disc updates the checklist. The operator may have
+    /// selected another tile while the original tile was in the drive.
+    public static func completedLabel(original: DiscProject, current: DiscProject, drive: OpticalDrive) -> String? {
+        guard !drive.isVirtual, let grid = original.tileGrid?.normalized, grid.isActive,
+              var selected = current.tileGrid?.normalized else { return nil }
+        let label = Self.label(col: grid.activeCol, row: grid.activeRow)
+        guard selected.tileStatus[label] == grid.tileStatus[label] else { return nil }
+        selected.activeCol = grid.activeCol
+        selected.activeRow = grid.activeRow
+        selected.tileStatus = grid.tileStatus
+        var comparable = current
+        comparable.tileGrid = selected
+        guard comparable == original else { return nil }
+        return label
+    }
+
     /// Row letter `A`..`L` + 1-based column `1`..`12` (`A1` = top-left, `L12` = bottom-right).
     public static func label(col: Int, row: Int) -> String {
         let r = max(0, min(25, row))

@@ -10,6 +10,7 @@ const TARGET_SIZE: u64 = 8192 * 65_536;
 
 pub fn requires_ba5(tag: &str) -> bool {
     matches!(tag, "HD_FP_EXPERIMENT" | "HD_FP_CAL")
+        || (cfg!(feature = "nightly") && tag == "HD_FP_RADIAL")
 }
 
 fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<&'static str, String> {
@@ -32,6 +33,8 @@ fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<&'static str,
     let stock = std::str::from_utf8(&pvd[8..40]).map_err(|_| invalid)?.trim_end_matches(' ');
     let id = std::str::from_utf8(&pvd[40..72]).map_err(|_| invalid)?.trim_end_matches(' ');
     let preset = match (id, bytes, stock) {
+        #[cfg(feature = "nightly")]
+        ("HD_FP_RADIAL", FULL_SIZE, "HD_BA5_532NM_R0_Z530") => "HD_FP_RADIAL",
         ("HD_FP_EXPERIMENT", FULL_SIZE, "MACOS") => "HD_FP_EXPERIMENT",
         ("HD_FP_CAL", TARGET_SIZE, "MACOS") => "HD_FP_CAL",
         ("HD_DRIVE_TEST", SIZE, stock) => match stock {
@@ -92,7 +95,11 @@ mod tests {
 
     #[test]
     fn parallax_ids_require_exact_lengths_and_cannot_be_drive_tests() {
-        for (id, size) in [("HD_FP_EXPERIMENT", FULL_SIZE), ("HD_FP_CAL", TARGET_SIZE)] {
+        for (id, size) in [
+            ("HD_FP_EXPERIMENT", FULL_SIZE),
+            ("HD_FP_CAL", TARGET_SIZE),
+            ("HD_FP_RADIAL", FULL_SIZE),
+        ] {
             let mut bytes = vec![0u8; 17 * 2048];
             let pvd = &mut bytes[16 * 2048..];
             pvd[..7].copy_from_slice(b"\x01CD001\x01");
@@ -106,10 +113,23 @@ mod tests {
             let mut file = Cursor::new(bytes);
             assert!(validate(&mut file, SIZE).is_err());
             assert!(validate(&mut file, size - 2048).is_err());
+            if id == "HD_FP_RADIAL" {
+                // A normal project called "HD FP Radial" also has this volume ID.
+                assert!(validate(&mut file, FULL_SIZE).is_err());
+                let marker = b"HD_BA5_532NM_R0_Z530";
+                let start = 16 * 2048 + 8;
+                file.get_mut()[start..start + marker.len()].copy_from_slice(marker);
+                if !cfg!(feature = "nightly") {
+                    assert!(validate(&mut file, FULL_SIZE).is_err());
+                    continue;
+                }
+            }
             let tag = validate(&mut file, size).unwrap();
             assert_eq!(tag, id);
             assert!(requires_ba5(tag));
             assert_eq!(file.position(), 0);
+            file.get_mut()[16 * 2048 + 8] = b'X';
+            assert!(validate(&mut file, size).is_err());
         }
     }
 }

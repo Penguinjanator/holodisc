@@ -1,6 +1,6 @@
 import { CD_EFFECT_DESCRIPTION } from "@holodisc/optical/cd";
 import type { DiscFormat } from "@holodisc/optical/dvd";
-import type { AnimationMode } from "./opticalParity";
+import type { AnimationConfig, AnimationMode } from "./opticalParity";
 import type { Mesh } from "@holodisc/optical/multiview";
 
 export type ShapeId =
@@ -131,10 +131,10 @@ export const VIEWING_PRESETS: readonly ViewingPresetSpec[] = [
   },
   {
     id: "dvdStereo",
-    label: "DVD-R Stereo (0.74 µm)",
-    shortLabel: "DVD Stereo",
+    label: "DVD still (0.74 µm)",
+    shortLabel: "DVD still",
     viewingGuide:
-      "Place a point light to the right (3:00) at 59° elevation (~31° from normal) and view from overhead across a 34° stereo sweep.",
+      "Place a point light to the right (3:00) at 59° elevation (~31° from normal) and view from overhead.",
     showsBowtieGuide: true,
     darkWedgeHalfAngleDeg: 24,
     lightAzimuthDeg: 0,
@@ -207,6 +207,15 @@ export interface CurvedTextSpecPayload {
   flipForBottomArc: boolean;
 }
 
+export interface ProjectRelief {
+  threshold: number;
+  invert: boolean;
+  reliefHeight: number;
+  baseThickness: number;
+  resolution: number;
+  softness: number;
+}
+
 export interface StudioLayer {
   id: string;
   name: string;
@@ -250,6 +259,9 @@ export interface StudioLayer {
   imageThreshold?: number;
   imageReliefHeightMm?: number;
   imageInvert?: boolean;
+  /** Preserve normalized Mac relief and its original Desktop height across an unedited round trip. */
+  sourceRelief?: ProjectRelief;
+  sourceHeightMm?: number;
   /** Imported image 3D conversion mode ("extrude3D" for logos/SVG silhouettes, "photoDepth" for photos). */
   image3DMode?: "extrude3D" | "photoDepth";
   extrudeThickness?: number;
@@ -285,6 +297,7 @@ export interface TileGridConfig {
 }
 
 export interface StudioDocument {
+  animation?: AnimationConfig;
   title: string;
   format: DiscFormat;
   mediaPreset: MediaPreset;

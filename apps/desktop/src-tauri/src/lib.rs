@@ -1,5 +1,6 @@
 pub mod burner;
 mod cd_channel;
+mod drive_access;
 mod drive_test;
 pub mod fast_optical;
 pub mod iso_encoder;
@@ -14,13 +15,14 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 use burner::{BurnProgress, BurnSession, BurnStage, DiscProbe};
+use drive_access::DriveAccess;
 use iso_encoder::{HologramIsoReader, HologramStreamSpec, MixtapeDiskFile};
 use mcp::{McpClientStatus, McpClientTarget, McpConfigSnippet, McpInstaller, McpStatusReport};
 use mmc::BurnSpeed;
@@ -38,17 +40,8 @@ use transport::{
 static TEMP_ISO_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct AppState {
-    cancel_burn: Arc<AtomicBool>,
-    burn_active: Arc<AtomicBool>,
-    drive_lock: Arc<Mutex<()>>,
+    drive: Arc<DriveAccess>,
     open_iso_files: Mutex<HashMap<String, File>>,
-}
-
-struct BurnActiveGuard(Arc<AtomicBool>);
-impl Drop for BurnActiveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
 }
 
 fn update_taskbar_progress(app: &tauri::AppHandle, progress: Option<&BurnProgress>) {
@@ -99,41 +92,44 @@ fn get_host_platform() -> HostPlatformInfo {
 }
 
 #[tauri::command]
-fn list_drives() -> Vec<OpticalDrive> {
-    list_available_drives()
+fn list_drives(state: State<'_, AppState>) -> Result<Vec<OpticalDrive>, String> {
+    let _guard = state.drive.command()?;
+    Ok(list_available_drives())
 }
 
 #[tauri::command]
 fn probe_drive(state: State<'_, AppState>, drive_id: String) -> Result<DiscProbe, String> {
-    if state.burn_active.load(Ordering::SeqCst) {
-        return Err("Optical drive is currently busy burning a disc.".to_string());
-    }
-    let _guard = state
-        .drive_lock
-        .lock()
-        .map_err(|_| "Optical drive queue lock poisoned".to_string())?;
+    let _guard = state.drive.command()?;
     // Read-only probe: falls back to a shared read-only handle when an auto-mounted disc
     // keeps O_EXCL busy on Linux. Burns and eject keep the strict exclusive open.
     let mut transport = open_transport_with_mode(&drive_id, OpenMode::Query)?;
-    BurnSession::new(transport.as_mut()).probe()
+    let probe = BurnSession::new(transport.as_mut()).probe()?;
+    if probe.ready && !drive_id.starts_with("virtual://") && !probe.identifies_writer() {
+        return Err("Cannot check this drive. Select Refresh drives to try again.".into());
+    }
+    Ok(probe)
+}
+
+fn checked_selection(drive_id: &str, disc: Option<DiscProbe>) -> Result<Option<DiscProbe>, String> {
+    if drive_id.starts_with("virtual://") {
+        return Ok(None);
+    }
+    if !disc.as_ref().is_some_and(|d| d.ready && d.is_blank && d.identifies_writer()) {
+        return Err("Cannot check this drive. Select Refresh drives to try again.".into());
+    }
+    Ok(disc)
 }
 
 #[tauri::command]
 fn eject_drive(state: State<'_, AppState>, drive_id: String) -> Result<(), String> {
-    if state.burn_active.load(Ordering::SeqCst) {
-        return Err("Cannot eject while a physical burn is active.".to_string());
-    }
-    let _guard = state
-        .drive_lock
-        .lock()
-        .map_err(|_| "Optical drive queue lock poisoned".to_string())?;
+    let _guard = state.drive.command()?;
     let mut transport = open_transport(&drive_id)?;
     BurnSession::new(transport.as_mut()).eject()
 }
 
 #[tauri::command]
 fn cancel_burn(state: State<'_, AppState>) {
-    state.cancel_burn.store(true, Ordering::Relaxed);
+    state.drive.cancel();
 }
 
 #[tauri::command]
@@ -153,11 +149,9 @@ async fn burn_iso_file(
     drive_test_stock: Option<String>,
     expected_drive: Option<burner::ExpectedDrive>,
     expected_format: Option<mmc::DiscFormat>,
+    selected_disc: Option<DiscProbe>,
 ) -> Result<BurnProgress, String> {
-    state.cancel_burn.store(false, Ordering::Relaxed);
-    let cancel_flag = state.cancel_burn.clone();
-    let burn_active = state.burn_active.clone();
-    let drive_lock = state.drive_lock.clone();
+    let selected_disc = checked_selection(&drive_id, selected_disc)?;
     let path = PathBuf::from(&iso_path);
     let cleanup = delete_iso_after.unwrap_or(false);
     let test_image = drive_test_stock.is_some();
@@ -167,12 +161,9 @@ async fn burn_iso_file(
         return Err("Select a physical BD-R drive and a fixed write speed.".into());
     }
 
+    let (permit, cancel_flag) = state.drive.begin_burn()?;
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let _drive_guard = drive_lock
-            .lock()
-            .map_err(|_| "Optical drive queue lock poisoned".to_string())?;
-        burn_active.store(true, Ordering::SeqCst);
-        let _active_guard = BurnActiveGuard(burn_active);
+        let _drive_guard = permit;
         #[cfg(target_os = "linux")]
         let _awake = (!drive_id.starts_with("virtual://")).then(staged_image::inhibit_sleep);
         #[cfg(windows)]
@@ -193,7 +184,8 @@ async fn burn_iso_file(
             None
         };
         let mut transport = open_transport(&drive_id)?;
-        let mut session = BurnSession::new(transport.as_mut()).with_expected_drive(expected_drive);
+        let mut session = BurnSession::new(transport.as_mut()).with_expected_drive(expected_drive)
+            .with_selected_disc(selected_disc);
         if let Some(format) = expected_format {
             session = session.with_expected_format(format);
         }
@@ -227,20 +219,14 @@ async fn burn_hologram_stream(
     drive_id: String,
     spec: HologramStreamSpec,
     expected_drive: Option<burner::ExpectedDrive>,
+    selected_disc: Option<DiscProbe>,
     speed: BurnSpeed,
     eject_after: bool,
 ) -> Result<BurnProgress, String> {
-    state.cancel_burn.store(false, Ordering::Relaxed);
-    let cancel_flag = state.cancel_burn.clone();
-    let burn_active = state.burn_active.clone();
-    let drive_lock = state.drive_lock.clone();
-
+    let selected_disc = checked_selection(&drive_id, selected_disc)?;
+    let (permit, cancel_flag) = state.drive.begin_burn()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _drive_guard = drive_lock
-            .lock()
-            .map_err(|_| "Optical drive queue lock poisoned".to_string())?;
-        burn_active.store(true, Ordering::SeqCst);
-        let _active_guard = BurnActiveGuard(burn_active);
+        let _drive_guard = permit;
         #[cfg(target_os = "linux")]
         let _awake = (!drive_id.starts_with("virtual://")).then(staged_image::inhibit_sleep);
         #[cfg(windows)]
@@ -259,6 +245,7 @@ async fn burn_hologram_stream(
             let mut notify = |done: u64, cancelled: bool| {
                 let percent = done.saturating_mul(100) / total_bytes.max(1);
                 let progress = BurnProgress {
+                    preparation_percent: (!cancelled).then_some(percent.min(100) as u8),
                     stage: if cancelled {
                         BurnStage::Cancelled
                     } else {
@@ -320,7 +307,7 @@ async fn burn_hologram_stream(
         };
         let mut transport = open_transport(&drive_id)?;
         let mut session = BurnSession::new(transport.as_mut()).with_expected_format(format)
-            .with_expected_drive(expected_drive);
+            .with_expected_drive(expected_drive).with_selected_disc(selected_disc);
         let outcome = session.burn_iso_reader(
             &mut reader,
             total_bytes,
@@ -603,7 +590,7 @@ fn install_mcp_client(
 }
 
 #[tauri::command]
-fn get_mcp_config_snippet(read_only: Option<bool>) -> McpConfigSnippet {
+fn get_mcp_config_snippet(read_only: Option<bool>) -> Result<McpConfigSnippet, String> {
     McpInstaller::default().config_snippet(read_only.unwrap_or(false))
 }
 
@@ -716,15 +703,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
-            cancel_burn: Arc::new(AtomicBool::new(false)),
-            burn_active: Arc::new(AtomicBool::new(false)),
-            drive_lock: Arc::new(Mutex::new(())),
+            drive: Arc::new(DriveAccess::default()),
             open_iso_files: Mutex::new(HashMap::new()),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                if state.burn_active.load(Ordering::SeqCst) {
+                if state.drive.is_burning() {
                     api.prevent_close();
                     let _ = window.emit("burn-close-blocked", ());
                 }

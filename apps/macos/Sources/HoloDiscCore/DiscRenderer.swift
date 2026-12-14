@@ -19,7 +19,7 @@ public enum ViewingConfigurationPreset: String, CaseIterable, Identifiable, Coda
         case .bdWideStereo: "BD Wide Stereo (0.32 µm)"
         case .bdTurntable360: "BD 360° Turntable (0.32 µm)"
         case .bdNearAxis360: "BD Near-Axis 360° (0.32 µm)"
-        case .dvdStereo: "DVD-R Stereo (0.74 µm)"
+        case .dvdStereo: "DVD still (0.74 µm)"
         }
     }
 
@@ -29,7 +29,7 @@ public enum ViewingConfigurationPreset: String, CaseIterable, Identifiable, Coda
         case .bdWideStereo: "BD Stereo"
         case .bdTurntable360: "BD 360°"
         case .bdNearAxis360: "Near-Axis"
-        case .dvdStereo: "DVD Stereo"
+        case .dvdStereo: "DVD still"
         }
     }
 
@@ -55,7 +55,7 @@ public enum ViewingConfigurationPreset: String, CaseIterable, Identifiable, Coda
         case .bdNearAxis360:
             "Hold a phone LED or overhead pin LED close to the disc's rotation axis (~12° from normal) to widen the bright sweet spot; spinning on a motorized turntable sweeps the visible window around the full 360° disc (binocular 3D stereo peaks at 12:00/6:00)."
         case .dvdStereo:
-            "Place a point light to the right (3:00) at 59° elevation (~31° from normal) and view from overhead across a 34° stereo sweep."
+            "Place a point light to the right (3:00) at 59° elevation (~31° from normal) and view from overhead."
         }
     }
 

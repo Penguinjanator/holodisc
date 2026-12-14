@@ -264,9 +264,13 @@ struct LaserBurnMetalView: NSViewRepresentable {
             if fieldVersion != uploadedFieldVersion {
                 uploadField(field, version: fieldVersion)
             }
+            // A new plan may reuse the same texture. Map the texture independently of its upload.
+            let radii = radialMap.previewFieldRadii(field)
+            fieldMinMm = Float(radii.lowerBound)
+            fieldMaxMm = Float(radii.upperBound)
             isDvd = useRedLaser ? 1 : 0
             innerRadiusMm = Float(radialMap.coveredRadiusMm.lowerBound)
-            outerRadiusMm = Float(max(radialMap.coveredRadiusMm.upperBound, radialMap.coveredRadiusMm.lowerBound + 0.1))
+            outerRadiusMm = Float(radialMap.coveredRadiusMm.upperBound)
 
             if isPreparing || progress == nil {
                 stageCode = 0
@@ -350,8 +354,6 @@ struct LaserBurnMetalView: NSViewRepresentable {
                     bytesPerRow: w * 4
                 )
             }
-            fieldMinMm = Float(field.rMinMm)
-            fieldMaxMm = Float(max(field.rMaxMm, field.rMinMm + 0.1))
             uploadedFieldVersion = version
         }
 
@@ -508,7 +510,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
             float rq = length(pXY);
             float thetaQ = atan2(pXY.y, pXY.x) - spinAngle;
             float uTex = fract(thetaQ / 6.2831853 + 1.0);
-            float vTex = clamp((rq - fieldMinMm) / max(fieldMaxMm - fieldMinMm, 0.1), 0.0, 1.0);
+            float vTex = clamp((rq - fieldMinMm) / max(fieldMaxMm - fieldMinMm, 1e-6f), 0.0, 1.0);
             return fieldTex.sample(fieldSamp, float2(uTex, vTex));
         }
 
@@ -622,7 +624,7 @@ struct LaserBurnMetalView: NSViewRepresentable {
                 // Rotate polar coordinates with spindle spin
                 float spunTheta = theta - u.spinAngle;
                 float uTex = fract(spunTheta / 6.2831853 + 1.0);
-                float vTex = clamp((r - u.fieldMinMm) / max(u.fieldMaxMm - u.fieldMinMm, 0.1), 0.0, 1.0);
+                float vTex = clamp((r - u.fieldMinMm) / max(u.fieldMaxMm - u.fieldMinMm, 1e-6f), 0.0, 1.0);
                 float4 sampleVal = fieldTex.sample(fieldSamp, float2(uTex, vTex));
                 float isMedia = sampleVal.b;
 

@@ -54,7 +54,7 @@ user_groups=" $(id -nG "$TARGET_USER") "
 if [[ "$user_groups" != *" cdrom "* ]]; then
   echo "Adding $TARGET_USER to the 'cdrom' group..."
   as_root usermod -aG cdrom "$TARGET_USER"
-  echo "Done. Log out and back in (or re-plug your USB Blu-ray / DVD writer) so the new group membership and permissions take effect."
+  echo "Done. Sign out and back in for the new group membership to take effect."
 else
   echo "Done. Re-plug your USB Blu-ray / DVD writer if it was already connected, or log out and back in."
 fi

@@ -1,4 +1,5 @@
 import { profileKey, type DriveProfile } from "../lib/driveProfiles";
+import { driveReadiness } from "../lib/driveReadiness";
 import { useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
 import { parallaxSummary, type ParallaxReport } from "../lib/parallax";
 import { bdGeometry, matchMediaId } from "@holodisc/optical/bdStock";
@@ -27,7 +28,9 @@ import {
   type OpticalDrive,
 } from "../tauriBridge";
 import { fullCoverageLabel, fullCoverageMm } from "../lib/burnCoverage";
-import { formatBurnEta, formatDriveRates } from "../lib/burnRates";
+import { studioTargetClusters } from "../lib/studioIso";
+import { PAYLOAD_BYTES_PER_CLUSTER } from "@holodisc/optical/params";
+import { burnPhase, estimateBurnSeconds, formatBurnEta, formatBytes, formatDriveRates } from "../lib/burnRates";
 import { formatElapsedClock } from "./ActivityQueueDrawer";
 import {
   IconArrowUpRight,
@@ -51,6 +54,8 @@ interface BurnSheetModalProps {
   title: string;
   field: ComposedStudioField;
   format: DiscFormat;
+  dvdFrame?: number;
+  emptyDvd?: boolean;
   mediaPreset?: MediaPreset;
   spiralShearTrimDeg?: number;
   smartTrimOuterBlank?: boolean;
@@ -64,6 +69,7 @@ interface BurnSheetModalProps {
   drives: OpticalDrive[];
   selectedDriveId: string;
   probe: DiscProbe | null;
+  probeError?: string | null;
   speed: BurnSpeed;
   ejectAfter: boolean;
   busyMessage: string | null;
@@ -71,7 +77,7 @@ interface BurnSheetModalProps {
   viewingInstruction: string;
   isTauri: boolean;
   hostPlatform: HostPlatformInfo | null;
-  /** Mixtape data band in field design radius (mm), or null when the plan has no media region. */
+  /** Physical radii of the Mixtape data band, in millimetres. */
   mediaBandMm?: [number, number] | null;
   tileGrid?: TileGridConfig | null;
   tileInfos?: TileInfo[];
@@ -82,7 +88,7 @@ interface BurnSheetModalProps {
   onMediaPresetChange?: (preset: MediaPreset) => void;
   onSpiralShearChange?: (deg: number) => void;
   onSmartTrimChange?: (enabled: boolean) => void;
-  onPreviewCalibrationSpokes?: () => void;
+  onPreviewCalibrationSpokes?: (profile?: DriveProfile) => void;
   driveTest?: DriveTestResult | null;
   onDriveTest?: (speed: BurnSpeed, key: string | null) => void;
   onBurnCalibrationRing?: (speed: BurnSpeed, profile?: DriveProfile) => void;
@@ -106,27 +112,6 @@ const RENDER_STYLE_LABELS: Record<RenderStyle, string> = {
   sculpted3D: "3D Sculpted",
   crispHologram: "2D Crisp",
 };
-
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
-
-function estimateBurnSeconds(
-  totalBytes: number,
-  format: DiscFormat,
-  speed: BurnSpeed,
-  probe: DiscProbe | null,
-): number {
-  const oneX = format === "cdr700" ? 0.1536 : format === "dvdr" ? 1.385 : 4.495;
-  const maxX = probe?.maxWriteSpeedX ?? (format === "cdr700" ? 24 : format === "dvdr" ? 8 : 6);
-  const mult =
-    speed === "x2" ? 2 : speed === "x4" ? 4 : speed === "x6" ? 6 : speed === "x8" ? 8 : maxX;
-  const mbps = oneX * mult;
-  return Math.max(1, totalBytes / 1_048_576 / mbps);
-}
 
 function formatDuration(secs: number): string {
   if (secs < 90) return `~${Math.max(1, Math.round(secs))} sec`;
@@ -211,6 +196,7 @@ function BurnDiscVisualizer({
   field,
   format,
   writtenRadiusMm,
+  coveredStartMm,
   coveredEndMm,
   isCompleted,
   isActive,
@@ -219,6 +205,7 @@ function BurnDiscVisualizer({
   field: ComposedStudioField;
   format: DiscFormat;
   writtenRadiusMm: number;
+  coveredStartMm: number;
   coveredEndMm: number;
   isCompleted: boolean;
   isActive: boolean;
@@ -228,6 +215,9 @@ function BurnDiscVisualizer({
   // Primitive band bounds keep the per-pixel redraw keyed on values, not array identity.
   const mediaLoMm = mediaBandMm ? Math.min(mediaBandMm[0], mediaBandMm[1]) : Number.NaN;
   const mediaHiMm = mediaBandMm ? Math.max(mediaBandMm[0], mediaBandMm[1]) : Number.NaN;
+  // A 0.1 mm step is less than a third of a pixel on this 320 px canvas.
+  // Only quantize the fallback artwork. Counters and the final radius stay exact.
+  const revealRadius = isCompleted ? coveredEndMm : Math.max(coveredStartMm, Math.floor(writtenRadiusMm * 10) / 10);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -251,7 +241,6 @@ function BurnDiscVisualizer({
     const rMin = field.rMinMm;
     const rSpan = Math.max(1e-6, field.rMaxMm - rMin);
     const twoPi = Math.PI * 2;
-    const revealRadius = isCompleted ? coveredEndMm : Math.max(24.0, writtenRadiusMm);
     const hasMediaBand = Number.isFinite(mediaLoMm) && Number.isFinite(mediaHiMm) && mediaHiMm > mediaLoMm;
 
     for (let y = 0; y < size; y++) {
@@ -292,14 +281,14 @@ function BurnDiscVisualizer({
         gg += sheen * 11;
         bb += sheen * 15;
 
-        const isWritten = rMm <= revealRadius && rMm <= coveredEndMm;
+        const isWritten = rMm >= coveredStartMm && rMm <= revealRadius && rMm <= coveredEndMm;
         if (isWritten && hasMediaBand && rMm >= mediaLoMm && rMm <= mediaHiMm) {
           // Written Mixtape data band: deep blue satin (macOS LaserBurnMetalView mediaBandCol)
           rr = 22 + sheen * 22;
           gg = 44 + sheen * 40;
           bb = 96 + sheen * 70;
         } else if (isWritten && rMm >= rMin && rMm <= field.rMaxMm) {
-          const rf = Math.min(R - 1.001, Math.max(0, ((rMm - rMin) / rSpan) * (R - 1)));
+          const rf = Math.min(R - 1, Math.max(0, ((rMm - rMin) / rSpan) * R - 0.5));
           const r0 = Math.floor(rf);
           const r1 = Math.min(R - 1, r0 + 1);
           const ft = rf - r0;
@@ -382,7 +371,7 @@ function BurnDiscVisualizer({
     }
 
     ctx.putImageData(img, 0, 0);
-  }, [field, format, writtenRadiusMm, coveredEndMm, isCompleted, isActive, mediaLoMm, mediaHiMm]);
+  }, [field, format, revealRadius, coveredStartMm, coveredEndMm, isCompleted, isActive, mediaLoMm, mediaHiMm]);
 
   return <canvas ref={canvasRef} className="laser-disc-canvas" aria-label="Burned hologram disc preview" />;
 }
@@ -393,6 +382,8 @@ export function BurnSheetModal({
   title,
   field,
   format,
+  dvdFrame,
+  emptyDvd = false,
   mediaPreset: projectPreset = "cmcmagBA5",
   spiralShearTrimDeg: projectTrim = 0,
   smartTrimOuterBlank = false,
@@ -406,6 +397,7 @@ export function BurnSheetModal({
   drives,
   selectedDriveId,
   probe,
+  probeError,
   speed,
   ejectAfter,
   busyMessage,
@@ -512,13 +504,16 @@ export function BurnSheetModal({
   }, [open, sessionActive]);
 
   const selectedDrive = drives.find((d) => d.id === selectedDriveId);
+  const readiness = driveReadiness(selectedDrive, probe, format, probeError);
   const fullCoverage = fullCoverageLabel(format);
-  const advertised = format === "bdr" && !selectedDrive?.isVirtual ? probe?.advertisedBdSpeeds ?? [] : undefined;
-  const speedOpts = writeSpeedOptions(probe?.maxWriteSpeedX, speed, advertised);
+  const speedProbe = probe?.detectedFormat === format ? probe : null;
+  const advertised = format === "bdr" && !selectedDrive?.isVirtual ? speedProbe?.advertisedBdSpeeds ?? [] : undefined;
+  const speedOpts = writeSpeedOptions(speedProbe?.maxWriteSpeedX, speed, advertised);
   const effectiveSpeed = effectiveWriteSpeed(speed, speedOpts);
   const allowCalibration = open && !sessionActive && isTauri && format === "bdr";
   const driveTest = pendingTest;
   const image = driveTest ? opticalImageInfo(driveTest.tag ?? driveTest.mediaPreset) : null;
+  const viewingTip = image?.viewing ?? viewingInstruction;
   const calibration = useDriveCalibration(
     allowCalibration ? profileKey(selectedDrive, probe, effectiveSpeed) : null,
     projectPreset, projectTrim, span === "full" && renderStyle === "stereoParallax3D",
@@ -528,14 +523,9 @@ export function BurnSheetModal({
   const spiralShearTrimDeg = profile?.spiralShearTrimDeg ?? projectTrim;
   if (!open) return null;
 
-  const isVirtual = selectedDrive?.isVirtual ?? true;
+  const isVirtual = burnProgress?.isVirtual ?? selectedDrive?.isVirtual ?? selectedDriveId.startsWith("virtual://");
 
-  const progressPct =
-    isCompleted
-      ? 100
-      : burnProgress && burnProgress.totalClusters > 0
-        ? Math.min(100, Math.round((burnProgress.clustersWritten / burnProgress.totalClusters) * 100))
-        : 0;
+  const { preparing, percent: progressPct } = burnPhase(burnProgress);
 
   const stock = driveTest?.mediaPreset;
   const geometry = driveTest ? bdGeometry(stock === "sonyBD" || stock === "dvdR47" || stock === "cdR700" ? "standard" : stock) : null;
@@ -545,13 +535,16 @@ export function BurnSheetModal({
   const currentRadius = Math.min(coveredEndMm, burnProgress?.radiusMm ?? coveredStartMm);
   const laserPct = Math.max(0, Math.min(100, ((currentRadius - 24) / 34) * 100));
   const etaText = formatBurnEta(burnProgress);
-  const rates = !selectedDrive?.isVirtual && formatDriveRates(burnProgress);
+  const rates = !isVirtual && formatDriveRates(burnProgress);
   const holoWidthPct = Math.max(10, Math.min(76, (coveredWidthMm / fullCoverageMm[format]) * 76));
 
+  const spokeBytes = studioTargetClusters({ format, span: format === "cdr700" ? "halfDisc" : "quickRing" }) *
+    PAYLOAD_BYTES_PER_CLUSTER;
+  const spokeTime = formatDuration(estimateBurnSeconds(spokeBytes, format, effectiveSpeed, probe));
   const estSeconds = isoPlan ? estimateBurnSeconds(isoPlan.totalBytes, format, effectiveSpeed, probe) : 0;
   const estDuration = isoPlan ? formatDuration(estSeconds) : "—";
   const estSize = isoPlan ? formatBytes(isoPlan.totalBytes) : "Overflow";
-  const effectiveSpeedLabel = speedLabel(effectiveSpeed, probe?.maxWriteSpeedX);
+  const effectiveSpeedLabel = speedLabel(effectiveSpeed, speedProbe?.maxWriteSpeedX);
   // Segmented Write Speed track: one column per remaining option (classes from styles C8).
   const speedSegClass =
     speedOpts.length <= 4 ? `mac-seg-track mac-seg-${speedOpts.length}` : "mac-seg-track";
@@ -568,15 +561,15 @@ export function BurnSheetModal({
     selectedDrive,
   )} stream_recording=on -dao holodisc.iso`;
 
-  const headerTitle = sessionActive
+  const headerTitle = preparing ? "Preparing disc image" : sessionActive
     ? isCompleted
       ? isVirtual
         ? "Virtual Dry-Run Complete"
         : "Burn Complete"
       : isFailed
-        ? "Burn Failed"
+        ? (isVirtual ? "Dry Run Failed" : "Burn Failed")
         : isCancelled
-          ? "Burn Cancelled"
+          ? (isVirtual ? "Dry Run Cancelled" : "Burn Cancelled")
           : isVirtual
             ? "Virtual Laser Dry-Run"
             : "Burning Hologram Disc"
@@ -587,6 +580,7 @@ export function BurnSheetModal({
   );
 
   const chamberStageCode = (() => {
+    if (preparing) return 5;
     if (busyMessage && !burnProgress) return 0;
     const st = burnProgress?.stage;
     if (!st || st === "probing" || st === "settingSpeed" || st === "calibrating") return 0;
@@ -610,7 +604,7 @@ export function BurnSheetModal({
 
   return (
     <div
-      className="modal-backdrop"
+      className={sessionActive && webglFallback ? "modal-backdrop burn-software" : "modal-backdrop"}
       role="dialog"
       aria-modal="true"
       aria-label="Burn Disc"
@@ -625,17 +619,17 @@ export function BurnSheetModal({
             <h2>{headerTitle}</h2>
             <div className="burn-mac-subtitle">
               <span>
-                {image ? image.label : <>{title || "HOLODISC"} · {RENDER_STYLE_LABELS[renderStyle]} · {estSize}</>}
-                {!sessionActive && ` (${estDuration} at ${effectiveSpeedLabel})`}
+                {image ? image.label : <>{title || "HOLODISC"} · {format === "dvdr" ? "DVD still" : RENDER_STYLE_LABELS[renderStyle]} · {estSize}</>}
+                {!sessionActive && isoPlan && ` (${estDuration} to write at ${effectiveSpeedLabel})`}
               </span>
-              <button
+              {(!sessionActive || !isVirtual) && <button
                 type="button"
                 className="icon-ghost hover-only-tool"
-                title={viewingInstruction}
+                title={viewingTip}
                 aria-label="Viewing tip"
               >
                 <IconHelp size={12} />
-              </button>
+              </button>}
             </div>
           </div>
         </div>
@@ -716,7 +710,7 @@ export function BurnSheetModal({
                 />
               ) : (
                 <div
-                  className={`laser-disc ${isActive ? "laser-disc-spinning" : isCompleted ? "laser-disc-complete" : ""}`}
+                  className={`laser-disc ${isActive && !preparing ? "laser-disc-spinning" : isCompleted ? "laser-disc-complete" : ""}`}
                   style={{
                     transform: `rotateX(${camRotX.toFixed(1)}deg) rotateZ(${camRotZ.toFixed(1)}deg)`,
                   }}
@@ -725,12 +719,13 @@ export function BurnSheetModal({
                     field={field}
                     format={format}
                     writtenRadiusMm={currentRadius}
+                    coveredStartMm={coveredStartMm}
                     coveredEndMm={coveredEndMm}
                     isCompleted={isCompleted}
-                    isActive={isActive}
+                    isActive={isActive && !preparing}
                     mediaBandMm={mediaBandMm}
                   />
-                  {isActive && (
+                  {isActive && !preparing && (
                     <div
                       className={`laser-beam-spot ${format !== "bdr" ? "laser-beam-red" : ""}`}
                       style={{ left: `${50 + (20 + laserPct * 0.27)}%` }}
@@ -740,7 +735,7 @@ export function BurnSheetModal({
               )}
 
               {/* Minimal corner optical readouts matching macOS BurnSheetView */}
-              <div className="chamber-pill chamber-tl">
+              {!preparing && <div className="chamber-pill chamber-tl">
                 <span
                   className={`drive-dot ${isCompleted ? "drive-dot-ready" : isActive ? "drive-dot-active" : ""}`}
                 />
@@ -748,11 +743,11 @@ export function BurnSheetModal({
                   {format === "cdr700" ? "780 nm" : format === "dvdr" ? "650 nm" : "405 nm"}{" "}
                   {isVirtual ? "Dry-Run" : "Laser"}{!rates && ` · Requested ${effectiveSpeedLabel}`}
                 </span>
-              </div>
+              </div>}
 
-              <div className="chamber-pill chamber-tr">
+              {!preparing && <div className="chamber-pill chamber-tr">
                 r {currentRadius.toFixed(1)} / {coveredEndMm.toFixed(1)} mm
-              </div>
+              </div>}
 
               {isCompleted && (
                 <div className="burn-confetti" aria-hidden="true">
@@ -769,9 +764,9 @@ export function BurnSheetModal({
                 </div>
               )}
 
-              <div className="chamber-pill chamber-bl">
+              {!preparing && <div className="chamber-pill chamber-bl">
                 {busyMessage ? "Preparing stream…" : `${progressPct}%`}
-              </div>
+              </div>}
             </div>
 
             {/* Progress / Completion / Error Card */}
@@ -782,7 +777,9 @@ export function BurnSheetModal({
                     <IconCheckCircle size={15} />
                     <strong>{burnProgress.message}</strong>
                   </div>
-                  <div style={{ marginTop: 4 }}>{driveTest && !image?.parallax ? <RecordDriveTest result={driveTest} /> : viewingInstruction}</div>
+                  {!isVirtual && (
+                    <div style={{ marginTop: 4 }}>{driveTest && !image?.parallax ? <RecordDriveTest result={driveTest} /> : viewingTip}</div>
+                  )}
                 </div>
                 <div className="burn-complete-telemetry">
                   <div className="burn-complete-cell">
@@ -792,13 +789,13 @@ export function BurnSheetModal({
                     </span>
                   </div>
                   <div className="burn-complete-cell">
-                    <span className="burn-complete-label">Physical Band</span>
+                    <span className="burn-complete-label">{isVirtual ? "Simulated band" : "Physical Band"}</span>
                     <span className="burn-complete-val">
                       {coveredStartMm.toFixed(1)}–{coveredEndMm.toFixed(1)} mm
                     </span>
                   </div>
                   <div className="burn-complete-cell">
-                    <span className="burn-complete-label">Burn Time · Avg</span>
+                    <span className="burn-complete-label">{isVirtual ? "Dry run time · Avg" : "Burn Time · Avg"}</span>
                     <span className="burn-complete-val">
                       {formatElapsedClock(displayElapsedSecs)} · {burnProgress.speedMbS.toFixed(1)} MiB/s
                     </span>
@@ -807,7 +804,7 @@ export function BurnSheetModal({
               </div>
             ) : isFailed && burnProgress ? (
               <div className="notice notice-error">
-                <strong>Burn failed</strong>
+                <strong>{isVirtual ? "Dry run failed" : "Burn failed"}</strong>
                 <div style={{ marginTop: 4 }}>{burnProgress.message}</div>
               </div>
             ) : isCancelled && burnProgress ? (
@@ -818,7 +815,7 @@ export function BurnSheetModal({
               <div className="burn-progress-card">
                 <div className="burn-progress-top">
                   <span className="burn-progress-stage">
-                    {busyMessage ?? burnProgress?.message ?? "Initializing burner…"}
+                    {preparing ? "No data written yet." : busyMessage ?? burnProgress?.message ?? "Initializing burner…"}
                   </span>
                   <span className="burn-progress-eta">{etaText ?? `${progressPct}%`}</span>
                 </div>
@@ -845,6 +842,13 @@ export function BurnSheetModal({
               <div className="notice">
                 Browser preview mode — run HoloDisc Desktop (Windows or Linux) for direct SCSI optical burning.
               </div>
+            ) : !readiness.canStart ? (
+              <div className="banner-row banner-warn" role="status">
+                <span className="banner-row-lead">
+                  <IconWarning size={14} style={{ flexShrink: 0 }} />
+                  <span>{readiness.message}</span>
+                </span>
+              </div>
             ) : isVirtual ? (
               <div className="banner-row banner-warn">
                 <span className="banner-row-lead">
@@ -860,28 +864,28 @@ export function BurnSheetModal({
                   <IconArrowUpRight size={11} />
                 </button>
               </div>
-            ) : probe?.ready ? (
+            ) : (
               <div className="banner-row banner-ok">
                 <span className="banner-row-lead">
                   <IconCheckCircle size={14} style={{ flexShrink: 0 }} />
                   <span>
-                    Ready · Blank {probe.profileName} in {selectedDrive?.displayName}.
-                  </span>
-                </span>
-              </div>
-            ) : (
-              <div className="banner-row banner-warn">
-                <span className="banner-row-lead">
-                  <IconWarning size={14} style={{ flexShrink: 0 }} />
-                  <span>
-                    {probe?.warning ??
-                      `Insert a blank 25 GB BD-R or 4.7 GB DVD-R into ${selectedDrive?.displayName ?? "your optical drive"}.`}
+                    Ready · Blank {probe?.profileName} in {selectedDrive?.displayName}.
                   </span>
                 </span>
               </div>
             )}
 
-            {hasRadial3DTopArcMismatch && onUseRadial360 && (
+            {format === "dvdr" && (emptyDvd || dvdFrame !== undefined || renderStyle === "stereoParallax3D") && (
+              <div className={emptyDvd ? "banner-row banner-warn" : "notice"} role="status">
+                {emptyDvd
+                  ? "This DVD has no visible artwork. Add a visible layer or choose another frame."
+                  : dvdFrame !== undefined
+                    ? `DVD writes frame ${dvdFrame + 1} as a still. Use BD-R for motion.`
+                    : "DVD writes a still image. Use BD-R for stereo depth."}
+              </div>
+            )}
+
+            {format === "bdr" && hasRadial3DTopArcMismatch && onUseRadial360 && (
               <div className="banner-row banner-warn">
                 <span className="banner-row-lead">
                   <IconWarning size={14} style={{ flexShrink: 0 }} />
@@ -896,7 +900,7 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {renderStyle !== "stereoParallax3D" && has3DModel && (
+            {format === "bdr" && renderStyle !== "stereoParallax3D" && has3DModel && (
               <div className="banner-row banner-warn">
                 <span className="banner-row-lead">
                   <IconWarning size={14} style={{ flexShrink: 0 }} />
@@ -932,7 +936,7 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {allowCalibration && !isVirtual && onDriveTest && probe?.ready && probe.isBlank && probe.profile === 0x41 && probe.detectedFormat === "bdr" && (
+            {allowCalibration && readiness.canStart && !isVirtual && onDriveTest && probe?.profile === 0x41 && (
               <button type="button" className="btn btn-compact" disabled={effectiveSpeed === "max"}
                 onClick={() => onDriveTest(effectiveSpeed, profileKey(selectedDrive, probe, effectiveSpeed))}>
                 Choose a drive test or full parallax ISO…
@@ -1001,7 +1005,7 @@ export function BurnSheetModal({
               >
                 <IconRefresh size={13} />
               </button>
-              {!isVirtual && (
+              {selectedDrive && !isVirtual && (
                 <button
                   type="button"
                   className="btn btn-compact"
@@ -1013,12 +1017,16 @@ export function BurnSheetModal({
                 </button>
               )}
             </div>
-            {hostPlatform?.os === "linux" && isTauri && isVirtual && (
-              <div className="burn-caption">
-                Linux optical access uses <code className="mono-code">/dev/sr0</code> via udev rules
-                (<code className="mono-code">packaging/linux/install-udev-rules.sh</code>) or the{" "}
-                <code className="mono-code">cdrom</code> group.
-              </div>
+            {hostPlatform?.os === "linux" && isTauri && (isVirtual || !selectedDrive || probeError) && (
+              <details className="burn-caption linux-drive-help">
+                <summary>Can’t see your burner?</summary>
+                <p>Connect your drive, then select Refresh drives. If you just installed the DEB or RPM, reconnect your USB drive to apply the included access rules.</p>
+                <p>The AppImage doesn’t install drive rules. If Linux denies access, check your drive permissions.</p>
+                <button type="button" className="btn btn-compact"
+                  onClick={() => void openExternalUrl("https://github.com/blosmo/holodisc/blob/main/docs/LINUX.md#optical-drive-permissions-udev")}>
+                  Linux drive setup <IconArrowUpRight size={11} />
+                </button>
+              </details>
             )}
 
             {/* 3. Pre-Burn Review Row */}
@@ -1181,7 +1189,7 @@ export function BurnSheetModal({
               {span === "quickRing" && (
                 <div className="burn-caption">
                   Fits the full disc design radially into a {coveredWidthMm.toFixed(1)} mm test ring
-                  ({estDuration}). Choose {fullCoverage} for true 1:1 proportions.
+                  ({estDuration} to write). Choose {fullCoverage} for true 1:1 proportions.
                 </div>
               )}
             </div>
@@ -1209,7 +1217,7 @@ export function BurnSheetModal({
                     className={`mac-seg-btn ${effectiveSpeed === sp ? "mac-seg-active" : ""}`}
                     onClick={() => onSpeedChange(sp)}
                   >
-                    {speedLabel(sp, probe?.maxWriteSpeedX)}
+                    {speedLabel(sp, speedProbe?.maxWriteSpeedX)}
                   </button>
                 ))}
               </div>
@@ -1343,7 +1351,7 @@ export function BurnSheetModal({
                           <button
                             type="button"
                             className="btn btn-compact"
-                            onClick={onPreviewCalibrationSpokes}
+                            onClick={() => onPreviewCalibrationSpokes(profile)}
                           >
                             {format === "cdr700" ? CD_CALIBRATION_SPOKE : "Preview Spokes"}
                           </button>
@@ -1353,12 +1361,18 @@ export function BurnSheetModal({
                             type="button"
                             className="btn btn-compact"
                             onClick={() => onBurnCalibrationRing(effectiveSpeed, profile)}
-                            disabled={probe !== null && !probe.ready}
+                            disabled={!isTauri || !readiness.canStart}
                           >
-                            Burn 30s Ring
+                            {isVirtual ? "Simulate Spokes" : "Burn Spokes"}
                           </button>
                         )}
                       </div>
+                      {onBurnCalibrationRing && (
+                        <div className="burn-caption">
+                          {isVirtual ? "Simulate the calibration spokes without writing a disc."
+                            : `Burn calibration spokes only. This uses a blank disc. Your project and files are excluded. ${formatBytes(spokeBytes)} (${spokeTime} to write at ${effectiveSpeedLabel}).`}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1427,7 +1441,7 @@ export function BurnSheetModal({
           {isActive ? (
             <>
               <button type="button" className="btn btn-danger" onClick={onCancelBurn}>
-                Cancel Burn
+                {isVirtual ? "Cancel Dry Run" : "Cancel Burn"}
               </button>
               <div style={{ flex: 1 }} />
               <button type="button" className="btn btn-primary" onClick={onClose}>
@@ -1493,7 +1507,7 @@ export function BurnSheetModal({
                 type="button"
                 className="btn"
                 onClick={onExportIso}
-                disabled={!isoPlan}
+                disabled={!isoPlan || emptyDvd}
               >
                 <IconImport size={13} />
                 <span>Export .iso…</span>
@@ -1506,7 +1520,7 @@ export function BurnSheetModal({
                   type="button"
                   className="btn btn-primary btn-pill-cta"
                   onClick={() => onStartBurn(effectiveSpeed, profile)}
-                  disabled={!isoPlan || (probe !== null && !probe.ready)}
+                  disabled={!isTauri || !isoPlan || !readiness.canStart || emptyDvd}
                 >
                   {isVirtual ? <IconPlayCircle size={14} /> : <IconDisc size={14} />}
                   <span>

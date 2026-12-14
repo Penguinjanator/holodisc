@@ -161,7 +161,9 @@ export function isWatertight(mesh: Mesh): boolean {
 }
 
 /** Parse Wavefront OBJ `v` / `f` records (triangles, quads, n-gons, v/vt/vn, negative indices). */
-export function parseObjMesh(objText: string, name = "obj"): Mesh & { normals?: Float32Array } {
+export function parseObjMesh(
+  objText: string, name = "obj", coordinates: "source" | "project" = "source",
+): Mesh & { normals?: Float32Array } {
   const verts: number[] = [];
   const norms: number[] = [];
   const idx: number[] = [];
@@ -171,16 +173,19 @@ export function parseObjMesh(objText: string, name = "obj"): Mesh & { normals?: 
     const parts = line.split(/\s+/);
     if (parts[0] === "v") {
       const [x, y, z] = parts.slice(1, 4).map(Number);
-      if (![x, y, z].every(Number.isFinite)) throw new Error(`invalid vertex: ${raw}`);
+      if (![x, y, z].every(v => Number.isFinite(Math.fround(v)))) throw new Error(`invalid vertex: ${raw}`);
       verts.push(x, y, z);
     } else if (parts[0] === "vn") {
       const [nx, ny, nz] = parts.slice(1, 4).map(Number);
-      if ([nx, ny, nz].every(Number.isFinite)) norms.push(nx, ny, nz);
+      if (![nx, ny, nz].every(v => Number.isFinite(Math.fround(v)))) throw new Error(`invalid normal: ${raw}`);
+      norms.push(nx, ny, nz);
     } else if (parts[0] === "f") {
+      if (parts.length < 4) throw new Error(`invalid face: ${raw}`);
       const count = verts.length / 3;
       const face = parts.slice(1).map((token) => {
-        const v = parseInt(token.split("/")[0], 10);
-        if (!Number.isFinite(v) || v === 0) throw new Error(`invalid face index: ${raw}`);
+        const rawIndex = token.split("/")[0];
+        const v = Number(rawIndex);
+        if (!/^[+-]?\d+$/.test(rawIndex) || !Number.isSafeInteger(v) || v === 0) throw new Error(`invalid face index: ${raw}`);
         const i = v < 0 ? count + v : v - 1;
         if (i < 0 || i >= count) throw new Error(`face index out of range: ${raw}`);
         return i;
@@ -189,7 +194,10 @@ export function parseObjMesh(objText: string, name = "obj"): Mesh & { normals?: 
     }
   }
   if (!verts.length || !idx.length) throw new Error("OBJ has no faces");
-  const base = normalizeMesh({ name, positions: Float32Array.from(verts), indices: Uint32Array.from(idx) });
+  // Fitting an imported file is a one-time operation. A project mesh is already in
+  // layer units and normalizing it again changes its size on the physical disc.
+  const geometry = { name, positions: Float32Array.from(verts), indices: Uint32Array.from(idx) };
+  const base = coordinates === "project" ? geometry : normalizeMesh(geometry);
   return norms.length === verts.length ? { ...base, normals: Float32Array.from(norms) } : base;
 }
 

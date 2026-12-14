@@ -3,10 +3,33 @@ import HoloDiscCore
 import MetalKit
 import SwiftUI
 import UniformTypeIdentifiers
+import simd
 
 /// `MTKView` turning mouse input into select / polar-drag, orbit, lamp and zoom.
 final class BenchMTKView: MTKView {
     enum Gesture { case none, orbit, lamp, layer }
+
+    // Recorded after submission so UI tests observe the live canvas, not just
+    // the scene prepared by the CPU or a separate offscreen renderer.
+    fileprivate(set) var submittedSceneVersion: Int?
+
+    // A second Finder open can stop MetalKit's display link even though AppKit
+    // is still updating the window. Static scenes need an explicit redraw.
+    func refresh(animated: Bool) {
+        if animated {
+            if enableSetNeedsDisplay { enableSetNeedsDisplay = false }
+            if isPaused { isPaused = false }
+        } else {
+            if !isPaused { isPaused = true }
+            if !enableSetNeedsDisplay { enableSetNeedsDisplay = true }
+            needsDisplay = true
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && isPaused { needsDisplay = true }
+    }
 
     /// Returns true when the press lands on a layer (starts a polar drag).
     var onPress: ((SIMD2<Double>, Float) -> Bool)?
@@ -21,6 +44,7 @@ final class BenchMTKView: MTKView {
     var onDropTargeted: ((Bool) -> Void)?
     var onDropFiles: (([URL]) -> Void)?
     private var gesture = Gesture.none
+    private var lastDragPoint: NSPoint?
     private var moved = false
     private var cursorPushed = false
 
@@ -38,6 +62,7 @@ final class BenchMTKView: MTKView {
             }
             popCursorIfNeeded()
             gesture = .none
+            lastDragPoint = nil
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -93,6 +118,7 @@ final class BenchMTKView: MTKView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         moved = false
+        lastDragPoint = event.locationInWindow
         if event.modifierFlags.contains(.option) {
             gesture = .lamp
         } else if onPress?(normalized(event), aspect) == true {
@@ -107,11 +133,21 @@ final class BenchMTKView: MTKView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard gesture != .none else { return }
         moved = true
+        let current = event.locationInWindow
+        let previous = lastDragPoint ?? current
+        lastDragPoint = current
+        // Absolute pointer sources can change the cursor position without reporting
+        // relative motion. AppKit's window Y axis is the inverse of mouse deltaY.
+        let absolute = event.deltaX == 0 && event.deltaY == 0
+        let dx = absolute ? current.x - previous.x : event.deltaX
+        let dy = absolute ? previous.y - current.y : event.deltaY
         switch gesture {
-        case .lamp: onLamp?(event.deltaX, event.deltaY)
+        case .lamp: onLamp?(dx, dy)
         case .layer: onLayerDrag?(normalized(event), aspect)
-        case .orbit, .none: onOrbit?(event.deltaX, event.deltaY)
+        case .orbit: onOrbit?(dx, dy)
+        case .none: break
         }
     }
 
@@ -125,6 +161,7 @@ final class BenchMTKView: MTKView {
         case .none: break
         }
         gesture = .none
+        lastDragPoint = nil
     }
 
     override func keyDown(with event: NSEvent) {
@@ -151,6 +188,31 @@ final class CanvasDropState {
 struct MetalDiscView: NSViewRepresentable {
     @Bindable var model: StudioModel
     var dropState: CanvasDropState
+    // SwiftUI observes these values when the view is created. Reading them only
+    // inside MTKViewDelegate.draw does not invalidate this NSViewRepresentable.
+    struct Frame: Equatable {
+        let document: UInt64
+        let version: Int
+        let render: DiscRenderSettings
+        let mode: StudioMode
+        let eye: StereoEyePreview
+        let spinRate: Double
+        let rockRate: Double
+        var animated: Bool { spinRate != 0 || rockRate != 0 }
+
+        @MainActor init(_ model: StudioModel, reduceMotion: Bool) {
+            document = model.previewDocument
+            version = model.sceneVersion
+            render = model.render
+            mode = model.mode
+            eye = model.stereoEyePreview
+            // The turntable preset respects Reduce Motion. Explicit playback
+            // uses the same slower speed as the Windows and Linux apps.
+            spinRate = model.spinning ? (reduceMotion ? 8 : 18) : 0
+            rockRate = (model.rocking && model.mode == .animate) ? (reduceMotion ? 0.25 : 0.9) : 0
+        }
+    }
+    let frame: Frame
 
     func makeCoordinator() -> Coordinator { Coordinator(model: model, dropState: dropState) }
 
@@ -175,41 +237,38 @@ struct MetalDiscView: NSViewRepresentable {
         }
         view.delegate = coordinator
         view.onPress = { v, aspect in
-            if coordinator.model.spinning {
-                coordinator.commitLocalSpin()
-                coordinator.model.spinning = false
-            }
-            return coordinator.model.beginDiscPress(view: v, aspect: aspect)
+            guard let model = coordinator.currentModel else { return false }
+            if model.spinning { model.spinning = false }
+            return model.beginDiscPress(view: v, aspect: aspect)
         }
-        view.onLayerDrag = { v, aspect in coordinator.model.dragDisc(view: v, aspect: aspect) }
-        view.onLayerDragEnd = { coordinator.model.endDiscDrag() }
-        view.onClickEmpty = { coordinator.model.clickEmptyDisc() }
-        view.onDelete = { if coordinator.model.mode == .design { coordinator.model.deleteSelection() } }
+        view.onLayerDrag = { v, aspect in coordinator.currentModel?.dragDisc(view: v, aspect: aspect) }
+        view.onLayerDragEnd = { coordinator.currentModel?.endDiscDrag() }
+        view.onClickEmpty = { coordinator.currentModel?.clickEmptyDisc() }
+        view.onDelete = {
+            guard let model = coordinator.currentModel, model.mode == .design else { return }
+            model.deleteSelection()
+        }
         view.onDropTargeted = { targeted in
             if coordinator.dropState.isTargeted != targeted {
                 coordinator.dropState.isTargeted = targeted
             }
         }
         view.onDropFiles = { urls in
-            coordinator.model.importFiles(urls)
+            coordinator.currentModel?.importFiles(urls)
         }
         view.onOrbit = { dx, dy in
-            let axisLock = coordinator.model.cameraAxisLock
-            if axisLock == .free || axisLock == .horizontalOnly {
-                coordinator.model.render.cameraYawDeg -= Double(dx) * 0.4
-            }
-            if axisLock == .free || axisLock == .verticalOnly {
-                coordinator.model.render.cameraPitchDeg = min(89, max(8, coordinator.model.render.cameraPitchDeg + Double(dy) * 0.3))
-            }
+            coordinator.currentModel?.orbitCamera(dx: Double(dx), dy: Double(dy))
         }
         view.onLamp = { dx, dy in
-            coordinator.model.render.lightAzimuthDeg = (coordinator.model.render.lightAzimuthDeg - Double(dx) * 0.5 + 360)
+            guard let model = coordinator.currentModel else { return }
+            model.render.lightAzimuthDeg = (model.render.lightAzimuthDeg - Double(dx) * 0.5 + 360)
                 .truncatingRemainder(dividingBy: 360)
-            coordinator.model.render.lightElevationDeg = min(85, max(5, coordinator.model.render.lightElevationDeg - Double(dy) * 0.3))
+            model.render.lightElevationDeg = min(85, max(5, model.render.lightElevationDeg - Double(dy) * 0.3))
         }
-        view.onLampEnd = { coordinator.model.commitLamp() }
+        view.onLampEnd = { coordinator.currentModel?.commitLamp() }
         view.onZoom = { delta in
-            coordinator.model.render.cameraDistanceMm = min(520, max(80, coordinator.model.render.cameraDistanceMm - Double(delta)))
+            guard let model = coordinator.currentModel else { return }
+            model.render.cameraDistanceMm = min(520, max(80, model.render.cameraDistanceMm - Double(delta)))
         }
         return view
     }
@@ -217,6 +276,12 @@ struct MetalDiscView: NSViewRepresentable {
     func updateNSView(_ view: BenchMTKView, context: Context) {
         context.coordinator.model = model
         context.coordinator.dropState = dropState
+        context.coordinator.apply(frame, to: view)
+    }
+
+    static func dismantleNSView(_ view: BenchMTKView, coordinator: Coordinator) {
+        view.isPaused = true
+        view.delegate = nil
     }
 
     @MainActor
@@ -228,38 +293,28 @@ struct MetalDiscView: NSViewRepresentable {
         private var uploadedFieldVersion = -1
         private var uploadedTilt = Double.nan
         private var uploadedFrame = -1
-        private var lastTime = CACurrentMediaTime()
+        private let document: UInt64
+        // AppKit can detach the old view and deliver mouse-up after another
+        // document is already using the shared Studio model.
+        var currentModel: StudioModel? { model.previewDocument == document ? model : nil }
+        private var lastTime: CFTimeInterval?
         private var rockPhase = 0.0
-        private var localSpinDeg = 0.0
+        private var spinRate = 0.0
+        private var rockRate = 0.0
         private var lastPublishedTiltDeg = Double.nan
-        private var cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
         init(model: StudioModel, dropState: CanvasDropState) {
             self.model = model
             self.dropState = dropState
+            self.document = model.previewDocument
             super.init()
-            accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                }
-            }
         }
 
-        deinit {
-            if let accessibilityObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
-            }
-        }
-
-        func commitLocalSpin() {
-            guard abs(localSpinDeg) > 1e-6 else { return }
-            model.render.spinDeg = (model.render.spinDeg + localSpinDeg).truncatingRemainder(dividingBy: 360)
-            localSpinDeg = 0
+        func apply(_ frame: Frame, to view: BenchMTKView) {
+            spinRate = frame.spinRate
+            rockRate = frame.rockRate
+            if view.isPaused || !frame.animated { lastTime = nil }
+            view.refresh(animated: frame.animated)
         }
 
         nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -269,24 +324,18 @@ struct MetalDiscView: NSViewRepresentable {
         }
 
         private func render(_ view: MTKView) {
+            guard let model = currentModel else { return }
             guard let renderer, let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
                   let buffer = renderer.queue.makeCommandBuffer(),
                   let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
             let now = CACurrentMediaTime()
-            let dt = now - lastTime
-            lastTime = now
-            let reduceMotion = cachedReduceMotion
-            if model.spinning && !reduceMotion {
-                // Keep 60 Hz spin local to the Metal coordinator so SwiftUI views
-                // observing `model.render` never invalidate at 60 FPS.
-                localSpinDeg = (localSpinDeg + dt * 18).truncatingRemainder(dividingBy: 360)
-            } else if !model.spinning && abs(localSpinDeg) > 1e-6 {
-                // Preserve exact pause angle into model.render.spinDeg so guides,
-                // overlays, and pointer hit-testing stay locked to the paused disc.
-                commitLocalSpin()
+            let dt = lastTime.map { now - $0 } ?? 0
+            lastTime = view.isPaused ? nil : now
+            if model.spinning {
+                model.playbackOffsetDeg = (model.playbackOffsetDeg + dt * spinRate).truncatingRemainder(dividingBy: 360)
             }
             if model.rocking && model.mode == .animate {
-                rockPhase += dt * (reduceMotion ? 0.25 : 0.9)
+                rockPhase += dt * rockRate
                 let nextTilt = 25 * sin(rockPhase)
                 if lastPublishedTiltDeg.isNaN || abs(nextTilt - lastPublishedTiltDeg) >= 0.5 {
                     lastPublishedTiltDeg = nextTilt
@@ -336,8 +385,7 @@ struct MetalDiscView: NSViewRepresentable {
             }
             uploadedMeshVersion = model.meshVersion
             uploadedFieldVersion = model.fieldVersion
-            var settings = model.render
-            settings.spinDeg = (model.render.spinDeg + localSpinDeg).truncatingRemainder(dividingBy: 360)
+            var settings = model.displayedRender
             settings.time = now
             renderer.settings = settings
             let size = view.drawableSize
@@ -345,6 +393,7 @@ struct MetalDiscView: NSViewRepresentable {
             encoder.endEncoding()
             buffer.present(drawable)
             buffer.commit()
+            (view as? BenchMTKView)?.submittedSceneVersion = uploadedMeshVersion &+ uploadedFieldVersion
         }
     }
 }
@@ -364,17 +413,30 @@ struct DiscCanvas: View {
             ZStack {
                 Theme.studioBackdrop
                 GeometryReader { geo in
+                    // The disc spans about 78% of the default viewport height.
+                    // Keep the Metal surface, guides and pointer mapping together.
+                    let size = CGSize(width: geo.size.width,
+                                      height: min(geo.size.height, geo.size.width * 1.2))
                     ZStack {
                         if model.isTileWallActive && model.wallViewMode == .wall {
                             TileWallPreviewView(model: model)
                         } else {
-                            MetalDiscView(model: model, dropState: dropState)
-                            ReferenceGuideOverlay(model: model, size: geo.size)
+                            // A reused Metal layer can keep the previous drawable
+                            // after a second Finder open. Rebuild only on document
+                            // changes, never for edits or Save As.
+                            let frame = MetalDiscView.Frame(model, reduceMotion: reduceMotion)
+                            MetalDiscView(model: model, dropState: dropState, frame: frame)
+                                .id(frame.document)
+                            ReferenceGuideOverlay(model: model, size: size)
                                 .allowsHitTesting(false)
-                            GuidesOverlay(model: model, size: geo.size)
-                                .allowsHitTesting(false)
+                            if model.mode == .design {
+                                GuidesOverlay(model: model, size: size)
+                                    .allowsHitTesting(false)
+                            }
                         }
                     }
+                    .frame(width: size.width, height: size.height)
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 }
             }
             .clipped()
@@ -412,6 +474,9 @@ struct DiscCanvas: View {
             .padding(.vertical, 14)
 
             CanvasDropOverlay(model: model, state: dropState)
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced { model.spinning = false }
         }
     }
 
@@ -791,12 +856,19 @@ struct AnimateStageBar: View {
     @Bindable var model: StudioModel
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            controls(compact: false).fixedSize(horizontal: true, vertical: false)
+            controls(compact: true)
+        }
+    }
+
+    private func controls(compact: Bool) -> some View {
         let rockHelp = model.rocking ? "Pause Rock" : "Auto-Rock"
         let tiltHelp = "Tilt Angle"
         let lightHelp = "Viewing Light"
         let resetHelp = "Reset View"
 
-        HStack(spacing: 12) {
+        return HStack(spacing: compact ? 6 : 12) {
             StageIconButton(
                 symbol: model.rocking ? "pause.fill" : "play.fill",
                 active: model.rocking,
@@ -811,7 +883,7 @@ struct AnimateStageBar: View {
                 Slider(value: $model.render.tiltDeg, in: TiltResponseModel.tiltRangeDeg) { Text("Tilt") }
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(width: 230)
+                    .frame(maxWidth: compact ? 165 : 230)
                     .disabled(model.rocking)
                     .accessibilityLabel("Disc tilt")
                     .accessibilityValue(String(format: "%.0f degrees", model.render.tiltDeg))
@@ -824,8 +896,9 @@ struct AnimateStageBar: View {
                 }
                 .font(.system(size: 10, weight: .medium).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 230)
+                .frame(maxWidth: compact ? 165 : 230)
             }
+            .frame(width: compact ? nil : 230)
             .stageTooltip(tiltHelp)
             .accessibilityLabel(tiltHelp)
 
@@ -838,13 +911,15 @@ struct AnimateStageBar: View {
                 .fill(Theme.hairline)
                 .frame(width: 1, height: 22)
 
-            Picker("Light", selection: $model.discAnimation.illuminant) {
-                ForEach(Illuminant.allCases) { Text($0.shortLabel).tag($0) }
+            Group {
+                if compact {
+                    lightPicker.pickerStyle(.menu).frame(width: 85)
+                } else {
+                    lightPicker.pickerStyle(.segmented).frame(width: 220)
+                }
             }
-            .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            .frame(width: 220)
             .stageTooltip(lightHelp)
             .accessibilityLabel(lightHelp)
 
@@ -864,6 +939,12 @@ struct AnimateStageBar: View {
         .glass(18)
         .shadow(color: .black.opacity(0.45), radius: 20, y: 10)
         .stageTooltipHost()
+    }
+
+    private var lightPicker: some View {
+        Picker("Light", selection: $model.discAnimation.illuminant) {
+            ForEach(Illuminant.allCases) { Text($0.shortLabel).tag($0) }
+        }
     }
 
     private var frameLabel: String {
@@ -991,7 +1072,7 @@ private struct ReferenceGuideOverlay: View {
            model.referenceGuideOpacity > 0.005,
            size.width > 10, size.height > 10 {
             let aspect = Float(max(size.width, 1) / max(size.height, 1))
-            let render = model.render
+            let render = model.displayedRender
             if let centerNorm = render.viewPoint(disc: .zero, height: 0.1, aspect: aspect),
                let rightNorm = render.viewPoint(disc: SIMD2(BD.outerRadiusMm, 0), height: 0.1, aspect: aspect),
                let leftNorm = render.viewPoint(disc: SIMD2(-BD.outerRadiusMm, 0), height: 0.1, aspect: aspect),
@@ -1053,11 +1134,14 @@ struct GuidesOverlay: View {
     var body: some View {
         let ringColor = colorScheme == .light ? Color.black.opacity(0.14) : Color.white.opacity(0.09)
         let axisColor = colorScheme == .light ? Color.black.opacity(0.11) : Color.white.opacity(0.07)
+        // Read the pose in the body so SwiftUI invalidates the overlay when
+        // Metal advances. The selection must follow the object during spin.
+        let render = model.displayedRender
         Canvas { ctx, size in
-            let render = model.render
             let aspect = Float(max(size.width, 1) / max(size.height, 1))
+            let transform = render.viewProjection(aspect: aspect) * render.discModel
             func point(_ p: SIMD2<Double>, height: Double = 0) -> CGPoint? {
-                render.viewPoint(disc: p, height: height, aspect: aspect)
+                DiscRenderSettings.viewPoint(disc: p, height: height, transform: transform)
                     .map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
             }
             func polyline(_ pts: [SIMD2<Double>], closed: Bool, height: Double = 0) -> Path {

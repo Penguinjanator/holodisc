@@ -4,7 +4,19 @@ HoloDisc Desktop runs natively on Linux (`x86_64` and `aarch64`) using **WebKitG
 
 ## Install
 
-Download `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), or `.AppImage` from [GitHub Releases](https://github.com/blosmo/holodisc/releases). `.deb` and `.rpm` packages ship FreeDesktop AppStream metadata at `/usr/share/metainfo/org.holodisc.studio.metainfo.xml` alongside the desktop entry.
+The [Linux downloads](https://github.com/blosmo/holodisc/releases) are for 64-bit Intel and AMD computers. On Debian or Ubuntu, choose the DEB. On Fedora, RHEL or openSUSE, choose the RPM. Both install the drive rules and a desktop entry. On other distributions, try the AppImage.
+
+### Open the AppImage
+
+1. Download the AppImage and open its **Properties** in your file manager.
+2. In **Permissions**, allow the file to run as a program.
+3. Double-click the file to open HoloDisc.
+
+If Linux reports a FUSE error, open a terminal in the download folder. Replace the filename below with the name of your download. This [AppImage option](https://docs.appimage.org/user-guide/troubleshooting/fuse.html) extracts temporary files and removes them when you close the app.
+
+```bash
+./HoloDisc_2.2.2_amd64.AppImage --appimage-extract-and-run
+```
 
 ## Native Linux UI & Workflow Parity
 
@@ -15,26 +27,27 @@ HoloDisc Desktop keeps full 3-column Studio workflow parity with macOS and Windo
 
 ## Optical Drive Permissions (`udev`)
 
-`.deb` and `.rpm` packages automatically install `/usr/lib/udev/rules.d/70-holodisc-optical.rules`, granting logged-in desktop users (`uaccess`) and `cdrom` group members read/write access (`0660`) to optical writers.
+Open **Burn Disc** and select **Refresh drives**. If your burner appears and HoloDisc can read the disc, you’re ready. A virtual dry run works without a burner.
 
-If you run the `.AppImage` or build from source:
+DEB and RPM packages install `/usr/lib/udev/rules.d/70-holodisc-optical.rules`. Reconnect your USB drive after installation. The rule grants access to the active desktop user through `uaccess` and to members of the `cdrom` group.
+
+The AppImage is a single file. It doesn’t include the setup script. If the AppImage can’t access your drive, download **Source code (zip)** for your version from [GitHub Releases](https://github.com/blosmo/holodisc/releases). Extract it and open a terminal in the extracted folder. Review the script and rules first. The script requires administrator permission.
 
 ```bash
 cd apps/desktop
-./packaging/linux/install-udev-rules.sh
+bash packaging/linux/install-udev-rules.sh
 ```
 
-Or manually add your user to the group that owns optical drives. Run only the line for your distro:
+The script installs a rule for optical drives, adds your account to the `cdrom` group and reloads the device rules. Sign out and back in after a group change. Open HoloDisc as your regular user.
+
+If access still fails, check your group membership and the device name and permissions.
 
 ```bash
-# Debian, Ubuntu, Fedora, openSUSE
-sudo usermod -aG cdrom "$USER"
-# Arch Linux and Arch-based distros (no cdrom group; optical drives belong to the optical group)
-sudo usermod -aG optical "$USER"
-# Then log out and back in, or replug your USB Blu-ray drive
+id -nG
+ls -l /dev/sr*
 ```
 
-If a previously burned disc is auto-mounted and returns `Device or resource busy`, unmount it before starting a burn:
+If an auto-mounted disc returns `Device or resource busy`, unmount it. Replace `/dev/sr0` with the device name of your optical drive.
 
 ```bash
 udisksctl unmount -b /dev/sr0

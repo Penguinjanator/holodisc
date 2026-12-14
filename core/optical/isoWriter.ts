@@ -35,10 +35,11 @@ import {
   DVD_FIRST_LAYER0_PSN,
   DVD_GEOMETRY,
   DVD_INNER_RADIUS_MM,
+  DVD_DARK_FILLER_BYTE,
+  fillDvdArtworkSector,
   invertDvdSectorScramblerInto,
   type DiscFormat,
 } from "./dvd";
-import type { GratingCell } from "./gratingSolver";
 import {
   assignFileLbas,
   both16,
@@ -524,8 +525,6 @@ interface ClusterJob {
   reads: MediaRead[];
 }
 
-const CHUNK_BYTES = 64;
-
 /**
  * Core cluster producer: metadata and pattern sectors are filled in place;
  * media sectors are returned as read requests so the sync and async
@@ -552,9 +551,9 @@ function* clusterJobs(options: IsoBuildOptions, scratch?: Uint8Array): Generator
     return bands[0];
   };
   const field = options.field;
-  const cell: GratingCell | undefined = field?.cell;
-  const carrier: PatternCursor = { bytes: cell ? cell.carrier.bytes : [0xaa], phase: 0 };
-  const filler: PatternCursor = { bytes: cell ? cell.filler.bytes : [0xaa], phase: 0 };
+  const filler: PatternCursor = { bytes: plan.format === "dvdr" ? [DVD_DARK_FILLER_BYTE] : field?.cell.filler.bytes ?? [0xaa], phase: 0 };
+  const trim = options.spiralShearTrimDeg ?? 0;
+  const dvdShear = Number.isFinite(trim) ? Math.min(60, Math.max(-60, trim)) * Math.PI / 180 : 0;
   const calCursor: PatternCursor = { bytes: [0xaa], phase: 0 };
   const holo = plan.hologramRegion;
   const [rCov0, rCov1] = layout ? [holo.rStartMm, holo.rEndMm] : plan.coveredRadiusMm;
@@ -655,24 +654,9 @@ function* clusterJobs(options: IsoBuildOptions, scratch?: Uint8Array): Generator
       } else if (field && !inHologram) {
         // Metadata-cluster tail around the filesystem: TIR dark field.
         fillPattern(target, 0, BYTES_PER_SECTOR, filler);
-      } else if (field) {
-        const loc = fp.geometry.locateSector(lba);
-        const rDesign = compressed
-          ? field.rMinMm + ((loc.radiusMm - rCov0) / Math.max(rCov1 - rCov0, 1e-9)) * (field.rMaxMm - field.rMinMm)
-          : loc.radiusMm;
-        const rSample = layout ? Math.max(field.rMinMm, Math.min(rDesign, field.rMaxMm - 1e-9)) : Math.min(rDesign, field.rMaxMm - 1e-9);
-        for (let k = 0; k < BYTES_PER_SECTOR; k += CHUNK_BYTES) {
-          const arcMm = (k / BYTES_PER_SECTOR) * fp.geometry.sectorLengthMm;
-          const theta = loc.thetaRad + arcMm / loc.radiusMm;
-          const brightness = sampleField(field, rSample, theta);
-          error += brightness;
-          if (error >= 0.5) {
-            error -= 1;
-            fillPattern(target, k, CHUNK_BYTES, carrier);
-          } else {
-            fillPattern(target, k, CHUNK_BYTES, filler);
-          }
-        }
+      } else if (field && fp.format === "dvdr") {
+        fillDvdArtworkSector(target, lba, compressed ? rCov0 : field.rMinMm,
+          compressed ? rCov1 : field.rMaxMm, dvdShear, field);
       }
       if (fp.format === "dvdr") {
         invertDvdSectorScramblerInto(target, fp.firstPsn + lba, out, off);

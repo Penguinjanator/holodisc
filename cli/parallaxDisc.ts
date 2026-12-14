@@ -108,7 +108,7 @@ export function registrationAngle(radiusMm: number, slipUm: number, geometry = b
   return slipUm === 0 ? 0 : (slipUm * Math.log(radiusMm / inner)) / (1000 * geometry.pitchMm);
 }
 
-export type DiscTarget = (xMm: number, yMm: number) => number;
+export type DiscTarget = ((xMm: number, yMm: number) => number) & { readonly sourceX?: 0 | 60 };
 export function experimentalCluster(cluster: number, atlas?: DiscTarget, slipUm = 0, geometry = ba5) {
   const total = atlas ? CLUSTERS_PER_LAYER : calibrationClusters;
   if (!Number.isInteger(cluster) || cluster < 0 || cluster >= total)
@@ -121,9 +121,16 @@ export function experimentalCluster(cluster: number, atlas?: DiscTarget, slipUm 
       format: "bdr",
       clusters: total,
       createdAt: new Date("2026-01-01T00:00:00Z"),
-      volumeId: atlas ? "HD_FP_EXPERIMENT" : "HD_FP_CAL",
+      // Bind the lighting instructions to the actual atlas, independent of the filename.
+      volumeId: !atlas ? "HD_FP_CAL" : atlas.sourceX === 0 ? "HD_FP_RADIAL" : "HD_FP_EXPERIMENT",
     }).next();
     if (first.done) throw new Error("Missing ISO metadata");
+    // A project title can normalize to HD_FP_RADIAL. Require a second, non-title
+    // marker in the ISO system identifier, just as the drive-test chooser does.
+    if (atlas?.sourceX === 0) {
+      const id = "HD_BA5_532NM_R0_Z530".padEnd(32, " ");
+      first.value.bytes.set(new TextEncoder().encode(id), 16 * BYTES_PER_SECTOR + 8);
+    }
     return first.value.bytes;
   }
   const bytes = new Uint8Array(PAYLOAD_BYTES_PER_CLUSTER);

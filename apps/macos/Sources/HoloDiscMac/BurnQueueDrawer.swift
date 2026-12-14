@@ -12,7 +12,7 @@ struct BurnQueueDrawer: View {
 
     private var isCompleted: Bool { model.isBurnCompleted }
     private var isActive: Bool { model.isBurnActive }
-    private var drive: OpticalDrive { model.burnedDrive ?? model.selectedDrive }
+    private var drive: OpticalDrive { model.displayedBurnDrive }
     private var fraction: Double {
         if isCompleted { return 1.0 }
         return min(1, max(0, model.burnProgress?.fraction ?? 0))
@@ -187,7 +187,7 @@ struct BurnQueueDrawer: View {
                         model.cancelBurn()
                     }
                     .controlSize(.small)
-                    .disabled(model.burnCancelling)
+                    .disabled(!model.canCancelBurn)
                 } else if isCompleted && !drive.isVirtual {
                     Button {
                         model.ejectDisc(drive: drive)

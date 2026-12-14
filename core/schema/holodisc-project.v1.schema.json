@@ -6,6 +6,7 @@
   "type": "object",
   "required": ["title", "layers"],
   "properties": {
+    "schemaVersion": { "const": 1 },
     "title": {
       "type": "string",
       "minLength": 1,
@@ -65,11 +66,11 @@
       "properties": {
         "mode": {
           "type": "string",
-          "enum": ["static3D", "tiltFlipbook", "spinFlipbook"]
+          "enum": ["static3D", "tiltFlipbook", "spinFlipbook", "turntable"]
         },
-        "preset": { "type": "string" },
+        "preset": { "type": ["string", "null"] },
         "frameCount": { "type": "integer", "minimum": 1, "maximum": 16 },
-        "illuminant": { "type": "string" }
+        "illuminant": { "type": ["string", "null"] }
       }
     },
     "layers": {
@@ -82,8 +83,14 @@
           "name": { "type": "string" },
           "kind": {
             "type": "string",
-            "enum": ["curvedText", "shape", "model3D", "reliefImage"]
+            "enum": ["curvedText", "curvedText3D", "shape", "model3D", "reliefImage", "design2D"]
           },
+          "meshSpace": { "enum": ["source", "project"] },
+          "image3DMode": { "enum": ["extrude3D", "photoDepth"] },
+          "extrudeThickness": { "type": "number", "minimum": 0.08, "maximum": 0.65 },
+          "extrudeBevel": { "type": "number", "minimum": 0, "maximum": 0.14 },
+          "cutoutBackend": { "enum": ["nativeAlpha", "solidBackdrop", "biRefNetLite"] },
+          "cutoutDataUrl": { "type": "string", "pattern": "^data:image/" },
           "isVisible": { "type": "boolean", "default": true },
           "groupId": {
             "type": "string",

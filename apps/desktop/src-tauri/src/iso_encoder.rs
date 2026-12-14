@@ -30,7 +30,8 @@ const DVD_CHANNEL_BIT_LENGTH_MM: f64 = 133.333_333_333_333_34e-6;
 const DVD_SECTOR_LENGTH_MM: f64 =
     (DVD_CHANNEL_BITS_PER_ECC_BLOCK * DVD_CHANNEL_BIT_LENGTH_MM) / 16.0;
 
-const CHUNK_BYTES: usize = 64;
+const DVD_CHUNK_BYTES: usize = 128;
+const DVD_CARRIER_LADDER: [u8; 6] = [0x00, 0x01, 0x11, 0x33, 0x55, 0xAA];
 
 /// Largest single ISO-9660 extent: 4 GiB − 2 KiB (sector-aligned).
 const ISO_MAX_EXTENT_BYTES: u64 = 0xFFFF_F800;
@@ -236,7 +237,10 @@ impl DvdSpiralGeometry {
 
     #[inline]
     fn locate_sector(&self, lba: u64) -> (f64, f64) {
-        let arc_mm = (lba as f64) * self.sector_length_mm;
+        self.locate_arc(lba as f64 * self.sector_length_mm)
+    }
+
+    fn locate_arc(&self, arc_mm: f64) -> (f64, f64) {
         if arc_mm <= 0.0 {
             return (self.r0, 0.0);
         }
@@ -266,19 +270,23 @@ impl DvdSpiralGeometry {
 /// Per-sector DVD-R sampling frame (macOS `HybridISOWriter` DVD-R branch parity).
 #[derive(Debug, Clone, Copy)]
 struct DvdSectorFrame {
-    /// Design radius (mm) clamped into the field band; selects the field row.
-    r_sample: f64,
-    /// Spiral angle at the sector start plus the radial shear twist (rad, not wrapped).
     theta0: f64,
-    /// Angle advance per mm of track inside the sector (`1 / r`, same sense as the spiral).
-    inv_r: f64,
+    inv_speed: f64,
+    curvature_correction: f64,
+    frac0: f64,
+    frac_per_rad: f64,
+    shear_rad: f64,
 }
 
 impl DvdSectorFrame {
-    /// Field angle (rad, not wrapped) `arc_mm` along the track from the sector start.
+    /// Solve the spiral once per sector. The second-order expansion of dθ/ds =
+    /// 1 / hypot(r, b) accounts for the increasing radius within each sector.
     #[inline]
-    fn theta_at(&self, arc_mm: f64) -> f64 {
-        self.theta0 + arc_mm * self.inv_r
+    fn sample_at(&self, arc_mm: f64) -> (f64, f64) {
+        let step = arc_mm * self.inv_speed;
+        let advance = step * (1.0 - self.curvature_correction * step);
+        let frac = self.frac0 + self.frac_per_rad * advance;
+        (frac, self.theta0 + advance + self.shear_rad * frac)
     }
 }
 
@@ -1042,6 +1050,7 @@ fn build_bd_optical_plan(spec: &HologramStreamSpec) -> Result<PreparedOpticalPla
 pub struct HologramIsoReader {
     is_dvdr: bool,
     cd_spiral: Option<crate::cd_channel::CdSpiral>,
+    exact_cd_spokes: bool,
     uses_direct_physical_radius: bool,
     total_clusters: u64,
     current_cluster: u64,
@@ -1056,11 +1065,6 @@ pub struct HologramIsoReader {
     r_max_mm: f64,
     r_cov0_mm: f64,
     r_cov1_mm: f64,
-    carrier_bytes: Vec<u8>,
-    filler_bytes: Vec<u8>,
-    carrier_phase: usize,
-    filler_phase: usize,
-    dither_error: f64,
     field_u8: Vec<u8>,
     dvd_geometry: DvdSpiralGeometry,
     dvd_keys: Box<[[u8; BYTES_PER_SECTOR]; 16]>,
@@ -1097,7 +1101,7 @@ impl HologramIsoReader {
             .checked_mul(spec.angular_bins)
             .ok_or_else(|| "Field dimensions overflow".to_string())?;
 
-        let is_dvdr = spec.format.eq_ignore_ascii_case("dvdr");
+        let is_dvdr = BluRayMediaPreset::from_str_loose(&spec.format).is_dvd();
         let is_cd = spec.format.eq_ignore_ascii_case("cdr700");
         if is_cd && spec.total_clusters > crate::cd_channel::SECTORS_PER_DISC / SECTORS_PER_CLUSTER as u64 {
             return Err("Image exceeds CD-R capacity".into());
@@ -1147,8 +1151,6 @@ impl HologramIsoReader {
                     spec.field_u8.len()
                 ));
             }
-            // The DVD-R sampler clamps into `[rMin, rMax - 1e-9]`; `f64::clamp` panics (and the
-            // release profile aborts) on an empty or non-finite band, so reject it up front.
             if !(spec.r_min_mm.is_finite()
                 && spec.r_max_mm.is_finite()
                 && spec.r_max_mm - 1e-9 > spec.r_min_mm)
@@ -1162,20 +1164,10 @@ impl HologramIsoReader {
         };
         let dvd_shear_rad = dvd_shear_trim_rad(spec.spiral_shear_trim_deg);
 
-        let carrier_bytes = if spec.carrier_bytes.is_empty() {
-            vec![0xAA]
-        } else {
-            spec.carrier_bytes
-        };
-        let filler_bytes = if spec.filler_bytes.is_empty() {
-            vec![0x00]
-        } else {
-            spec.filler_bytes
-        };
-
         Ok(Self {
             is_dvdr,
             cd_spiral,
+            exact_cd_spokes: false,
             uses_direct_physical_radius: spec.uses_direct_physical_radius,
             total_clusters: spec.total_clusters,
             current_cluster: 0,
@@ -1186,11 +1178,6 @@ impl HologramIsoReader {
             r_max_mm: spec.r_max_mm,
             r_cov0_mm: spec.r_cov0_mm,
             r_cov1_mm: spec.r_cov1_mm,
-            carrier_bytes,
-            filler_bytes,
-            carrier_phase: 0,
-            filler_phase: 0,
-            dither_error: 0.0,
             field_u8: spec.field_u8,
             dvd_geometry: DvdSpiralGeometry::new(
                 DVD_INNER_RADIUS_MM,
@@ -1218,6 +1205,22 @@ impl HologramIsoReader {
         })
     }
 
+    /// Only for the canonical calibration target. A preview grid loses thin
+    /// spokes near the outer edge, so evaluate this pattern at each frame.
+    pub(crate) fn cd_calibration_spokes(
+        clusters: u64,
+        title: String,
+        shear_deg: f64,
+    ) -> Result<Self, String> {
+        let mut spec = minimal_stream_spec(
+            "cdr700", clusters, Some(title), None, Some(shear_deg), vec![0], 1, 1,
+        );
+        spec.uses_direct_physical_radius = true;
+        let mut reader = Self::new(spec)?;
+        reader.exact_cd_spokes = true;
+        Ok(reader)
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.total_clusters * (PAYLOAD_BYTES_PER_CLUSTER as u64)
     }
@@ -1228,7 +1231,12 @@ impl HologramIsoReader {
             return 0.0;
         }
         let r_span = (self.r_max_mm - self.r_min_mm).max(1e-9);
-        let ri = (((radius_mm - self.r_min_mm) / r_span) * (self.radial_bins as f64))
+        self.field_brightness((radius_mm - self.r_min_mm) / r_span, theta_rad)
+    }
+
+    #[inline]
+    fn field_brightness(&self, frac: f64, theta_rad: f64) -> f64 {
+        let ri = (frac * (self.radial_bins as f64))
             .floor()
             .clamp(0.0, (self.radial_bins - 1) as f64) as usize;
         let two_pi = 2.0 * PI;
@@ -1240,8 +1248,16 @@ impl HologramIsoReader {
     }
 
     #[inline]
-    fn sample_field_dvd(&self, radius_mm: f64, theta_rad: f64) -> f64 {
-        self.sample_field(radius_mm, theta_rad)
+    fn dvd_carrier(&self, frac: f64, theta_rad: f64) -> u8 {
+        if !(0.0..=1.0).contains(&frac) {
+            return DVD_CARRIER_LADDER[0];
+        }
+        let brightness = self.field_brightness(frac, theta_rad);
+        if brightness < 0.05 {
+            return DVD_CARRIER_LADDER[0];
+        }
+        let last = DVD_CARRIER_LADDER.len() - 1;
+        DVD_CARRIER_LADDER[((brightness * last as f64).round() as usize).clamp(1, last)]
     }
 
     fn find_media_extent(&self, lba: u64) -> Option<usize> {
@@ -1321,70 +1337,50 @@ impl HologramIsoReader {
         Ok(())
     }
 
-    /// DVD-R sampling frame for `lba`, mirroring the macOS `HybridISOWriter` DVD-R branch:
-    /// `theta = (r - r0) / b + shearRad * frac` with `frac = (rDesign - rMin) / rSpan`,
-    /// advancing by `+arc / r` along the sector.
     #[inline]
     fn dvd_sector_frame(&self, lba: u64) -> DvdSectorFrame {
-        let r_cov_span = (self.r_cov1_mm - self.r_cov0_mm).max(1e-9);
-        let r_field_span = self.r_max_mm - self.r_min_mm;
-        let (radius_mm, base_theta) = self.dvd_geometry.locate_sector(lba);
-        let r_design =
-            self.r_min_mm + ((radius_mm - self.r_cov0_mm) / r_cov_span) * r_field_span;
-        let r_sample = r_design.clamp(self.r_min_mm, self.r_max_mm - 1e-9);
-        let frac = (r_sample - self.r_min_mm) / r_field_span.max(1e-9);
+        // For compressed artwork the normalized design radius is exactly the
+        // physical fraction of the covered band. Smart trim keeps physical radii.
+        let (lo, hi) = if self.uses_direct_physical_radius {
+            (self.r_min_mm, self.r_max_mm)
+        } else {
+            (self.r_cov0_mm, self.r_cov1_mm)
+        };
+        let span = (hi - lo).max(1e-9);
+        let (r, theta0) = self.dvd_geometry.locate_sector(lba);
+        let b = self.dvd_geometry.b;
+        let speed_squared = r * r + b * b;
         DvdSectorFrame {
-            r_sample,
-            theta0: base_theta + self.dvd_shear_rad * frac,
-            inv_r: 1.0 / radius_mm.max(1e-6),
+            theta0,
+            inv_speed: 1.0 / speed_squared.sqrt(),
+            curvature_correction: 0.5 * b * r / speed_squared,
+            frac0: (r - lo) / span,
+            frac_per_rad: b / span,
+            shear_rad: self.dvd_shear_rad,
         }
     }
 
     fn render_dvd_cluster(&mut self, cluster_lba: u64, holo_mask: u32) {
-        let sector_len_mm = self.dvd_geometry.sector_length_mm;
-        let mut target = [0u8; BYTES_PER_SECTOR];
-        let carrier_len = self.carrier_bytes.len();
-        let filler_len = self.filler_bytes.len();
-
+        // DVD EFMPlus uses a fixed brightness ladder. Ignore any Blu-ray
+        // carrier, filler or dither settings left in an older Studio spec.
+        let chunk_arc =
+            self.dvd_geometry.sector_length_mm / (BYTES_PER_SECTOR / DVD_CHUNK_BYTES) as f64;
         for s in 0..SECTORS_PER_CLUSTER {
             if ((holo_mask >> s) & 1) == 0 {
                 continue;
             }
-            let lba = cluster_lba + (s as u64);
-            let off = s * BYTES_PER_SECTOR;
+            let lba = cluster_lba + s as u64;
             let frame = self.dvd_sector_frame(lba);
-
-            let mut k = 0usize;
-            while k < BYTES_PER_SECTOR {
-                let arc_mm = ((k as f64) / (BYTES_PER_SECTOR as f64)) * sector_len_mm;
-                let brightness = self.sample_field_dvd(frame.r_sample, frame.theta_at(arc_mm));
-                self.dither_error += brightness;
-                if self.dither_error >= 0.5 {
-                    self.dither_error -= 1.0;
-                    for slot in &mut target[k..k + CHUNK_BYTES] {
-                        *slot = self.carrier_bytes[self.carrier_phase];
-                        self.carrier_phase += 1;
-                        if self.carrier_phase == carrier_len {
-                            self.carrier_phase = 0;
-                        }
-                    }
-                } else {
-                    for slot in &mut target[k..k + CHUNK_BYTES] {
-                        *slot = self.filler_bytes[self.filler_phase];
-                        self.filler_phase += 1;
-                        if self.filler_phase == filler_len {
-                            self.filler_phase = 0;
-                        }
-                    }
-                }
-                k += CHUNK_BYTES;
-            }
-
-            let out_slice = &mut self.cluster_buf[off..off + BYTES_PER_SECTOR];
             let psn = DVD_FIRST_LAYER0_PSN.wrapping_add(lba as u32);
             let key = &self.dvd_keys[((psn >> 4) & 0x0f) as usize];
-            for i in 0..BYTES_PER_SECTOR {
-                out_slice[i] = target[i] ^ key[i];
+            for (chunk, key_bytes) in key.chunks_exact(DVD_CHUNK_BYTES).enumerate() {
+                let (frac, theta) = frame.sample_at((chunk as f64 + 0.5) * chunk_arc);
+                let carrier = self.dvd_carrier(frac, theta);
+                let start = s * BYTES_PER_SECTOR + chunk * DVD_CHUNK_BYTES;
+                let dst = &mut self.cluster_buf[start..start + DVD_CHUNK_BYTES];
+                for (out, &mask) in dst.iter_mut().zip(key_bytes) {
+                    *out = carrier ^ mask;
+                }
             }
         }
     }
@@ -1404,7 +1400,11 @@ impl HologramIsoReader {
             } else {
                 self.r_min_mm + (radius - INNER_RADIUS_MM) / width * design_width
             };
-            let level = (self.sample_field(r, theta) * 255.0).round() as u8;
+            let level = if self.exact_cd_spokes {
+                cd_channel::calibration_spoke(r, theta)
+            } else {
+                (self.sample_field(r, theta) * 255.0).round() as u8
+            };
             *symbol = cd_channel::contrast(frame, level);
         }
 
@@ -1559,7 +1559,7 @@ pub fn minimal_stream_spec(
     radial_bins: usize,
     angular_bins: usize,
 ) -> HologramStreamSpec {
-    let is_dvd = format.eq_ignore_ascii_case("dvdr47") || format.eq_ignore_ascii_case("dvdr");
+    let is_dvd = BluRayMediaPreset::from_str_loose(format).is_dvd();
     HologramStreamSpec {
         format: format.to_string(),
         total_clusters,
@@ -1612,6 +1612,36 @@ mod tests {
     use crate::fast_optical::sector_keystream_fast;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn exact_cd_target_matches_the_physical_spokes_across_sector_boundaries() {
+        use crate::cd_channel::{self, HIGH_TRANSITION, LOW_TRANSITION};
+        let mut reader = HologramIsoReader::cd_calibration_spokes(
+            cd_channel::clusters_to_radius(45.0), "Calibration".into(), -10.0,
+        ).unwrap();
+        let spiral = reader.cd_spiral.unwrap();
+        for radius in [34.5, 35.5, 40.0, 44.9] {
+            let lba = cd_channel::clusters_to_radius(radius) * SECTORS_PER_CLUSTER as u64;
+            reader.render_cd_cluster(spiral, lba, u32::MAX);
+            let mut illuminated = false;
+            for sector in 0..SECTORS_PER_CLUSTER {
+                let mut expected = [0; BYTES_PER_SECTOR];
+                cd_channel::write_payload(lba + sector as u64, 0, &mut expected, |frame, _| {
+                    let (r, theta) = spiral.position(frame);
+                    let angle = theta.to_degrees().rem_euclid(30.0);
+                    if (35.0..45.0).contains(&r) && angle.min(30.0 - angle).to_radians() * r < 0.3 {
+                        illuminated = true;
+                        HIGH_TRANSITION
+                    } else {
+                        LOW_TRANSITION
+                    }
+                });
+                let start = sector * BYTES_PER_SECTOR;
+                assert_eq!(reader.cluster_buf[start..start + BYTES_PER_SECTOR], expected);
+            }
+            assert_eq!(illuminated, radius >= 35.0);
+        }
+    }
 
     #[test]
     fn cd_trimmed_layout_samples_at_the_physical_radius() {
@@ -1912,47 +1942,90 @@ mod tests {
         }
     }
 
+    fn assert_dvd_sector(reader: &HologramIsoReader, iso: &[u8], lba: usize, expected: &[u8; 16]) {
+        let start = lba * BYTES_PER_SECTOR;
+        let key = &reader.dvd_keys[((0x30000 + lba) >> 4) & 15];
+        for i in 0..BYTES_PER_SECTOR {
+            assert_eq!(iso[start + i] ^ key[i], expected[i / 128], "LBA {lba}, byte {i}");
+        }
+    }
+
     #[test]
-    fn dvd_encoder_samples_field_along_spiral_frame() {
-        let keys = build_dvd_keystreams();
+    fn dvd_midpoints_follow_positive_winding_and_radial_shear() {
         for trim_deg in [0.0_f64, 30.0, -17.5] {
             let (reader, iso) = encode_dvd(dvd_parity_spec(Some(trim_deg)));
-            let mut mirror_mismatches = 0usize;
-            // Clusters 1 and 2 hold only hologram sectors (cluster 0 carries ISO-9660 metadata).
-            let first_lba = SECTORS_PER_CLUSTER as u64;
-            let end_lba = 3 * (SECTORS_PER_CLUSTER as u64);
-            for lba in first_lba..end_lba {
-                let frame = reader.dvd_sector_frame(lba);
-                assert!(
-                    frame.theta_at(DVD_SECTOR_LENGTH_MM) > frame.theta_at(0.0),
-                    "LBA {lba}: the angle must keep winding with the spiral inside a sector"
-                );
-                let psn = DVD_FIRST_LAYER0_PSN + (lba as u32);
-                let key = &keys[((psn >> 4) & 0x0f) as usize];
-                let off = (lba as usize) * BYTES_PER_SECTOR;
-                let mut k = 0usize;
-                while k < BYTES_PER_SECTOR {
-                    let arc_mm = ((k as f64) / (BYTES_PER_SECTOR as f64)) * DVD_SECTOR_LENGTH_MM;
-                    let theta = frame.theta_at(arc_mm);
-                    let bright = reader.sample_field_dvd(frame.r_sample, theta) > 0.5;
-                    // Field values are 0 or 255, so the error-diffusion dither is exact per chunk.
-                    let expected: u8 = if bright { 0xAA } else { 0x00 };
-                    for i in k..k + CHUNK_BYTES {
-                        assert_eq!(
-                            iso[off + i] ^ key[i],
-                            expected,
-                            "trim {trim_deg} deg, LBA {lba}, byte {i}"
-                        );
-                    }
-                    if (reader.sample_field_dvd(frame.r_sample, -theta) > 0.5) != bright {
-                        mirror_mismatches += 1;
-                    }
-                    k += CHUNK_BYTES;
-                }
+            for lba in 32..96 {
+                // Independent of the fast sector frame, solve the exact spiral at
+                // all 16 chunk centers and look up the asymmetric test pattern.
+                let expected = std::array::from_fn(|ch| {
+                    let arc = (lba as f64 + (ch as f64 + 0.5) / 16.0) * DVD_SECTOR_LENGTH_MM;
+                    let (r, _) = reader.dvd_geometry.locate_arc(arc);
+                    let frac = (r - 23.0) / 2.0;
+                    let theta = (r - 24.0) / reader.dvd_geometry.b + trim_deg.to_radians() * frac;
+                    let bin = (theta.rem_euclid(2.0 * PI) / (2.0 * PI) * 16.0) as usize;
+                    if matches!(bin, 1 | 2 | 3 | 6 | 10) { 0xAA } else { 0 }
+                });
+                assert_dvd_sector(&reader, &iso, lba, &expected);
             }
-            // The field is mirror-asymmetric, so a flipped winding sign would change the image.
-            assert!(mirror_mismatches > 0, "trim {trim_deg} deg: field must be winding-sensitive");
         }
+    }
+
+    #[test]
+    fn dvd_uses_efmplus_grays_even_with_stale_bluray_carriers() {
+        let geom =
+            DvdSpiralGeometry::new(DVD_INNER_RADIUS_MM, DVD_TRACK_PITCH_MM, DVD_SECTOR_LENGTH_MM);
+        let levels = vec![0, 12, 13, 25, 76, 77, 102, 127, 128, 153, 178, 179, 204, 229, 230, 255];
+        let expected = [
+            0, 0, 1, 1, 1, 0x11, 0x11, 0x11, 0x33, 0x33, 0x33, 0x55, 0x55, 0x55, 0xAA, 0xAA,
+        ];
+        for format in ["dvdr", "dvdR47", "DVD-R", "DVD+R"] {
+            for direct in [true, false] {
+                let mut spec = minimal_stream_spec(format, 3, None, None, None, levels.clone(), 16, 1);
+                spec.carrier_bytes = vec![0x44, 0x77];
+                spec.filler_bytes = vec![0xAA];
+                spec.cell_kind = Some(vec![HD_CELL_CONST_BYTE; 16]);
+                spec.cell_byte = Some(vec![0x44; 16]);
+                spec.metadata_cluster0 = vec![0xA5; PAYLOAD_BYTES_PER_CLUSTER];
+                spec.uses_direct_physical_radius = direct;
+                // Fit exactly 16 radial rows into a single sector. Neighboring
+                // sectors must remain dark, even next to the brightest row.
+                let lo = geom.locate_sector(48).0;
+                let hi = geom.locate_sector(49).0;
+                if direct {
+                    spec.r_min_mm = lo;
+                    spec.r_max_mm = hi;
+                } else {
+                    spec.r_cov0_mm = lo;
+                    spec.r_cov1_mm = hi;
+                }
+                let (reader, iso) = encode_dvd(spec);
+                assert!(iso[..PAYLOAD_BYTES_PER_CLUSTER].iter().all(|&b| b == 0xA5));
+                assert_dvd_sector(&reader, &iso, 47, &[0; 16]);
+                assert_dvd_sector(&reader, &iso, 48, &expected);
+                assert_dvd_sector(&reader, &iso, 49, &[0; 16]);
+            }
+        }
+    }
+
+    #[test]
+    fn dvd_preserves_generated_metadata_and_file_sectors() {
+        let path = unique_temp_file("dvd-track");
+        let data = vec![0x4D; BYTES_PER_SECTOR + 37];
+        fs::write(&path, &data).unwrap();
+        let mut spec = dvd_parity_spec(None);
+        spec.mixtape_files = Some(vec![MixtapeDiskFile {
+            path: path.display().to_string(),
+            iso_name: "Track.bin".into(),
+            size_bytes: data.len() as u64,
+        }]);
+        let (reader, iso) = encode_dvd(spec);
+        drop(reader);
+        fs::remove_file(path).unwrap();
+        let pvd = 16 * BYTES_PER_SECTOR;
+        assert_eq!(&iso[pvd..pvd + 7], b"\x01CD001\x01");
+        let start = PAYLOAD_BYTES_PER_CLUSTER;
+        assert_eq!(&iso[start..start + data.len()], &data);
+        assert!(iso[start + data.len()..start + 2 * BYTES_PER_SECTOR].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1978,30 +2051,18 @@ mod tests {
         for lba in [0u64, 33, 47, 64, 95] {
             let flat = flat_reader.dvd_sector_frame(lba);
             let trimmed = trim_reader.dvd_sector_frame(lba);
-            assert_eq!(flat.r_sample, trimmed.r_sample, "LBA {lba}: the trim must not move rows");
-            // macOS: frac = (rDesign - rMin) / rSpan over the 24..58 mm field band.
-            let frac = (flat.r_sample - 24.0) / (58.0 - 24.0);
-            assert!(frac > 0.49 && frac < 0.51, "LBA {lba}: frac {frac}");
-            let expected = trim_deg * PI / 180.0 * frac;
             for arc_mm in [0.0, 2.0, DVD_SECTOR_LENGTH_MM] {
-                let twist = trimmed.theta_at(arc_mm) - flat.theta_at(arc_mm);
+                let (frac, theta) = flat.sample_at(arc_mm);
+                let (trimmed_frac, trimmed_theta) = trimmed.sample_at(arc_mm);
+                assert_eq!(frac, trimmed_frac, "LBA {lba}: the trim must not move rows");
+                assert!(frac > 0.49 && frac < 0.51, "LBA {lba}: frac {frac}");
+                let twist = trimmed_theta - theta;
+                let expected = trim_deg.to_radians() * frac;
                 assert!(
                     (twist - expected).abs() < 1e-9,
                     "LBA {lba}, arc {arc_mm} mm: twist {twist} rad, expected {expected} rad"
                 );
             }
-            // Independent start-angle check (macOS HybridISOWriter DVD-R branch):
-            // theta0 = +(r - r0) / b + shearRad * frac (mod 2π). The twist check above cancels the
-            // base angle, so only this check catches a sign flip of `base_theta` in
-            // `dvd_sector_frame`.
-            let (r, _) = trim_reader.dvd_geometry.locate_sector(lba);
-            let raw = (r - DVD_INNER_RADIUS_MM) / trim_reader.dvd_geometry.b;
-            let d = (trimmed.theta0 - expected - raw).rem_euclid(2.0 * PI);
-            assert!(
-                d < 1e-9 || 2.0 * PI - d < 1e-9,
-                "LBA {lba}: theta0 {} must be +(r - r0) / b + shear * frac (mod 2π), off by {d} rad",
-                trimmed.theta0
-            );
         }
 
         // Out-of-range trims clamp to the ±60° calibration range.

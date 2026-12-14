@@ -41,16 +41,17 @@ public struct DefaultWishboxDriveProvider: WishboxOpticalDriveProvider {
     public init() {}
 
     public func currentReadiness() async -> WishboxPrintSpooler.DriveReadiness {
-        guard let drive = OpticalBurner.availableDrives(includeVirtual: false).first else {
+        let drives = OpticalBurner.availableDrives(includeVirtual: false)
+        guard let drive = OpticalDrive.physicalWriter(in: drives) else {
             return WishboxPrintSpooler.DriveReadiness(
-                driveAttached: false,
+                driveAttached: !drives.isEmpty,
                 driveName: nil,
                 mediaReady: false,
                 mediaKind: "none",
                 mediaProfile: nil,
                 mediaId: nil,
                 freeBlocks: nil,
-                notReadyReason: "no optical drive attached"
+                notReadyReason: drives.isEmpty ? "no optical drive attached" : "Connect one optical drive for automatic printing."
             )
         }
         do {
@@ -64,6 +65,8 @@ public struct DefaultWishboxDriveProvider: WishboxOpticalDriveProvider {
             }
             return WishboxPrintSpooler.DriveReadiness(
                 driveAttached: true,
+                driveID: drive.id,
+                selectedDisc: probe.selection,
                 driveName: drive.displayName,
                 mediaReady: probe.ready && !probe.isCD,
                 mediaKind: kind,
@@ -87,7 +90,7 @@ public struct DefaultWishboxDriveProvider: WishboxOpticalDriveProvider {
     }
 
     public func physicalDriveForBurn() async -> OpticalDrive? {
-        OpticalBurner.availableDrives(includeVirtual: false).first
+        OpticalDrive.physicalWriter(in: OpticalBurner.availableDrives(includeVirtual: false))
     }
 
     public func burn(
@@ -118,6 +121,9 @@ public struct DefaultWishboxDriveProvider: WishboxOpticalDriveProvider {
 public actor WishboxPrintSpooler {
     public struct DriveReadiness: Sendable, Equatable, Codable {
         public var driveAttached: Bool
+        /// Local IORegistry identity. The heartbeat sends only the display name.
+        public var driveID: UInt64?
+        public var selectedDisc: DiscProbe.Selection?
         public var driveName: String?
         public var mediaReady: Bool
         public var mediaKind: String
@@ -128,6 +134,8 @@ public actor WishboxPrintSpooler {
 
         public init(
             driveAttached: Bool,
+            driveID: UInt64? = nil,
+            selectedDisc: DiscProbe.Selection? = nil,
             driveName: String? = nil,
             mediaReady: Bool,
             mediaKind: String,
@@ -137,6 +145,8 @@ public actor WishboxPrintSpooler {
             notReadyReason: String? = nil
         ) {
             self.driveAttached = driveAttached
+            self.driveID = driveID
+            self.selectedDisc = selectedDisc
             self.driveName = driveName
             self.mediaReady = mediaReady
             self.mediaKind = mediaKind
@@ -452,21 +462,8 @@ public actor WishboxPrintSpooler {
 
     private func burnClaimedJob(_ job: ClaimEnvelope.ClaimedJob, readiness: DriveReadiness) async throws
         -> (ProgressReport, OpticalDrive?) {
-        let targetDrive: OpticalDrive
-        if job.dryRun {
-            targetDrive = .virtualDryRun
-        } else {
-            guard config.allowPhysicalBurn else {
-                throw spoolError("Physical burns disabled on daemon — restart with --allow-physical-burn.")
-            }
-            let freshReadiness = await config.driveProvider.currentReadiness()
-            guard freshReadiness.mediaReady, let drive = await config.driveProvider.physicalDriveForBurn() else {
-                var snapshot = latestSnapshot
-                snapshot.mediaReady = false
-                await publish(snapshot)
-                throw spoolError("Blank disc removed before laser burn started.")
-            }
-            targetDrive = drive
+        guard job.dryRun || config.allowPhysicalBurn else {
+            throw spoolError("Physical burns are disabled. Restart with --allow-physical-burn.")
         }
 
         let imageData = try await loadArtworkData(mediaUrl: job.mediaUrl, inlineDataUrl: job.inlineImageDataUrl)
@@ -477,10 +474,29 @@ public actor WishboxPrintSpooler {
             mediaKind: readiness.mediaKind
         )
         let isDryRun = job.dryRun
-        let writer = try await Task.detached(priority: .userInitiated) { () -> HybridISOWriter in
+        var writer = try await Task.detached(priority: .userInitiated) { () -> HybridISOWriter in
             let field = AnimationComposer.compose(project, options: isDryRun ? .interactive : .burnMaster)
             return try HybridISOWriter(project: project, field: field)
         }.value
+
+        let targetDrive: OpticalDrive
+        if isDryRun {
+            targetDrive = .virtualDrive(for: project.discFormat)
+        } else {
+            // Artwork download and composition can outlive the original drive or blank.
+            let fresh = await config.driveProvider.currentReadiness()
+            guard fresh.driveAttached, fresh.mediaReady, fresh == readiness, let selected = fresh.selectedDisc,
+                  fresh.mediaKind == project.discFormat.rawValue, let id = fresh.driveID,
+                  let drive = await config.driveProvider.physicalDriveForBurn(),
+                  !drive.isVirtual, drive.id == id else {
+                var snapshot = latestSnapshot
+                snapshot.mediaReady = false
+                await publish(snapshot)
+                throw spoolError("The drive or disc changed. Check both before burning.")
+            }
+            targetDrive = drive
+            writer.selectedDisc = selected
+        }
 
         let start = ProgressReport(
             jobId: job.jobId, leaseToken: job.leaseToken, status: "burning",

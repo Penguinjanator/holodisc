@@ -381,12 +381,19 @@ export function parseStlMesh(buffer: ArrayBuffer, name = "model.stl"): Mesh {
   });
 }
 
-export function meshToObjText(mesh: Mesh): string {
+export function meshToObjText(mesh: Mesh & { normals?: Float32Array }): string {
+  // String(-0) is "0", which changes HDM1 bytes even for a title-only edit.
+  const component = (n: number) => Object.is(n, -0) ? "-0" : String(n);
   const lines: string[] = [];
   for (let i = 0; i < mesh.positions.length; i += 3) {
     lines.push(
-      `v ${mesh.positions[i].toFixed(4)} ${mesh.positions[i + 1].toFixed(4)} ${mesh.positions[i + 2].toFixed(4)}`,
+      `v ${component(mesh.positions[i])} ${component(mesh.positions[i + 1])} ${component(mesh.positions[i + 2])}`,
     );
+  }
+  if (mesh.normals?.length === mesh.positions.length) {
+    for (let i = 0; i < mesh.normals.length; i += 3) {
+      lines.push(`vn ${component(mesh.normals[i])} ${component(mesh.normals[i + 1])} ${component(mesh.normals[i + 2])}`);
+    }
   }
   for (let i = 0; i < mesh.indices.length; i += 3) {
     lines.push(`f ${mesh.indices[i] + 1} ${mesh.indices[i + 1] + 1} ${mesh.indices[i + 2] + 1}`);
@@ -402,7 +409,7 @@ export function parseMeshFile(fileName: string, buffer: ArrayBuffer): { mesh: Me
   }
   const text = new TextDecoder().decode(buffer);
   const mesh = parseObjMesh(text, fileName);
-  return { mesh, objText: text };
+  return { mesh, objText: meshToObjText(mesh) };
 }
 
 /** Rasterize an uploaded PNG/JPG/WebP/SVG into a normalized luminance/alpha grid for 2D relief layers. */
@@ -1622,7 +1629,7 @@ export interface MediaBandPlan {
 }
 
 /**
- * Mixtape data band in field design radius (mm) for the live canvas and burn chamber, or null when the plan has
+ * Mixtape data band in field design radius (mm) for the live canvas, or null when the plan has
  * no media region. Mirrors macOS `DiscComposition.mediaDesignBand()` / `designRadius(physical:covered:directPhysical:)`:
  * `directPhysical` keeps the physical radius (1:1 Smart Trim); otherwise the covered band `[c0, c1]` maps linearly
  * onto the field design radius `[field.rMinMm, field.rMaxMm]`.

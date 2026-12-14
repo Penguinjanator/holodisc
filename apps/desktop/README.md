@@ -30,7 +30,7 @@ sudo apt-get update && sudo apt-get install -y \
 3. USB optical drive permissions without `sudo`:
    - `.deb` / `.rpm` packages install `/usr/lib/udev/rules.d/70-holodisc-optical.rules` automatically. The rule gives optical writers (`/dev/sr*` and SCSI generic `/dev/sg*` type 5) `GROUP="cdrom"`, `MODE="0660"`, and the `uaccess` tag for the logged-in desktop user.
    - The rule number stays below 71 on purpose: systemd's `71-seat.rules` and `73-seat-late.rules` only grant access to devices that already carry the `uaccess` tag. The old `99-holodisc-optical.rules` name added the tag too late.
-   - For `.AppImage` or source builds, run `./packaging/linux/install-udev-rules.sh` once. It installs `/etc/udev/rules.d/70-holodisc-optical.rules`, removes a stale `/etc/udev/rules.d/99-holodisc-optical.rules`, creates the `cdrom` group if it is missing, adds you to it, and reloads udev. Then re-plug the drive, or log out and back in. As a manual fallback, run `sudo usermod -aG cdrom "$USER"`. Arch Linux and Arch-based distros have no `cdrom` group, so run `sudo usermod -aG optical "$USER"` there instead.
+   - The AppImage doesn’t include the setup script. If Linux denies access, get the matching [source archive](https://github.com/blosmo/holodisc/releases) and run `bash packaging/linux/install-udev-rules.sh` from its `apps/desktop` directory. The script installs the drive rules, adds your account to the `cdrom` group and reloads the device rules. Sign out and back in after a group change. Open HoloDisc as your regular user.
 
 ### Windows (10 / 11 x64)
 

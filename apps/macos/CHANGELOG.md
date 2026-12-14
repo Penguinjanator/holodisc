@@ -2,6 +2,20 @@
 
 All notable changes to HoloDisc are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.2] - 2026-12-14
+
+### Fixed
+
+- **Mac** · Opening the calibration pattern no longer risks overwriting your project.
+- The Mac installer waits for you to save your work and quit HoloDisc. It no longer forces the app to close.
+- The Mac preview refreshes when you switch projects. Side panels fit smaller screens. Saving during a drag keeps the latest position.
+- **Windows and Linux** · Opening and saving projects preserves custom models, images and animation frames. Reset Camera keeps your light settings.
+- DVD-R and DVD+R now use DVD-specific patterns and apply the spiral adjustment. The burn window shows which frame will print as a still. Use BD-R for motion and stereo.
+- Calibration discs leave out your artwork and files. HoloDisc checks the drive and disc again before writing. The preview shows where the art and files fit.
+- Virtual burns no longer mark a real disc as printed. The MCP tool directs you to Studio to export or burn your artwork.
+
+We tested the DVD changes in software. We haven’t verified them on a physical DVD. DVD-RW and DVD+RW remain unsupported.
+
 ## [2.0.0] - 2026-12-10
 
 ### Added

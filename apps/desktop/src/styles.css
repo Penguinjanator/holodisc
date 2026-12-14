@@ -1754,6 +1754,12 @@ input[type="range"]::-webkit-slider-thumb {
   }
 }
 
+/* Avoid rasterizing the entire Studio behind every software preview frame. */
+.modal-backdrop.burn-software {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 .modal-card {
   background: var(--panel);
   border: 1px solid var(--border-strong);
@@ -1814,6 +1820,10 @@ input[type="range"]::-webkit-slider-thumb {
   overflow-y: auto;
 }
 
+.burn-mac-setup-body > .btn {
+  flex-shrink: 0;
+}
+
 .burn-mac-active-body {
   padding: 14px 18px;
   display: flex;
@@ -1850,10 +1860,23 @@ input[type="range"]::-webkit-slider-thumb {
   gap: 8px;
 }
 
+.burn-drive-row select {
+  min-width: 0;
+}
+
 .burn-caption {
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.4;
+}
+
+.linux-drive-help summary {
+  cursor: pointer;
+  color: var(--text);
+}
+
+.linux-drive-help p {
+  margin: 6px 0;
 }
 
 .burn-map-card {
@@ -4852,16 +4875,23 @@ input[type="range"]::-webkit-slider-thumb {
   color: rgba(242, 242, 245, 0.66);
 }
 
-/* The status toast floats on the dark stage: notice variants need an opaque surface in Light theme
-   (the translucent .notice-ok / .notice-error tints left dark text on the dark stage). */
+/* Keep bright model edges out of the notice text in both themes. */
+:root .stage-toast.notice-ok {
+  background: linear-gradient(rgba(52, 211, 153, 0.11), rgba(52, 211, 153, 0.11)), var(--panel-2);
+}
+
+:root .stage-toast.notice-error {
+  background: linear-gradient(rgba(248, 113, 113, 0.14), rgba(248, 113, 113, 0.14)), var(--panel-2);
+}
+
 :root[data-theme="light"] .stage-toast.notice-ok {
-  background: linear-gradient(rgba(5, 150, 105, 0.1), rgba(5, 150, 105, 0.1)), var(--surface-popover);
+  background: linear-gradient(rgba(5, 150, 105, 0.1), rgba(5, 150, 105, 0.1)), var(--surface-input);
   border-color: rgba(5, 150, 105, 0.34);
   color: #065f46;
 }
 
 :root[data-theme="light"] .stage-toast.notice-error {
-  background: linear-gradient(rgba(220, 38, 38, 0.08), rgba(220, 38, 38, 0.08)), var(--surface-popover);
+  background: linear-gradient(rgba(220, 38, 38, 0.08), rgba(220, 38, 38, 0.08)), var(--surface-input);
   border-color: rgba(220, 38, 38, 0.34);
   color: #b91c1c;
 }
@@ -4876,13 +4906,13 @@ input[type="range"]::-webkit-slider-thumb {
   color: #ffffff;
 }
 
-:root[data-platform="linux"][data-theme="light"] .stage-toast.notice-ok {
+:root[data-platform="linux"] .stage-toast.notice-ok {
   background: linear-gradient(rgba(87, 227, 137, 0.14), rgba(87, 227, 137, 0.14)), var(--adw-toast);
   border-color: rgba(87, 227, 137, 0.34);
   color: #8ff0a4;
 }
 
-:root[data-platform="linux"][data-theme="light"] .stage-toast.notice-error {
+:root[data-platform="linux"] .stage-toast.notice-error {
   background: linear-gradient(rgba(224, 27, 36, 0.18), rgba(224, 27, 36, 0.18)), var(--adw-toast);
   border-color: rgba(224, 27, 36, 0.45);
   color: #ff9b8c;
