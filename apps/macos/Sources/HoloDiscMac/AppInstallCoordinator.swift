@@ -17,15 +17,15 @@ final class AppInstallCoordinator {
 
     private static let dismissedPathKey = "HoloDisc.dismissedInstallPath.v1"
 
-    private init() {}
+    // Both the app menu and the launch sheet use this decision. Check a
+    // translocated bundle once, never on every SwiftUI redraw.
+    let isOutsideApplications: Bool
 
-    /// True when the running app bundle is outside `/Applications` and `~/Applications`
-    /// and is a real user-facing `.app` (not a local dev build or QA harness).
-    var isOutsideApplications: Bool {
+    private init() {
         #if HOLODISC_NIGHTLY
-        false
+        isOutsideApplications = false
         #else
-        Self.needsInstallPrompt(
+        isOutsideApplications = Self.needsInstallPrompt(
             bundleURL: Bundle.main.bundleURL,
             environment: ProcessInfo.processInfo.environment
         )
@@ -57,7 +57,10 @@ final class AppInstallCoordinator {
         let devMarkers = ["/DerivedData/", "/.build/", "/dist/HoloDisc.app", "/_worktrees/"]
         if devMarkers.contains(where: { path.contains($0) }) { return false }
 
-        return true
+        return !BundleInstall.alreadyInstalled(bundleURL, candidates: [
+            URL(fileURLWithPath: "/Applications/HoloDisc.app"),
+            URL(fileURLWithPath: userApps).appendingPathComponent("HoloDisc.app")
+        ])
     }
 
     /// Evaluates once after launch whether to offer the one-click Install modal

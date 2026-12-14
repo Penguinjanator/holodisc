@@ -3,6 +3,51 @@ import HoloDiscInstallerSupport
 import Testing
 
 struct InstallerSafetyTests {
+    @Test func translocatedSuccessorDoesNotAskToInstallAgain() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("AppTranslocation/UUID/d/HoloDisc.app")
+        let system = root.appendingPathComponent("Applications/HoloDisc.app")
+        let user = root.appendingPathComponent("Home/Applications/HoloDisc.app")
+        let paths = ["Contents/Info.plist", "Contents/_CodeSignature/CodeResources", "Contents/MacOS/HoloDisc"]
+        for path in paths {
+            let file = app.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: file)
+        }
+        let binary = "Contents/MacOS/HoloDisc"
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.appendingPathComponent(binary).path)
+        let destinations = [system, user]
+        #expect(!BundleInstall.alreadyInstalled(app, candidates: destinations))
+        for destination in destinations {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: app, to: destination)
+            #expect(BundleInstall.alreadyInstalled(app, candidates: destinations))
+            #expect(!BundleInstall.alreadyInstalled(destination, candidates: destinations))
+            let installedBinary = destination.appendingPathComponent(binary).path
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: installedBinary)
+            #expect(!BundleInstall.alreadyInstalled(app, candidates: destinations))
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installedBinary)
+            for path in paths {
+                let file = destination.appendingPathComponent(path)
+                try Data("other build".utf8).write(to: file)
+                if path == binary { try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installedBinary) }
+                #expect(!BundleInstall.alreadyInstalled(app, candidates: destinations))
+                try fm.removeItem(at: file)
+                #expect(!BundleInstall.alreadyInstalled(app, candidates: destinations))
+                try fm.createSymbolicLink(at: file, withDestinationURL: app.appendingPathComponent(path))
+                #expect(!BundleInstall.alreadyInstalled(app, candidates: destinations))
+                try fm.removeItem(at: file)
+                try fm.copyItem(at: app.appendingPathComponent(path), to: file)
+            }
+            try fm.removeItem(at: destination)
+            try fm.createSymbolicLink(at: destination, withDestinationURL: app)
+            #expect(!BundleInstall.alreadyInstalled(app, candidates: destinations))
+            try fm.removeItem(at: destination)
+        }
+    }
+
     @Test @MainActor func waitsForStudioWithoutATimeout() async throws {
         var delays = 0
         var waitingMessages = 0

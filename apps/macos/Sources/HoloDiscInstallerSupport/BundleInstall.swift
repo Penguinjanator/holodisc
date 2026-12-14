@@ -2,6 +2,32 @@ import Foundation
 
 /// Both the DMG installer and the ZIP's optional move use the same transaction.
 public enum BundleInstall {
+    /// Gatekeeper can launch a freshly installed app from a randomized path.
+    /// This test controls only our offer to install. It never authorizes a launch
+    /// or changes quarantine. A version match alone can hide a different build.
+    public static func alreadyInstalled(_ running: URL, candidates: [URL]) -> Bool {
+        guard running.pathComponents.contains("AppTranslocation") else { return false }
+        let fm = FileManager.default
+        let files = ["Contents/Info.plist", "Contents/_CodeSignature/CodeResources", "Contents/MacOS/HoloDisc"]
+        return candidates.contains { candidate in
+            // Look up the current directory entry. URL resource values may be
+            // cached across a replacement at this path.
+            guard candidate.lastPathComponent == "HoloDisc.app",
+                  (try? fm.attributesOfItem(atPath: candidate.path)[.type] as? FileAttributeType) == .typeDirectory,
+                  fm.isExecutableFile(atPath: candidate.appendingPathComponent("Contents/MacOS/HoloDisc").path)
+            else { return false }
+            let root = candidate.resolvingSymlinksInPath()
+            return files.allSatisfy { relative in
+                let source = running.appendingPathComponent(relative)
+                let installed = root.appendingPathComponent(relative)
+                guard installed.resolvingSymlinksInPath().path == installed.path,
+                      (try? installed.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                else { return false }
+                return fm.contentsEqual(atPath: source.path, andPath: installed.path)
+            }
+        }
+    }
+
     public static func copy(
         from source: URL, to destination: URL,
         beforeReplace: @MainActor @Sendable () async throws -> Void
