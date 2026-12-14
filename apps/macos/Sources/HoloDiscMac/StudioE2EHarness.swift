@@ -491,7 +491,15 @@ enum StudioE2EHarness {
             model.showMeshySheet = true
             try? await Task.sleep(for: .milliseconds(200))
             model.showMeshySheet = false
-            return "Zoetrope, Depth, and 3D modals opened and dismissed cleanly"
+
+            let beforeCalibration = model.project
+            model.openDriveCalibration()
+            try? await Task.sleep(for: .milliseconds(200))
+            let opened = model.showBurnSheet && model.showingDriveCalibration
+            model.showBurnSheet = false
+            try assertTrue(opened && !model.showingDriveCalibration && !model.hasBurnSession &&
+                           model.project == beforeCalibration, "Calibration changed the project, started a burn, or left the sheet in calibration mode")
+            return "Zoetrope, Depth, 3D, and Drive Calibration opened and dismissed cleanly"
         }
 
         // 4. Metal Laser Burn Dry-Run + Background Queue Drawer lifecycle
@@ -502,6 +510,8 @@ enum StudioE2EHarness {
             try? await Task.sleep(for: .milliseconds(200))
             model.startBurn(expectedDrive: .virtualDryRun)
             try assertTrue(model.isBurnActive, "Burn did not enter active state")
+            model.openDriveCalibration()
+            try assertTrue(!model.showingDriveCalibration, "Calibration must not replace a live burn")
             // Close Burn modal while active — burn must keep running in background queue drawer!
             model.showBurnSheet = false
             try assertTrue(model.hasBurnSession && !model.showBurnSheet, "Background burn queue state was lost on modal close")

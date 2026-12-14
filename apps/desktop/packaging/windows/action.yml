@@ -31,3 +31,9 @@ runs:
         } else {
           throw 'Choose signed or unsigned test packaging explicitly.'
         }
+    - name: Verify the EXE leaves an MSI installation intact
+      if: inputs.signed == 'false' && runner.environment == 'github-hosted'
+      env:
+        HOLODISC_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      shell: pwsh
+      run: '& "$env:GITHUB_ACTION_PATH/test-upgrade.ps1"'

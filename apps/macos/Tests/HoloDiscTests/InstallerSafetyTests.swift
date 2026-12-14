@@ -124,6 +124,45 @@ struct InstallerSafetyTests {
         #expect(saved)
     }
 
+    @Test @MainActor func wrappedBusyMountDoesNotOverrideCancellation() {
+        let busy = NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))
+        let cause = [NSUnderlyingErrorKey: busy]
+        #expect(InstallGate.isBusyMount(NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: cause)))
+        #expect(!InstallGate.isBusyMount(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError, userInfo: cause)))
+        #expect(!InstallGate.isBusyMount(NSError(domain: NSOSStatusErrorDomain, code: -128, userInfo: cause)))
+        #expect(!InstallGate.isBusyMount(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
+    }
+
+    @Test @MainActor func transientBusyMountRetriesOnlyTheLaunch() async throws {
+        var attempts = 0
+        var pauses = 0
+        try await InstallGate.launchAfterReplacement(pause: { pauses += 1 }) {
+            attempts += 1
+            if attempts == 1 { throw NSError(domain: NSOSStatusErrorDomain, code: -47) }
+        }
+        #expect(attempts == 2)
+        #expect(pauses == 1)
+    }
+
+    @Test @MainActor func persistentBusyMountStopsAndOtherFailuresNeverRetry() async {
+        for (domain, code, limit) in [(NSOSStatusErrorDomain, -47, 2),
+                                      (NSOSStatusErrorDomain, -128, 1),
+                                      (NSCocoaErrorDomain, -47, 1)] {
+            var attempts = 0
+            do {
+                try await InstallGate.launchAfterReplacement(pause: {}) {
+                    attempts += 1
+                    throw NSError(domain: domain, code: code)
+                }
+                Issue.record("Launch failure must reach the installer")
+            } catch {
+                #expect((error as NSError).domain == domain)
+                #expect((error as NSError).code == code)
+            }
+            #expect(attempts == limit)
+        }
+    }
+
     @Test @MainActor func failedLaunchKeepsTheDownloadedCopy() async throws {
         var retired = false
         do {

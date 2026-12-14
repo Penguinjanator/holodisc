@@ -47,13 +47,14 @@ describe("Drive readiness", () => {
   });
 });
 
-function sheet(probe: Partial<DiscProbe> | null, error?: string, os = "linux", drive = physical, format: DiscFormat = "bdr") {
+function sheet(probe: Partial<DiscProbe> | null, error?: string, os = "linux", drive = physical, format: DiscFormat = "bdr",
+  options: Partial<Parameters<typeof BurnSheetModal>[0]> = {}) {
   const props = {
     printQueue: { canAdd: true, add: () => true },
     open: true, title: "Test", format, renderStyle: "stereoParallax3D", span: "full",
     field: { rMinMm: 24, rMaxMm: 58 }, isoPlan: { totalBytes: 65536, coveredRadiusMm: [24, 58] },
     isTauri: true, hostPlatform: { os }, drives: [drive], selectedDriveId: drive.id,
-    probe, probeError: error, speed: "x2", busyMessage: null, burnProgress: null, onDriveTest: () => {},
+    probe, probeError: error, speed: "x2", busyMessage: null, burnProgress: null, onDriveTest: () => {}, ...options,
   } as unknown as Parameters<typeof BurnSheetModal>[0];
   return renderToStaticMarkup(createElement(BurnSheetModal, props));
 }
@@ -95,15 +96,32 @@ test("Linux offers an actual setup link and a working virtual option without a p
 
 test.each(["windows", "linux"])("%s makes photo analysis available before loading a blank BD-R", os => {
   for (const drive of [physical, virtual("bdr")]) {
-    const html = sheet(null, undefined, os, drive);
-    expect(html).toContain("Drive calibration");
+    const burn = sheet(null, undefined, os, drive);
+    expect(burn).toContain('aria-label="Drive calibration"');
+    expect(burn).not.toContain("Import photo…");
+    expect(burn).not.toContain("New test");
+    if (drive.isVirtual) expect(burn).toContain("No disc will be written.");
+    const html = sheet(null, undefined, os, drive, "bdr", {
+      calibrationOrigin: "drive", renderStyle: "crispHologram", has3DModel: true,
+    });
+    expect(html).toContain("<h2>Drive calibration</h2>");
+    expect(html).toContain("Write Speed");
+    expect(html).toContain("Optical Drive");
+    expect(html).not.toContain("Use 3D Stereo");
+    expect(html).not.toContain("Add to Queue");
+    expect(html).not.toContain("Burn Coverage");
+    expect(html).not.toContain("Run Virtual Dry-Run");
+    expect(html).toContain(">Done</button>");
     expect(html).toContain("Import photo…");
     expect(html).toContain("New test");
     expect(html).not.toContain("Choose test or parallax ISO");
     expect(html).not.toContain("drive-test --stock");
     expect(html).not.toContain("for this burn");
   }
+  const shortcut = sheet(null, undefined, os, physical, "bdr", { calibrationOrigin: "fromBurn" });
+  expect(shortcut).toContain("Back to Burn Disc");
+  expect(shortcut).toContain("Checking the drive");
   for (const format of ["dvdr", "cdr700"] as const) {
-    expect(sheet(null, undefined, os, physical, format)).not.toContain("Import photo…");
+    expect(sheet(null, undefined, os, physical, format)).not.toContain("Drive calibration");
   }
 });

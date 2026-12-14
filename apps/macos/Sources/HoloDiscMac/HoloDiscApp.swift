@@ -111,6 +111,8 @@ public struct HoloDiscApp: App {
                 Button("Export .iso…") { model.exportISO() }.keyboardShortcut("e").disabled(model.showHome)
                 Button("Zoetrope Decal…") { model.showZoetropeSheet = true }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(model.showHome)
                 Divider()
+                Button("Drive Calibration…") { model.openDriveCalibration() }
+                    .disabled(!model.canOpenDriveCalibration)
                 Button("Burn Disc…") { model.showBurnSheet = true }.keyboardShortcut("b").disabled(model.showHome)
             }
             CommandMenu("Layer") {
@@ -473,6 +475,10 @@ struct ContentView: View {
                 Button { model.showZoetropeSheet = true } label: {
                     Label("Zoetrope Decal", systemImage: "record.circle")
                 }
+                Button { model.openDriveCalibration() } label: {
+                    Label("Drive Calibration…", systemImage: "scope")
+                }
+                .disabled(!model.canOpenDriveCalibration)
                 Button { model.exportISO() } label: {
                     Label("Export .iso", systemImage: "square.and.arrow.down")
                 }

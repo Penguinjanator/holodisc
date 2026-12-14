@@ -55,6 +55,10 @@ interface BurnSheetModalProps {
   printQueue: Pick<PrintQueueControls, "canAdd" | "addHint" | "add">;
   parallax?: ParallaxReport;
   open: boolean;
+  calibrationOrigin?: "drive" | "fromBurn";
+  reviewing?: boolean;
+  onCalibrate: () => void;
+  onReturnToBurn: () => void;
   title: string;
   field: ComposedStudioField;
   format: DiscFormat;
@@ -365,6 +369,10 @@ export function BurnSheetModal({
   printQueue,
   parallax,
   open,
+  calibrationOrigin,
+  reviewing,
+  onCalibrate,
+  onReturnToBurn,
   title,
   field,
   format,
@@ -498,7 +506,11 @@ export function BurnSheetModal({
   const advertised = format === "bdr" && !selectedDrive?.isVirtual ? speedProbe?.advertisedBdSpeeds ?? [] : undefined;
   const speedOpts = writeSpeedOptions(speedProbe?.maxWriteSpeedX, speed, advertised);
   const effectiveSpeed = effectiveWriteSpeed(speed, speedOpts);
-  const allowCalibration = open && !sessionActive && isTauri && format === "bdr";
+  // A review can temporarily replace the sheet before a one-time trial.
+  const allowCalibration = (open || reviewing) && !sessionActive && isTauri && format === "bdr";
+  const calibrating = allowCalibration && !!calibrationOrigin;
+  const backToBurn = calibrating && calibrationOrigin === "fromBurn";
+  const dismiss = backToBurn ? onReturnToBurn : onClose;
   const driveTest = pendingTest;
   const image = driveTest ? opticalImageInfo(driveTest.tag ?? driveTest.mediaPreset) : null;
   const viewingTip = image?.viewing ?? viewingInstruction;
@@ -597,17 +609,17 @@ export function BurnSheetModal({
       className={sessionActive && webglFallback ? "modal-backdrop burn-software" : "modal-backdrop"}
       role="dialog"
       aria-modal="true"
-      aria-label="Burn Disc"
+      aria-label={calibrating ? "Drive calibration" : "Burn Disc"}
       onMouseDown={(e) => {
-        if (!isActive && e.target === e.currentTarget) onClose();
+        if (!isActive && e.target === e.currentTarget) dismiss();
       }}
     >
       <div className="modal-card modal-burn-mac">
         {/* Header — clean left-aligned typography without redundant disc icon */}
         <div className="burn-mac-header hover-tools-container">
           <div className="burn-mac-header-text">
-            <h2>{headerTitle}</h2>
-            <div className="burn-mac-subtitle">
+            <h2>{calibrating ? "Drive calibration" : headerTitle}</h2>
+            {!calibrating && <div className="burn-mac-subtitle">
               <span>
                 {image ? image.label : <>{title || "HOLODISC"} · {format === "dvdr" ? "DVD still" : RENDER_STYLE_LABELS[renderStyle]} · {estSize}</>}
                 {!sessionActive && isoPlan && ` (${estDuration} to write at ${effectiveSpeedLabel})`}
@@ -620,7 +632,7 @@ export function BurnSheetModal({
               >
                 <IconHelp size={12} />
               </button>}
-            </div>
+            </div>}
           </div>
         </div>
 
@@ -829,8 +841,8 @@ export function BurnSheetModal({
             )}
           </div>
         ) : (
-          <div className="burn-mac-setup-body">
-            {parallax && <div className={parallax.warning ? "banner-row banner-warn" : "notice"}>
+          <div className="burn-mac-setup-body" key={calibrating ? "calibration" : "burn"}>
+            {!calibrating && parallax && <div className={parallax.warning ? "banner-row banner-warn" : "notice"}>
               {parallaxSummary(parallax)}
             </div>}
             {/* 1. Readiness Banners (with SF-matched status icons) */}
@@ -846,20 +858,7 @@ export function BurnSheetModal({
                 </span>
               </div>
             ) : isVirtual ? (
-              <div className="banner-row banner-warn">
-                <span className="banner-row-lead">
-                  <IconWarning size={14} style={{ flexShrink: 0 }} />
-                  <span>Dry-Run simulates the burn in memory.</span>
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  onClick={() => void openExternalUrl("https://www.holodisc.app/#hardware")}
-                >
-                  <span>Hardware Guide</span>
-                  <IconArrowUpRight size={11} />
-                </button>
-              </div>
+              !calibrating && <span className="burn-caption" role="status">Dry run only. No disc will be written.</span>
             ) : (
               <div className="banner-row banner-ok">
                 <span className="banner-row-lead">
@@ -881,7 +880,7 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {format === "bdr" && hasRadial3DTopArcMismatch && onUseRadial360 && (
+            {!calibrating && format === "bdr" && hasRadial3DTopArcMismatch && onUseRadial360 && (
               <div className="banner-row banner-warn">
                 <span className="banner-row-lead">
                   <IconWarning size={14} style={{ flexShrink: 0 }} />
@@ -896,7 +895,7 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {format === "bdr" && renderStyle !== "stereoParallax3D" && has3DModel && (
+            {!calibrating && title !== "HOLODISC_CAL_V1" && format === "bdr" && renderStyle !== "stereoParallax3D" && has3DModel && (
               <div className="banner-row banner-warn">
                 <span className="banner-row-lead">
                   <IconWarning size={14} style={{ flexShrink: 0 }} />
@@ -932,7 +931,6 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {allowCalibration && calibration.panel}
             {/* BD-R Media ID Stock Mismatch Banner (matches macOS BurnSheetView) */}
             {!isVirtual && !profile &&
               format === "bdr" &&
@@ -992,6 +990,11 @@ export function BurnSheetModal({
               >
                 <IconRefresh size={13} />
               </button>
+              {allowCalibration && !calibrating && (
+                <button type="button" className="btn btn-compact" aria-label="Drive calibration" onClick={onCalibrate}>
+                  Calibrate…{profile && ` · ${profile.spiralShearTrimDeg}°`}
+                </button>
+              )}
               {selectedDrive && !isVirtual && (
                 <button
                   type="button"
@@ -1016,6 +1019,8 @@ export function BurnSheetModal({
               </details>
             )}
 
+            {calibrating ? calibration.panel : <>
+            {calibration.temporary && <span className="burn-caption" role="status">This burn only · {spiralShearTrimDeg}°</span>}
             {/* 3. Pre-Burn Review Row */}
             {onOpenReview && (
               <div
@@ -1181,6 +1186,7 @@ export function BurnSheetModal({
               )}
             </div>
 
+            </>}
             {/* 4. Write Speed Segmented Row (dedupes fixed speeds >= drive max) */}
             <div className="field-row hover-tools-container">
               <div className="field-header">
@@ -1210,6 +1216,7 @@ export function BurnSheetModal({
               </div>
             </div>
 
+            {!calibrating && <>
             {coveredWidthMm < 3.0 && !isVirtual && (
               <div className="banner-row banner-warn">
                 <span>
@@ -1418,6 +1425,7 @@ export function BurnSheetModal({
                 </div>
               )}
             </div>
+            </>}
           </div>
         )}
 
@@ -1425,7 +1433,14 @@ export function BurnSheetModal({
 
         {/* Footer Bar — exact macOS BurnSheetView.swift alignment (Export .iso left; Cancel + Primary CTA right) */}
         <div className="modal-footer burn-mac-footer">
-          {isActive ? (
+          {calibrating ? (
+            <div className="burn-mac-footer-right" style={{ marginLeft: "auto" }}>
+              <button type="button" className="btn btn-primary"
+                onClick={backToBurn || calibration.temporary ? onReturnToBurn : onClose}>
+                {backToBurn ? "Back to Burn Disc" : calibration.temporary ? "Continue to Burn Disc" : "Done"}
+              </button>
+            </div>
+          ) : isActive ? (
             <>
               <button type="button" className="btn btn-danger" onClick={onCancelBurn}>
                 {isVirtual ? "Cancel Dry Run" : "Cancel Burn"}

@@ -40,7 +40,7 @@ export function useDriveCalibration(key: string | null, mediaPreset: MediaPreset
   const panel = (
     <section className="burn-cal-block burn-cal-card" aria-label="Drive calibration">
       <div className="field-header">
-        <strong>Drive calibration</strong>
+        <strong>Five-ring BD-R test</strong>
         {active && <span>{temporary ? "This burn only" : saved ? "Saved" : "Suggested"} · {active.spiralShearTrimDeg}°</span>}
       </div>
       {temporary ? <div className="burn-cal-btns">
@@ -214,7 +214,7 @@ export function RecordDriveTest({ result, verificationTrim }: { result: DriveTes
       const report = await analyzePhoto(photo);
       if ("status" in report) {
         setMessage(report.trial
-          ? `Outside the test range · ${report.trial.trimDegrees}°. In Burn Disc, select the same stock and speed, then choose Import photo to try the correction once.`
+          ? `Outside the test range · ${report.trial.trimDegrees}°. In Drive calibration, select the same stock and speed, then choose Import photo to try the correction once.`
           : report.message);
         return;
       }

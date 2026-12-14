@@ -558,9 +558,25 @@ final class StudioModel {
         didSet { scheduleStatusAutoClear() }
     }
     var errorMessage: String?
+    // Share the sheet so queue checks stay suspended and a trial can pass directly to Burn Disc.
+    var showingDriveCalibration = false
     var showBurnSheet = false {
-        didSet { if showBurnSheet { invalidatePrintCheck() } }
+        didSet {
+            if showBurnSheet { invalidatePrintCheck() }
+            else { showingDriveCalibration = false }
+        }
     }
+
+    var canOpenDriveCalibration: Bool {
+        !showHome && project.discFormat == .bdr25 && !hasBurnSession && !showBurnSheet
+    }
+
+    func openDriveCalibration() {
+        guard canOpenDriveCalibration else { return }
+        showingDriveCalibration = true
+        showBurnSheet = true
+    }
+
     var showMeshySheet = false
     var showDepthSheet = false
     var showZoetropeSheet = false

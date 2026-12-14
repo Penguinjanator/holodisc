@@ -129,7 +129,14 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
                 config.createsNewApplicationInstance = false
-                try await NSWorkspace.shared.openApplication(at: installedURL, configuration: config)
+                do {
+                    try await InstallGate.launchAfterReplacement {
+                        _ = try await NSWorkspace.shared.openApplication(at: installedURL, configuration: config)
+                    }
+                } catch {
+                    showLaunchFailure(at: installedURL, source: sourceApp, error: error)
+                    return
+                }
 
                 busy = false
                 updateUI(title: "HoloDisc Installed", status: "Ready in Applications.", progress: 100)
@@ -150,6 +157,42 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     showFailure(error.localizedDescription)
                 }
             }
+        }
+    }
+
+    private func showLaunchFailure(at url: URL, source: URL, error: Error) {
+        busy = false
+        updateUI(title: "HoloDisc Installed", status: url.path, progress: 100)
+        actionButton.title = "Close"
+        actionButton.isEnabled = true
+        let alert = NSAlert()
+        if InstallGate.isBusyMount(error), !InstallGate.otherStudioIsOpen {
+            alert.messageText = "HoloDisc is installed. macOS is still using the old copy."
+            alert.informativeText = "In Finder, drag the selected HoloDisc app into the open Applications folder. Choose Replace, then open HoloDisc from Applications. Keep this installer open until the copy finishes."
+            alert.addButton(withTitle: "Open Finder")
+            alert.addButton(withTitle: "Close")
+            alert.beginSheetModal(for: window) { response in
+                guard response == .alertFirstButtonReturn else { NSApp.terminate(nil); return }
+                guard !InstallGate.otherStudioIsOpen else {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    return
+                }
+                // Finder needs the signed source on the installer mount until the drag completes.
+                self.updateUI(title: "Finish in Finder", status: "Drag the selected app into Applications and choose Replace.", progress: 100)
+                NSWorkspace.shared.open(url.deletingLastPathComponent())
+                NSWorkspace.shared.activateFileViewerSelecting([source])
+            }
+            return
+        }
+        alert.messageText = "HoloDisc is installed but couldn’t open."
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "Show in Finder")
+        alert.addButton(withTitle: "Close")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            NSApp.terminate(nil)
         }
     }
 

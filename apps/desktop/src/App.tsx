@@ -526,7 +526,9 @@ export function App() {
   const [showHome, setShowHome] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("opticalDrive");
-  const [showBurnSheet, setShowBurnSheet] = useState(false);
+  const [sheetMode, setSheetMode] = useState<"burn" | "drive" | "fromBurn" | "reviewTrial" | null>(null);
+  const showBurnSheet = sheetMode !== null && sheetMode !== "reviewTrial";
+  const setShowBurnSheet = useCallback((visible: boolean) => setSheetMode(visible ? "burn" : null), []);
   const [showZoetropeModal, setShowZoetropeModal] = useState(false);
   const [showDepthModal, setShowDepthModal] = useState(false);
   const [modelPanel, setModelPanel] = useState<"generate" | "saved" | null>(null);
@@ -976,13 +978,13 @@ export function App() {
     ? Math.max(0, Math.min(activeAnimFrame, motionFrameCount - 1)) : undefined;
   const field = useMemo(() => composeBurnField(doc, dvdFrame), [doc, dvdFrame]);
   const parallax = useMemo(() => {
-    if ((!showBurnSheet && !showReviewModal) || doc.format !== "bdr" ||
+    if ((sheetMode !== "burn" && !showReviewModal) || doc.format !== "bdr" ||
         doc.renderStyle !== "stereoParallax3D" || doc.stereoViewPreset !== "continuousFullBand8" ||
         animationConfig.mode !== "static3D" || !doc.layers.some(l => l.isVisible && l.kind === "model3D")) return;
     return buildOpticalLutPayload(doc, field, animationConfig, {
       audit: true, radialBins: 96, angularBins: 512, rasterSize: 384,
     }).parallax;
-  }, [showBurnSheet, showReviewModal, doc, field, animationConfig]);
+  }, [sheetMode, showReviewModal, doc, field, animationConfig]);
   // Full-wall cartesian preview + per-tile occupancy analysis (only computed when Tile Wall is active)
   const wallActive = isTileWallActive(doc.tileGrid);
   const wallOverviewSurface = useMemo(
@@ -2144,7 +2146,9 @@ export function App() {
 
   // Recheck on entry and between tiles. Keep the drive untouched during a burn
   // and while the completion sheet is showing the result of the previous disc.
-  const needsDriveCheck = showBurnSheet && !burnProgress && !busyMessage;
+  // Keep the probe identity during a trial review. A new scan clears its one-time correction.
+  // Submission still rechecks the physical drive, medium and speed.
+  const needsDriveCheck = sheetMode !== null && !burnProgress && !busyMessage;
   useLayoutEffect(() => {
     if (needsDriveCheck) void refreshDrives();
   }, [needsDriveCheck, refreshDrives]);
@@ -2156,11 +2160,11 @@ export function App() {
    * Viewing a running burn session never asks for a review.
    */
   const openBurnSheet = useCallback(
-    (options: { viewSession?: boolean } = {}) => {
+    (options: { viewSession?: boolean; fromCalibration?: boolean } = {}) => {
       const burnBusy = isBurning || busyMessage !== null;
       if (!options.viewSession && !burnBusy && loadReviewCouncilPrefs().autoReviewBeforeBurn) {
         reviewThenBurnRef.current = true;
-        setShowBurnSheet(false);
+        setSheetMode(options.fromCalibration ? "reviewTrial" : null);
         setShowReviewModal(true);
         return;
       }
@@ -2175,7 +2179,7 @@ export function App() {
     setShowReviewModal(false);
     if (!reviewThenBurnRef.current) return;
     reviewThenBurnRef.current = false;
-    if (continueToBurn) setShowBurnSheet(true);
+    setShowBurnSheet(continueToBurn);
   }, []);
 
   // Layer Mirror / Snap actions shared by the inspector buttons and Ctrl+Alt+M / Ctrl+Alt+R
@@ -2290,7 +2294,7 @@ export function App() {
           // burn attempt continues to the Burn sheet once (the modal's own Escape does the same).
           closeReviewModal();
         } else if (!isBurning) {
-          setShowBurnSheet(false);
+          setShowBurnSheet(sheetMode === "fromBurn" && !burnProgress);
         }
         // Nothing left to dismiss: clear the layer selection (macOS Design-mode Escape parity).
         // Only text entry blocks it (macOS skips only NSTextView / NSTextField). Sliders, checkboxes and
@@ -2500,6 +2504,8 @@ export function App() {
     isBurning,
     isoPlan,
     showBurnSheet,
+    sheetMode,
+    burnProgress,
     showHome,
     showSettings,
     showZoetropeModal,
@@ -3105,6 +3111,20 @@ export function App() {
                   <span>Open Burn Sheet…</span>
                   <MenuShortcut keys="Ctrl+B" />
                 </button>
+                {isTauriRuntime() && doc.format === "bdr" && (
+                  <button
+                    type="button"
+                    className="menu-item"
+                    disabled={!!burnProgress || busyMessage !== null}
+                    onClick={() => {
+                      setShowDriveMenu(false);
+                      setSheetMode("drive");
+                    }}
+                  >
+                    <IconSettings size={13} />
+                    <span>Drive calibration…</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="menu-item"
@@ -6770,6 +6790,10 @@ export function App() {
         printQueue={printQueue}
         parallax={submittedImage ? undefined : parallax}
         open={showBurnSheet}
+        calibrationOrigin={sheetMode === "drive" || sheetMode === "fromBurn" ? sheetMode : undefined}
+        reviewing={sheetMode === "reviewTrial"}
+        onCalibrate={() => setSheetMode("fromBurn")}
+        onReturnToBurn={() => sheetMode === "fromBurn" ? setShowBurnSheet(true) : openBurnSheet({ fromCalibration: true })}
         title={sheetDoc.title}
         field={sheetImage?.preview.field ?? field}
         dvdFrame={sheetImage?.dvdFrame}

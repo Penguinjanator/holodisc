@@ -48,6 +48,34 @@ public enum InstallGate {
         try retireSource()
     }
 
+    public static func isBusyMount(_ error: Error) -> Bool {
+        var current = error as NSError
+        for _ in 0..<6 {
+            if current.domain == NSOSStatusErrorDomain { return current.code == -47 }
+            if current.domain == NSPOSIXErrorDomain { return current.code == Int(EBUSY) }
+            guard current.domain == NSCocoaErrorDomain,
+                  current.code != NSUserCancelledError,
+                  let cause = current.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+            current = cause
+        }
+        return false
+    }
+
+    /// The previous app's translocation mount can still be busy after Studio quits.
+    /// Retry the launch only. Never copy again or retry a rejected Open prompt.
+    public static func launchAfterReplacement(
+        pause: @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(1)) },
+        launch: @MainActor () async throws -> Void
+    ) async throws {
+        do {
+            try await launch()
+        } catch where isBusyMount(error) {
+            try await pause()
+            try Task.checkCancellation()
+            try await launch()
+        }
+    }
+
     public static func waitForExit(
         isOpen: () -> Bool, cancelled: () -> Bool, showWaiting: () -> Void,
         pause: @MainActor () async throws -> Void = { try await Task.sleep(for: .milliseconds(500)) }

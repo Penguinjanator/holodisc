@@ -98,8 +98,8 @@ The five groups cover −12° to +6°. A clear pattern outside that range can
 still tell you how much the spokes turn. It does not establish a working
 profile or rule out your drive.
 
-Open **Burn Disc** in a Blu-ray project. Under **Drive calibration**,
-choose **Import photo**. You can check a photo without a blank disc.
+In a Blu-ray project, choose **File → Drive Calibration** on Mac or **Drive calibration** in the drive menu on Windows and Linux. You can also choose **Calibrate** beside the drive in **Burn Disc**.
+Choose **Import photo**. You can check a photo without a blank disc.
 Use a square crop of the five-ring test with the rim touching all four edges.
 If you need a test disc, choose **New test** for instructions and the test ISO picker.
 The separate **Burn Spokes** shortcut makes a different pattern.
