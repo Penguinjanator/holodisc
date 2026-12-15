@@ -776,7 +776,8 @@ fn build_bd_optical_plan(spec: &HologramStreamSpec) -> Result<PreparedOpticalPla
     let preset = spec
         .media_preset
         .as_deref()
-        .map(BluRayMediaPreset::from_str_loose)
+        .map(BluRayMediaPreset::parse_bd)
+        .transpose()?
         .unwrap_or(BluRayMediaPreset::Standard);
     let shear_trim_deg = spec.spiral_shear_trim_deg.unwrap_or(0.0);
     let spiral = BluRaySpiralGeometry::from_preset(preset, shear_trim_deg);
@@ -1101,7 +1102,7 @@ impl HologramIsoReader {
             .checked_mul(spec.angular_bins)
             .ok_or_else(|| "Field dimensions overflow".to_string())?;
 
-        let is_dvdr = BluRayMediaPreset::from_str_loose(&spec.format).is_dvd();
+        let is_dvdr = BluRayMediaPreset::is_dvd_format(&spec.format);
         let is_cd = spec.format.eq_ignore_ascii_case("cdr700");
         if is_cd && spec.total_clusters > crate::cd_channel::SECTORS_PER_DISC / SECTORS_PER_CLUSTER as u64 {
             return Err("Image exceeds CD-R capacity".into());
@@ -1559,7 +1560,7 @@ pub fn minimal_stream_spec(
     radial_bins: usize,
     angular_bins: usize,
 ) -> HologramStreamSpec {
-    let is_dvd = BluRayMediaPreset::from_str_loose(format).is_dvd();
+    let is_dvd = BluRayMediaPreset::is_dvd_format(format);
     HologramStreamSpec {
         format: format.to_string(),
         total_clusters,
@@ -1837,6 +1838,26 @@ mod tests {
         }
 
         let _ = fs::remove_file(&f1_path);
+    }
+
+    #[test]
+    fn manual_bd_stock_uses_measured_geometry_and_rejects_malformed_pairs() {
+        let mut spec = minimal_stream_spec("bdr", 4, None, None, None, vec![0; 128], 8, 16);
+        assert!(BluRayMediaPreset::matching_media_id("VERBAT IMe").is_none());
+        for raw in ["verbatIMeBX6A031", "23.985465,57.972866"] {
+            spec.media_preset = Some(raw.into());
+            let plan = build_bd_optical_plan(&spec).unwrap();
+            assert_eq!(plan.spiral.r0, 23.985465);
+            assert_eq!(plan.spiral.r1, 57.972866);
+        }
+        for raw in ["24,58", "23.9,57.9", "24.100000000,58.100000000"] {
+            assert!(BluRayMediaPreset::custom(raw).is_some());
+        }
+        for raw in ["typo", "dvdR47", "24.1,58.2", "23.899999999,58", "24.,58", "24,58,",
+                    "24, 58", "24,NaN", "24,5.8e1", "24,58.0000000001", " 24,58"] {
+            spec.media_preset = Some(raw.into());
+            assert!(build_bd_optical_plan(&spec).is_err(), "{raw}");
+        }
     }
 
     #[test]

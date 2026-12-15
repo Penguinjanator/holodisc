@@ -335,3 +335,30 @@ struct AgentOnboardingSheet: View {
         }
     }
 }
+
+/// First launch is about the disc. Agent connections remain available in Settings.
+struct FirstDiscSheet: View {
+    let finish: (Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "opticaldisc")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(Theme.accent)
+                .accessibilityHidden(true)
+            Text("Welcome to HoloDisc").font(.title2.bold())
+            Text("Check your drive and disc before your first burn, or start designing without a drive.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                Button("Start designing") { finish(false) }.keyboardShortcut(.cancelAction)
+                Button("Check my setup") { finish(true) }.keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.large)
+        }
+        .padding(32)
+        .frame(width: 446)
+        .interactiveDismissDisabled()
+    }
+}

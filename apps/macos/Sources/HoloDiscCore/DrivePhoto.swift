@@ -96,3 +96,29 @@ public struct DrivePhoto: Sendable {
         return Self(bars: bars, fittedTrimDegrees: fitted, confidence: confidence, contrast: contrast)
     }
 }
+
+extension DrivePhoto {
+    public struct Guidance: Decodable, Sendable {
+        public struct Action: Decodable, Sendable {
+            public let id: String
+            public let label: String
+        }
+        public let prompt: String
+        public let actions: [Action]
+    }
+
+    /// Evaluate only the bundled policy, once per user decision. Never evaluate report text.
+    public static func guide(_ observation: String, report: String = "") -> Guidance? {
+        guard let script = Bundle.main.url(forResource: "DrivePhoto", withExtension: "js")
+                ?? Bundle.module.url(forResource: "DrivePhoto", withExtension: "js"),
+              let source = try? String(contentsOf: script, encoding: .utf8),
+              let context = JSContext() else { return nil }
+        context.evaluateScript(source)
+        guard context.exception == nil,
+              let module = context.objectForKeyedSubscript("HoloDiscPhoto"),
+              let result = module.invokeMethod("calibrationStep", withArguments: [observation, report]),
+              context.exception == nil, let object = result.toDictionary(),
+              let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return try? JSONDecoder().decode(Guidance.self, from: data)
+    }
+}

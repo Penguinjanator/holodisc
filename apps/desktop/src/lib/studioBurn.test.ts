@@ -202,3 +202,16 @@ test("a photo trial replaces the project trim for one artwork stream without edi
   assert.equal(imageForSubmission(doc, current, false), current);
   assert.equal((await buildNativeStreamSpec(current)).spiralShearTrimDeg, -3);
 });
+
+test("preflight rejects a dark static field for each medium but distinguishes intentional files-only images", () => {
+  for (const format of ["bdr", "dvdr", "cdr700"] as const) {
+    const doc = { ...createDocumentFromTemplate("blank"), format };
+    const field = composeBurnField(doc);
+    const input = { doc, field, clusters: 9000, mediaFiles: [], diskMixtapeFiles: [], mediaPosition: "outer" as const };
+    assert.equal(planStudioImage(input).emptyArtwork, true);
+    const file = mediaFromBytes("DATA.TXT", Uint8Array.of(42));
+    const filesOnly = planStudioImage({ ...input, mediaFiles: [file] });
+    assert.equal(filesOnly.emptyArtwork, false);
+    assert.equal(filesOnly.hasArtwork, false);
+  }
+});

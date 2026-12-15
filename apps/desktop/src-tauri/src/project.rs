@@ -1507,6 +1507,17 @@ mod tests {
     }
 
     #[test]
+    fn manual_bd_geometry_survives_a_project_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let mut project = model_project();
+        for preset in ["verbatIMeBX6A031", "23.985465000,57.972866000"] {
+            project.media_preset = preset.to_owned();
+            let saved = save_project_to_library_in(root.path(), &project, None, None).unwrap();
+            assert_eq!(load_project(Path::new(&saved.path)).unwrap().media_preset, preset);
+        }
+    }
+
+    #[test]
     fn library_saves_never_overwrite_another_project_with_the_same_title() {
         let root = tempfile::tempdir().unwrap();
         let mut a = model_project();

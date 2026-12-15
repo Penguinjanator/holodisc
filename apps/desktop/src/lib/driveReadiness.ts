@@ -1,9 +1,9 @@
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import type { DiscProbe, OpticalDrive } from "../tauriBridge";
 
-type Probe = Pick<DiscProbe, "ready" | "detectedFormat" | "isBlank" | "profileName" | "warning">;
+type Probe = Pick<DiscProbe, "ready" | "detectedFormat" | "isBlank" | "profileName" | "warning" | "bdPolarity">;
 type Drive = Pick<OpticalDrive, "id" | "isVirtual">;
-const media = { bdr: "25 GB BD-R", dvdr: "4.7 GB DVD-R or DVD+R", cdr700: "CD-R or CD-RW" };
+const media = { bdr: "single-layer 25 GB HTL BD-R", dvdr: "4.7 GB DVD-R or DVD+R", cdr700: "CD-R or CD-RW" };
 
 // Only the first successful scan may pick a physical drive automatically.
 // Losing the user's writer must never redirect a subsequent burn to another.
@@ -35,6 +35,9 @@ export function driveReadiness(
       : blocked("Disc mismatch", "Select the virtual drive for this project.");
   }
   if (!probe) return blocked("Checking drive…", "Checking the drive and disc…");
+  if (probe.bdPolarity === "lth") {
+    return blocked("Unsupported disc", "LTH BD-R is not supported. Use a single-layer 25 GB HTL BD-R.");
+  }
   if (!probe.ready && probe.warning) return blocked("Drive not ready", probe.warning);
   if (!probe.detectedFormat) {
     return blocked("Drive not ready", "The drive did not identify this disc. Insert a supported blank disc and select Refresh drives.");

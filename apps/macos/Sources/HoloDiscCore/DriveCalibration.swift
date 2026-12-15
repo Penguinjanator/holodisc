@@ -85,8 +85,16 @@ public struct DriveCalibration: Codable, Equatable, Sendable {
         return (-45...45).contains(trim)
     }
 
+    // A drive reports a media ID, not a stamper. Neither a different batch
+    // nor a generic saved profile may override manually measured geometry.
+    private func matchesStock(_ stock: BluRayMediaPreset) -> Bool {
+        if preset == stock { return true }
+        return !preset.isCustom && !stock.isCustom &&
+            preset != .verbatIMeBX6A031 && stock != .verbatIMeBX6A031
+    }
+
     public func applying(to project: DiscProject) -> DiscProject {
-        guard project.discFormat == .bdr25, isValid else { return project }
+        guard project.discFormat == .bdr25, isValid, matchesStock(project.mediaPreset) else { return project }
         var copy = project
         copy.mediaPreset = preset
         copy.spiralShearTrimDeg = trim
@@ -107,6 +115,11 @@ public struct DriveCalibration: Codable, Equatable, Sendable {
         return records(in: data).last { $0.key == key }
     }
 
+    public static func lookup(_ key: DriveCalibrationKey?, in data: Data, for stock: BluRayMediaPreset) -> Self? {
+        guard let profile = lookup(key, in: data), profile.matchesStock(stock) else { return nil }
+        return profile
+    }
+
     public func updating(_ data: Data, confirmedVisible: Bool) -> Data {
         var entries = Self.records(in: data).filter { $0.key != key }
         if confirmedVisible && isValid { entries.append(self) }
@@ -122,10 +135,12 @@ public struct DriveTestImage: Sendable {
         case registration = "HD_FP_CAL"
         case parallax = "HD_FP_EXPERIMENT"
         #if HOLODISC_NIGHTLY
+        case reference = "HD_REF_LINES"
         case radial = "HD_FP_RADIAL"
 
         public var viewingInstruction: String? {
             switch self {
+            case .reference: "Open Reference Lines.html in the Nightly tools. Import a straight-on photo cropped to the outer rim."
             case .radial: "Center a 532 nm point light 530 mm above the disc."
             case .parallax: "Place a 532 nm point light 530 mm above the disc, 60 mm to the right of center."
             case .calibration, .registration: nil
@@ -139,7 +154,7 @@ public struct DriveTestImage: Sendable {
             case .registration: 8_192
             case .parallax: BD.clustersPerLayer
             #if HOLODISC_NIGHTLY
-            case .radial: BD.clustersPerLayer
+            case .radial, .reference: BD.clustersPerLayer
             #endif
             }
         }
@@ -157,7 +172,12 @@ public struct DriveTestImage: Sendable {
         self.key = key
         self.driveID = driveID
         let descriptor = try Self.readDescriptor(url)
-        guard fullParallax == (descriptor.kind != .calibration) else { throw Self.invalidImage }
+        let isFullParallax = descriptor.kind == .parallax || descriptor.kind == .registration
+        #if HOLODISC_NIGHTLY
+        guard fullParallax == (isFullParallax || descriptor.kind == .radial) else { throw Self.invalidImage }
+        #else
+        guard fullParallax == isFullParallax else { throw Self.invalidImage }
+        #endif
         if fullParallax && key.mediaID != "CMCMAG BA5" {
             throw BurnError.notReady("Full parallax needs a CMCMAG BA5 disc.")
         }
@@ -203,6 +223,10 @@ public struct DriveTestImage: Sendable {
         try file.seek(toOffset: 0)
         let systemID = identifier(8)
         #if HOLODISC_NIGHTLY
+        if kind == .reference {
+            guard systemID == "HD_REF_BA5_V1" else { throw Self.invalidImage }
+            return (kind, .cmcmagBA5, nil)
+        }
         if kind == .radial {
             guard systemID == "HD_BA5_532NM_R0_Z530" else { throw Self.invalidImage }
             return (kind, .cmcmagBA5, nil)
@@ -212,9 +236,17 @@ public struct DriveTestImage: Sendable {
             guard systemID == "MACOS" else { throw Self.invalidImage }
             return (kind, .cmcmagBA5, nil)
         }
-        guard let stock = BluRayMediaPreset.allCases.first(where: {
+        let stock: BluRayMediaPreset
+        if let named = BluRayMediaPreset.allCases.first(where: {
             $0.discFormat == .bdr25 && systemID == "HD_STOCK_" + $0.rawValue.uppercased()
-        }) else { throw Self.invalidImage }
+        }) {
+            stock = named
+        } else if systemID.hasPrefix("HD_STK_"),
+                  let custom = BluRayMediaPreset(rawValue: String(systemID.dropFirst(7))), custom.isCustom {
+            stock = custom
+        } else {
+            throw Self.invalidImage
+        }
         // The ISO 9660 Application Use field is blank on a standard test.
         let marker = Array(pvd[883..<889])
         if marker.allSatisfy({ $0 == 0 }) || marker.allSatisfy({ $0 == 32 }) {

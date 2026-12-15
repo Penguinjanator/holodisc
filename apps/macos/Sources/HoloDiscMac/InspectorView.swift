@@ -1365,16 +1365,10 @@ struct DesignInspector: View {
                 isModified: model.project.mediaPreset != .verbatimHTL,
                 onReset: { model.setMediaPreset(.verbatimHTL) }
             ) {
-                Picker("Media Stock", selection: Binding(
+                MediaStockPicker(selection: Binding(
                     get: { model.project.mediaPreset },
                     set: { model.setMediaPreset($0) }
-                )) {
-                    ForEach(BluRayMediaPreset.allCases) { preset in
-                        Text(preset.label).tag(preset)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
+                ))
 
                 InstrumentSlider(
                     label: "Spiral Shear Trim",
@@ -2342,5 +2336,56 @@ private struct CoverPanPad: View {
                 onPanEnd()
             }
         }
+    }
+}
+
+/// Keep the measured endpoints together. Never apply a partially edited pair.
+struct MediaStockPicker: View {
+    @Binding var selection: BluRayMediaPreset
+    @State private var editing = false
+    @State private var inner = ""
+    @State private var outer = ""
+
+    var body: some View {
+        HStack {
+            Picker("Media Stock", selection: $selection) {
+                ForEach(selection.options) { preset in
+                    Text(preset.label).tag(preset)
+                }
+            }
+            .labelsHidden()
+            if selection.discFormat == .bdr25 {
+                Button("Radii…") {
+                    let locale = Locale(identifier: "en_US_POSIX")
+                    inner = String(format: "%.9f", locale: locale, selection.innerRadiusMm)
+                    outer = String(format: "%.9f", locale: locale, selection.outerRadiusMm)
+                    editing = true
+                }
+                .popover(isPresented: $editing) {
+                    let custom = BluRayMediaPreset(rawValue: inner + "," + outer)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Measured BD-R radii").font(.headline)
+                        TextField("Inner (mm)", text: $inner)
+                        TextField("Outer (mm)", text: $outer)
+                        Text("Inner 23.9–24.1 · Outer 57.9–58.1 mm · 9 decimals max")
+                            .font(Theme.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Spacer()
+                            Button("Cancel") { editing = false }
+                            Button("Apply") {
+                                if let custom { selection = custom }
+                                editing = false
+                            }
+                            .disabled(custom == nil)
+                        }
+                    }
+                    .frame(width: 264)
+                    .padding(14)
+                }
+            }
+        }
+        .controlSize(.small)
     }
 }

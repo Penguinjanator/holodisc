@@ -109,11 +109,15 @@ test.each(["windows", "linux"])("%s makes photo analysis available before loadin
     expect(html).toContain("Optical Drive");
     expect(html).not.toContain("Use 3D Stereo");
     expect(html).not.toContain("Add to Queue");
-    expect(html).not.toContain("Burn Coverage");
+    expect(html).not.toContain("<span>Coverage</span>");
     expect(html).not.toContain("Run Virtual Dry-Run");
     expect(html).toContain(">Done</button>");
     expect(html).toContain("Import photo…");
     expect(html).toContain("New test");
+    expect(html).toContain("five groups of spokes");
+    expect(html).toContain("Only rings? Stop");
+    expect(html).toContain(">Guide me</button>");
+    expect(html).toContain("Spiral Calibration template");
     expect(html).not.toContain("Choose test or parallax ISO");
     expect(html).not.toContain("drive-test --stock");
     expect(html).not.toContain("for this burn");
@@ -124,4 +128,62 @@ test.each(["windows", "linux"])("%s makes photo analysis available before loadin
   for (const format of ["dvdr", "cdr700"] as const) {
     expect(sheet(null, undefined, os, physical, format)).not.toContain("Drive calibration");
   }
+});
+
+test.each(["windows", "linux"])("%s blocks LTH even if a stale probe claims readiness", os => {
+  const html = sheet({ ...ready, bdPolarity: "lth" }, undefined, os);
+  expect(html).toContain("LTH BD-R is not supported");
+  expect(html).toContain("Drive compatibility");
+  expect(html).toMatch(disabled);
+  expect(html).not.toContain("Ready · Blank");
+  expect(sheet(ready, undefined, os)).toContain("Check the label for HTL");
+  expect(sheet({ ...ready, bdPolarity: "htl" }, undefined, os)).not.toContain("Check the label for HTL");
+});
+
+test("only physical failures offer a burn report and DVD close guidance", () => {
+  const failure = { stage: "failed", failedAt: "closingTrack", message: "CLOSE TRACK failed: SCSI sense 5/72/03",
+    bytesWritten: 65536, totalClusters: 1, clustersWritten: 1, radiusMm: 24, elapsedSecs: 1, speedMbS: 0,
+    totalBytes: 65536, usedWrite10Fallback: false } as const;
+  const html = sheet(null, undefined, "linux", physical, "dvdr", { burnProgress: failure });
+  expect(html).toContain("Copy burn details");
+  expect(html).toContain("finish the DVD");
+  const dryRun = sheet(null, undefined, "linux", virtual("dvdr"), "dvdr", { burnProgress: failure });
+  expect(dryRun).not.toContain("Copy burn details");
+  expect(dryRun).not.toContain("finish the DVD");
+});
+
+test.each(["windows", "linux"])("%s keeps burn essentials visible and defers optional detail", os => {
+  const hardware = { ...ready, bdPolarity: "htl", mediaId: "CMCMAG BA5" } as const;
+  const parallax = { active: 8, travel: 4, changed: 1, warning: false };
+  const html = sheet(hardware, undefined, os, physical, "bdr", { parallax, onOpenReview: () => {} });
+  for (const label of ["Optical Drive", "Drive calibration", "Run Review…", "<span>Coverage</span>", "Write Speed", "Add to Queue"])
+    expect(html).toContain(label);
+  expect(html).toContain('aria-expanded="false"');
+  expect(html).not.toContain("Radial Disc Map");
+  expect(html).not.toContain("Export .iso");
+  expect(html).not.toContain("estimated movement");
+  expect(html).not.toContain("Ready · Blank BD-R SRM in USB writer");
+  const dim = sheet(hardware, undefined, os, physical, "bdr", { parallax: { ...parallax, active: 4, warning: true } });
+  expect(dim).toContain("Some views are dim.");
+});
+
+test.each(["windows", "linux"])("%s distinguishes cancellable test preparation from writing", os => {
+  const html = sheet(ready, undefined, os, physical, "bdr", {
+    calibrationOrigin: "drive", testPreparation: 0.38, busyMessage: "Preparing five-ring test…",
+  });
+  expect(html).toContain("<h2>Preparing five-ring test</h2>");
+  expect(html).toContain('value="0.38"');
+  expect(html).toContain("38% · Nothing has been written");
+  expect(html).toContain(">Cancel</button>");
+  expect(html).not.toContain("Cancel Burn");
+  expect(html).not.toContain("Run in Background");
+  expect(html).not.toContain("Choose ISO");
+});
+
+test.each(["windows", "linux"])("%s first setup opens the guide without arming a write", os => {
+  const html = sheet(null, undefined, os, virtual("bdr"), "bdr", { calibrationOrigin: "setup" });
+  expect(html).toContain("What do you see?");
+  expect(html).toContain("Only circles");
+  expect(html).not.toContain("Prepare test…");
+  expect(html).not.toContain("Run Virtual Dry-Run");
 });

@@ -213,3 +213,11 @@ describe("portable artwork", () => {
     await expect(restoreDocument(saved, false)).rejects.toThrow("Orbit");
   });
 });
+
+it("validates measured stock before opening and preserves Mac stock IDs on save", async () => {
+  for (const mediaPreset of ["standard", "verbatIMeBX6A031", "23.985465,57.972866"] as const) {
+    const doc = await restoreDocument({ ...project(model), mediaPreset }, false);
+    expect(serializeDocument(doc).mediaPreset).toBe(mediaPreset);
+  }
+  await expect(restoreDocument({ ...project(model), mediaPreset: "23.5,58" }, false)).rejects.toThrow("disc preset");
+});

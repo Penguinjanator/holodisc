@@ -8,7 +8,7 @@ for (const [dir, nightly] of [["dist", false], ["src-tauri/target/nightly-web", 
   const scripts = readdirSync(assets).filter(name => name.endsWith(".js"));
   assert.ok(scripts.length, dir);
   const code = scripts.map(name => readFileSync(join(assets, name), "utf8")).join("\n");
-  for (const marker of ["Nightly — Experimental build", "org.holodisc.nightly.visible", "HD_FP_RADIAL", "Center a 532 nm point light"]) {
+  for (const marker of ["Nightly — Experimental build", "org.holodisc.nightly.visible", "HD_REF_LINES", "HD_FP_RADIAL", "Center a 532 nm point light"]) {
     assert.equal(code.includes(marker), nightly, `${dir} / ${marker}`);
   }
   for (const marker of ["Full parallax preview", "Drive calibration", "HD_FP_EXPERIMENT", "HD_FP_CAL"]) {

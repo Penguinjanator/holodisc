@@ -3,6 +3,48 @@ import Testing
 @testable import HoloDiscCore
 
 extension ParallaxTests {
+    @Test func manualBatchAndMeasuredEndpointsRoundTripWithoutMediaIDGuessing() throws {
+        let batch = BluRayMediaPreset.verbatIMeBX6A031
+        #expect(BluRayMediaPreset.matching(mediaID: "VERBAT IMe") == nil)
+        #expect(BluRayMediaPreset.batchHint(mediaID: "VERBAT-IMe-000")?.contains("MK-BX6A031 S-0824") == true)
+        #expect(BluRayMediaPreset.batchHint(mediaID: "VERBAT IMf") == nil)
+        #expect(batch.innerRadiusMm == 23.985465 && batch.outerRadiusMm == 57.972866)
+        let pair = "23.985465,57.972866"
+        let custom = try #require(BluRayMediaPreset(rawValue: pair))
+        #expect(custom.isCustom && custom.discFormat == .bdr25)
+        #expect(DiscDesignEngine.mediaPreset(named: pair) == custom)
+        let namedGeometry = BluRaySpiralGeometry(preset: batch)
+        let customGeometry = BluRaySpiralGeometry(preset: custom)
+        #expect(namedGeometry.r0 == customGeometry.r0 && namedGeometry.r1 == customGeometry.r1)
+        for preset in BluRayMediaPreset.allCases + [custom] {
+            let encoded = try JSONEncoder().encode(preset)
+            #expect(try JSONDecoder().decode(String.self, from: encoded) == preset.rawValue)
+            #expect(try JSONDecoder().decode(BluRayMediaPreset.self, from: encoded) == preset)
+        }
+        for invalid in ["NaN,58", "2.4e1,58", "24, 58", "23.899,58", "24,58.101", "24,58,",
+                        "24.0000000000,58", "24.,58", "24.01,57.89", "24,+58"] {
+            #expect(BluRayMediaPreset(rawValue: invalid) == nil)
+        }
+    }
+
+    @Test func savedBatchRequiresExplicitSelectionOnTheProject() throws {
+        let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "VERBAT IMe"))
+        let probe = try session.probe()
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        let custom = try #require(BluRayMediaPreset(rawValue: "23.985465,57.972866"))
+        for preset in [custom, .verbatIMeBX6A031, .standard] {
+            let profile = try #require(DriveCalibration(key: key, stock: preset, bars: 3))
+            let data = profile.updating(Data(), confirmedVisible: true)
+            for stock in [custom, .verbatIMeBX6A031, .standard] {
+                var project = DiscProject.starter()
+                project.mediaPreset = stock
+                let saved = DriveCalibration.lookup(key, in: data, for: stock)
+                #expect((saved != nil) == (preset == stock))
+                if preset != stock { #expect(profile.applying(to: project) == project) }
+            }
+        }
+    }
+
     @Test func driveProfileRequiresAnExactPhysicalMatch() throws {
         let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "VERBAT IMe"))
         var probe = try session.probe()
@@ -51,6 +93,61 @@ extension ParallaxTests {
         #expect(profile.applying(to: original) == original)
     }
 
+    @Test func guidedDriveTestRequiresKnownStockAndSpareSpace() throws {
+        func key(_ mediaID: String) throws -> DriveCalibrationKey {
+            let session = BurnSession(transport: VirtualBurnerTransport(mediaID: mediaID))
+            let probe = try session.probe()
+            return try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        }
+        let known = try key("CMCMAG BA5")
+        let unverified = try key("VERBAT IMe")
+        let required: Int64 = 9 << 30
+        #expect(try PreparedDriveTest.checkedStock(key: known, availableBytes: required) == .cmcmagBA5)
+        #expect(throws: BurnError.self) {
+            _ = try PreparedDriveTest.checkedStock(key: known, availableBytes: required - 1)
+        }
+        #expect(throws: BurnError.self) {
+            _ = try PreparedDriveTest.checkedStock(key: unverified, availableBytes: required)
+        }
+    }
+
+    @Test func guidedDriveTestBatchesHaveAValidCalibrationHeader() throws {
+        let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "CMCMAG BA5"))
+        let probe = try session.probe()
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        let generator = try DriveTestGenerator(stock: .cmcmagBA5)
+        let first = try generator.batch(at: 0)
+        #expect(first.count == 1_048_576)
+        let last = try generator.batch(at: 131_056)
+        #expect(last.count == first.count && last != first)
+        #expect(throws: BurnError.self) { _ = try generator.batch(at: 1) }
+        #expect(throws: BurnError.self) { _ = try generator.batch(at: 131_072) }
+
+        // Sparse middle. Validate the real bundled encoder through the manual ISO reader.
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try first.write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.seek(toOffset: 8_589_934_592 - UInt64(last.count))
+        try file.write(contentsOf: last)
+        let image = try DriveTestImage(url: url, key: key, driveID: 8)
+        #expect(image.kind == .calibration && image.stock == .cmcmagBA5)
+        #expect(image.verificationTrim == nil)
+        try image.validate()
+    }
+
+    @Test func guidedDriveTestCancellationBeforePreparation() async throws {
+        let session = BurnSession(transport: VirtualBurnerTransport(mediaID: "CMCMAG BA5"))
+        let probe = try session.probe()
+        let key = try #require(DriveCalibrationKey(probe: probe, isVirtual: false, speed: .x2))
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try PreparedDriveTest.prepare(key: key, driveID: 8, progress: Progress(totalUnitCount: 0))
+        }
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+    }
+
     @Test func driveTestChecksHeaderLengthAndFreshProbeBeforeWriting() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -74,6 +171,21 @@ extension ParallaxTests {
         #expect(throws: BurnError.self) { _ = try DriveTestImage(url: url, key: key, driveID: 8) }
         try file.seek(toOffset: 32768 + 40)
         try file.write(contentsOf: Data("HD_DRIVE_TEST".utf8))
+        func writeSystemID(_ value: String) throws {
+            try file.seek(toOffset: 32768 + 8)
+            try file.write(contentsOf: Data(value.padding(toLength: 32, withPad: " ", startingAt: 0).utf8))
+        }
+        let pair = "23.985465000,57.972866000"
+        try writeSystemID("HD_STK_" + pair)
+        let custom = try DriveTestImage(url: url, key: key, driveID: 8)
+        #expect(custom.stock.rawValue == pair)
+        try writeSystemID("HD_STOCK_VERBATIMEBX6A031")
+        #expect(throws: BurnError.self) { try custom.validate() }
+        let batch = try DriveTestImage(url: url, key: key, driveID: 8)
+        #expect(batch.stock == .verbatIMeBX6A031)
+        try writeSystemID("HD_STK_standard")
+        #expect(throws: BurnError.self) { _ = try DriveTestImage(url: url, key: key, driveID: 8) }
+        try writeSystemID(stock)
         let image = try DriveTestImage(url: url, key: key, driveID: 8)
         #expect(image.stock == .cmcmagBA5)
         #expect(try BurnSource.driveTest(image).validatedClusterCount() == 131_072)
@@ -232,11 +344,12 @@ extension ParallaxTests {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iso")
         defer { try? FileManager.default.removeItem(at: file) }
         #if HOLODISC_NIGHTLY
-        let kinds: [DriveTestImage.Kind] = [.registration, .parallax, .radial]
+        let kinds: [DriveTestImage.Kind] = [.registration, .parallax, .radial, .reference]
         #expect(DriveTestImage.Kind.radial.viewingInstruction?.contains("Center a 532 nm") == true)
         #expect(DriveTestImage.Kind.parallax.viewingInstruction?.contains("60 mm to the right") == true)
         #expect(DriveTestImage.Kind.registration.viewingInstruction == nil)
         #else
+        #expect(DriveTestImage.Kind(rawValue: "HD_REF_LINES") == nil)
         #expect(DriveTestImage.Kind(rawValue: "HD_FP_RADIAL") == nil)
         let kinds: [DriveTestImage.Kind] = [.registration, .parallax]
         #endif
@@ -257,6 +370,20 @@ extension ParallaxTests {
             try handle.seek(toOffset: 32768)
             try handle.write(contentsOf: pvd)
             #if HOLODISC_NIGHTLY
+            if kind == .reference {
+                #expect(throws: BurnError.self) { _ = try DriveTestImage(url: file, key: wrong, driveID: 8) }
+                let marker = "HD_REF_BA5_V1".utf8
+                pvd.replaceSubrange(8..<(8 + marker.count), with: marker)
+                try handle.seek(toOffset: 32768)
+                try handle.write(contentsOf: pvd)
+                let reference = try DriveTestImage(url: file, key: wrong, driveID: 8)
+                #expect(reference.kind == .reference)
+                #expect(reference.result(after: .completed, bars: 3) == nil)
+                #expect(throws: BurnError.self) { _ = try DriveTestImage(url: file, key: key, driveID: 8, fullParallax: true) }
+                try handle.truncate(atOffset: size - 1)
+                #expect(throws: BurnError.self) { try reference.validate() }
+                continue
+            }
             if kind == .radial {
                 // A normal full-disc export named "HD FP Radial" has the same volume ID.
                 #expect(throws: BurnError.self) {
@@ -372,5 +499,21 @@ extension ParallaxTests {
         project.spiralShearTrimDeg = 0
         project.discSpan = .quickRing
         #expect(DriveCalibration.edgeCorrection(key, project: project) == nil)
+    }
+}
+
+extension ParallaxTests {
+    @Test func calibrationGuideRoutesWithoutWriting() throws {
+        let start = try #require(DrivePhoto.guide("start"))
+        #expect(start.actions.contains { $0.id == "check" })
+        let rings = try #require(DrivePhoto.guide("rings"))
+        #expect(!rings.actions.contains { $0.id == "check" })
+        let stop = try #require(DrivePhoto.guide("still"))
+        #expect(stop.actions.isEmpty)
+        let failed = try #require(DrivePhoto.guide("failed", report: "Error: SCSI sense 5/72/03"))
+        #expect(failed.prompt.contains("closing"))
+        #expect(failed.actions.isEmpty)
+        let photo = try #require(DrivePhoto.guide("spokes"))
+        #expect(photo.actions.map { $0.id } == ["photo"])
     }
 }

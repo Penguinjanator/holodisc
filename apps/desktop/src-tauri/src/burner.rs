@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use crate::mmc::{
     cd_mode1_parameters, close_track_session, current_profile, detected_format_for_profile, get_configuration,
     get_performance_write_speeds, has_real_time_streaming_feature, inquiry, is_bdr_srm_profile,
-    is_cd_profile, is_dvdr_profile, mode_select_write_parameters, mode_sense_write_parameters, parse_atip, parse_bd_disc_media_id, parse_disc_information, parse_format_capacities,
+    is_cd_profile, is_dvdr_profile, mode_select_write_parameters, mode_sense_write_parameters, parse_atip, parse_bd_disc_media_id,
+    parse_bd_polarity, BdPolarity, parse_disc_information, parse_format_capacities,
     parse_inquiry, write_speeds_kbs, matches_bd_rate, parse_track_information, performance_descriptor,
     prevent_allow_medium_removal, profile_name, read_atip, read_bd_disc_information, read_disc_information,
     read_format_capacities, read_track_information, send_opc_information, set_cd_speed, set_streaming,
@@ -82,6 +83,14 @@ fn describe_failure(res: &ScsiResult) -> String {
     }
 }
 
+fn with_close_history(message: String, earlier: &[String]) -> String {
+    if earlier.is_empty() {
+        message
+    } else {
+        format!("{message} Earlier: {}.", earlier.join(". "))
+    }
+}
+
 /// A command sent by `BurnSession::run_once_and_poll_ready` that did not complete.
 #[derive(Debug, Clone)]
 struct CommandFailure {
@@ -113,6 +122,8 @@ pub struct DiscProbe {
     pub advertised_bd_speeds: Vec<BurnSpeed>,
     pub capacity_blocks: Option<u32>,
     pub media_id: Option<String>,
+    #[serde(default)]
+    pub bd_polarity: Option<BdPolarity>,
     pub track_start_lba: Option<u32>,
     pub nwa_valid: Option<bool>,
     pub next_writable_address: Option<u32>,
@@ -177,7 +188,8 @@ impl DiscProbe {
         selected.ready && selected.is_blank && selected.identifies_writer()
             && self.vendor == selected.vendor && self.product == selected.product
             && self.revision == selected.revision && self.profile == selected.profile
-            && self.media_id == selected.media_id && self.free_blocks == selected.free_blocks
+            && self.media_id == selected.media_id && self.bd_polarity == selected.bd_polarity
+            && self.free_blocks == selected.free_blocks
     }
 
     fn matches_drive(&self, expected: &ExpectedDrive, speed: BurnSpeed) -> bool {
@@ -598,7 +610,7 @@ impl<'a> BurnSession<'a> {
             Err(e) => (None, Some(e)),
         };
 
-        let media_id = if is_bdr_srm_profile(profile) {
+        let (media_id, bd_polarity) = if is_bdr_srm_profile(profile) {
             let mut di_struct_buf = vec![0u8; 256];
             self.exec_retry(
                 &read_bd_disc_information(256),
@@ -607,9 +619,13 @@ impl<'a> BurnSession<'a> {
                 10_000,
             )
             .ok()
-            .and_then(|_| parse_bd_disc_media_id(&di_struct_buf))
+            .map(|result| {
+                let reply = &di_struct_buf[..result.bytes_transferred.min(di_struct_buf.len())];
+                (parse_bd_disc_media_id(reply), parse_bd_polarity(reply))
+            })
+            .unwrap_or_default()
         } else {
-            None
+            (None, None)
         };
 
         let is_blank = di.disc_status == 0;
@@ -673,6 +689,8 @@ impl<'a> BurnSession<'a> {
             ))
         } else if !is_blank {
             Some("Disc is not blank. Insert a blank disc.".to_string())
+        } else if bd_polarity == Some(BdPolarity::Lth) {
+            Some("LTH BD-R is not supported. Use a single-layer 25 GB HTL BD-R.".into())
         } else if !zero_spare_areas {
             Some(match fc {
                 Some(c) if c.is_formatted() => {
@@ -727,6 +745,7 @@ impl<'a> BurnSession<'a> {
 
         let ready = detected_format.is_some()
             && is_blank
+            && bd_polarity != Some(BdPolarity::Lth)
             && zero_spare_areas
             && track_starts_at_zero
             && writable_from_zero
@@ -747,6 +766,7 @@ impl<'a> BurnSession<'a> {
             advertised_bd_speeds,
             capacity_blocks: fc.map(|c| c.blocks),
             media_id,
+            bd_polarity,
             track_start_lba,
             nwa_valid,
             next_writable_address,
@@ -1223,7 +1243,8 @@ impl<'a> BurnSession<'a> {
         // Finalize per disc profile (CD-R TAO vs DVD-R / DVD+R vs BD-R SRM). An ILLEGAL REQUEST
         // on CLOSE TRACK or on DVD+R FINALIZE (track/disc already closed) is kept for the final
         // status check below.
-        let deferred_close_rejection = if is_cd_profile(probe.profile) {
+        let mut close_history = Vec::new();
+        if is_cd_profile(probe.profile) {
             emit(BurnStage::ClosingTrack, clusters_written, used_write10_fallback, format, "Closing CD track...", &mut on_progress);
             self.run_once_and_poll_ready(
                 "CLOSE TRACK",
@@ -1236,7 +1257,6 @@ impl<'a> BurnSession<'a> {
                 &close_track_session(CloseFunction::CloseSession, 0, false),
                 TransferDirection::None, None, 300_000, 600,
             )?;
-            None
         } else if is_dvdr_profile(probe.profile) {
             // Match macOS. Some writers reject CLOSE SESSION with 5/72/03
             // (incomplete track) unless track 1 has been explicitly closed.
@@ -1248,10 +1268,10 @@ impl<'a> BurnSession<'a> {
                 "Closing Track",
                 &mut on_progress,
             );
-            let track_rejection = self.run_close_deferring_illegal_request(
+            close_history.extend(self.run_close_deferring_illegal_request(
                 "CLOSE TRACK",
                 &close_track_session(CloseFunction::CloseTrack, 1, false),
-            )?;
+            )?);
             emit(
                 BurnStage::Finalizing,
                 clusters_written,
@@ -1267,16 +1287,14 @@ impl<'a> BurnSession<'a> {
                 None,
                 300_000,
                 600,
-            )?;
-            let finalize_rejection = if probe.profile == PROFILE_DVD_PLUS_R {
-                self.run_close_deferring_illegal_request(
+            ).map_err(|e| with_close_history(e.message, &close_history))?;
+            if probe.profile == PROFILE_DVD_PLUS_R {
+                let rejection = self.run_close_deferring_illegal_request(
                     "FINALIZE",
                     &close_track_session(CloseFunction::Finalize, 0, false),
-                )?
-            } else {
-                None
-            };
-            finalize_rejection.or(track_rejection)
+                ).map_err(|e| with_close_history(e, &close_history))?;
+                close_history.extend(rejection);
+            }
         } else {
             emit(
                 BurnStage::ClosingTrack,
@@ -1286,10 +1304,10 @@ impl<'a> BurnSession<'a> {
                 "Closing BD-R track...",
                 &mut on_progress,
             );
-            let close_track_rejection = self.run_close_deferring_illegal_request(
+            close_history.extend(self.run_close_deferring_illegal_request(
                 "CLOSE TRACK",
                 &close_track_session(CloseFunction::CloseTrack, 1, false),
-            )?;
+            )?);
             emit(
                 BurnStage::Finalizing,
                 clusters_written,
@@ -1305,9 +1323,8 @@ impl<'a> BurnSession<'a> {
                 None,
                 300_000,
                 600,
-            )?;
-            close_track_rejection
-        };
+            ).map_err(|e| with_close_history(e.message, &close_history))?;
+        }
 
         // Verdict: re-read disc info after finalization and require disc status 2 (Complete).
         // A failed or truncated read is an error, never a silent pass.
@@ -1320,17 +1337,16 @@ impl<'a> BurnSession<'a> {
                 15_000,
                 DISC_INFO_MIN_BYTES,
             )
-            .map_err(|e| format!("Could not confirm the disc was finalized ({e})."))?;
+            .map_err(|e| with_close_history(
+                format!("Could not confirm the disc was finalized ({e})."), &close_history,
+            ))?;
         let di = parse_disc_information(&final_di[..got]);
         if di.disc_status != 2 {
-            let mut message = format!(
+            let message = format!(
                 "Disc finalization incomplete (disc_status={}; expected 2 = Complete).",
                 di.disc_status
             );
-            if let Some(rejection) = deferred_close_rejection {
-                message.push_str(&format!(" Earlier: {rejection}."));
-            }
-            return Err(message);
+            return Err(with_close_history(message, &close_history));
         }
 
         // The disc is burned and verified; a tray that does not open is reported, not a failure.
@@ -2010,6 +2026,22 @@ mod tests {
     }
 
     #[test]
+    fn dvd_reports_both_the_deferred_track_error_and_the_session_failure() {
+        for profile in [PROFILE_DVD_R_SEQ, PROFILE_DVD_PLUS_R] {
+            let mut drive = VirtualBurnerTransport::new(profile);
+            drive.forced_check_conditions.extend([
+                (vec![0x5B, 0, 1], sense(5, 0x24, 0)),
+                (vec![0x5B, 0, 2], sense(5, 0x72, 3)),
+            ]);
+            let error = burn_clusters(&mut drive, 8).unwrap_err();
+            for detail in ["CLOSE TRACK", "5/24/00", "CLOSE SESSION", "5/72/03", "incomplete track"] {
+                assert!(error.contains(detail), "{error}");
+            }
+            assert!(!drive.finalized && !drive.ejected);
+        }
+    }
+
+    #[test]
     fn dvd_close_does_not_hide_session_or_medium_errors() {
         for profile in [PROFILE_DVD_R_SEQ, PROFILE_DVD_PLUS_R] {
             let mut closed = VirtualBurnerTransport::new(profile);
@@ -2289,6 +2321,30 @@ mod tests {
                 false, None, |progress| assert_eq!(progress.stage, BurnStage::Probing))
             .unwrap_err();
         assert!(err.contains("drive or disc changed"));
+    }
+
+    #[test]
+    fn blocks_detected_lth_before_writing_even_after_a_same_mid_swap() {
+        let mut drive = VirtualBurnerTransport::new(PROFILE_BD_R_SRM);
+        let selected = BurnSession::new(&mut drive).probe().unwrap();
+        assert_eq!(selected.bd_polarity, Some(BdPolarity::Htl));
+        drive.bd_mark_polarity = 1;
+        let probe = BurnSession::new(&mut drive).probe().unwrap();
+        assert_eq!(probe.bd_polarity, Some(BdPolarity::Lth));
+        assert!(!probe.ready && !probe.matches_selection(&selected));
+        assert_eq!(serde_json::to_value(&probe).unwrap()["bdPolarity"], "lth");
+        let mut iso = Cursor::new(vec![0u8; PAYLOAD_BYTES_PER_CLUSTER]);
+        let error = BurnSession::new(&mut drive).with_selected_disc(Some(selected))
+            .burn_iso_reader(&mut iso, PAYLOAD_BYTES_PER_CLUSTER as u64, BurnSpeed::X2,
+                true, None, |_| {}).unwrap_err();
+        assert!(error.contains("drive or disc changed"));
+        assert_eq!(iso.position(), 0);
+        assert!(burn_clusters(&mut drive, 8).unwrap_err().contains("LTH BD-R"));
+        assert_eq!(drive.bytes_written, 0);
+        drive.media_id = None; // Unsupported DI command. Do not invent a stock type.
+        let unknown = BurnSession::new(&mut drive).probe().unwrap();
+        assert_eq!(unknown.bd_polarity, None);
+        assert!(unknown.ready);
     }
 
     #[test]

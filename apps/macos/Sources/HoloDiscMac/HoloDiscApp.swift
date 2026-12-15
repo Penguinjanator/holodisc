@@ -392,6 +392,13 @@ struct ContentView: View {
         .sheet(isPresented: $model.showMeshySheet) { MeshySheet(model: model) }
         .sheet(isPresented: $model.showDepthSheet) { DepthHologramSheet(model: model) }
         .sheet(isPresented: $model.showZoetropeSheet) { ZoetropeDecalSheetView(model: model) }
+        .sheet(isPresented: $model.showFirstDiscSheet, onDismiss: {
+            guard model.guideFirstDisc else { return }
+            if model.canOpenDriveCalibration { model.openDriveCalibration() }
+            else { model.guideFirstDisc = false }
+        }) {
+            FirstDiscSheet { model.finishFirstDiscSetup(checkDrive: $0) }
+        }
         .sheet(isPresented: $model.showOnboardingSheet) { AgentOnboardingSheet(model: model) }
         .modifier(FeedbackSheetPresenter(model: model))
         .sheet(item: $model.splatPrepSession) { session in

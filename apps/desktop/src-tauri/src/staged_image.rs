@@ -84,10 +84,10 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub fn check_space(size: u64) -> Result<(), String> {
+pub fn free_bytes(directory: &std::path::Path) -> Result<u64, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let path: Vec<u16> = std::env::temp_dir()
+    let path: Vec<u16> = directory
         .as_os_str()
         .encode_wide()
         .chain(Some(0))
@@ -104,12 +104,12 @@ pub fn check_space(size: u64) -> Result<(), String> {
     if ok == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    check_available(size, available)
+    Ok(available)
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
-fn check_available(size: u64, available: u64) -> Result<(), String> {
-    let required = size.saturating_add(1024 * 1024 * 1024);
+pub(crate) fn check_available(size: u64, available: u64) -> Result<(), String> {
+    let required = size.checked_add(1 << 30).ok_or("Invalid disc image size.")?;
     if available < required {
         return Err(format!(
             "Free {} GB for the temporary disc image and try again.",
@@ -147,25 +147,56 @@ impl Drop for KeepAwake {
 }
 
 #[cfg(target_os = "linux")]
-pub fn linux_image(cache: &std::path::Path, size: u64) -> Result<std::fs::File, String> {
+pub fn free_bytes(directory: &std::path::Path) -> Result<u64, String> {
+    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let dir = std::fs::File::open(directory).map_err(|e| e.to_string())?;
+    available_on(&dir)
+}
+
+#[cfg(target_os = "linux")]
+fn available_on(file: &std::fs::File) -> Result<u64, String> {
     use std::os::fd::AsRawFd;
-    // /tmp is commonly RAM backed. Use a private, unlinked file in the application cache.
-    std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
-    let file = tempfile::tempfile_in(cache).map_err(|e| e.to_string())?;
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: the live file owns this descriptor and fstatfs initializes stats on success.
     if unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().to_string());
     }
     let stats = unsafe { stats.assume_init() };
+    Ok(disk_bytes(stats.f_type, stats.f_bavail as u64, stats.f_bsize as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn disk_bytes(fs_type: libc::c_long, blocks: u64, block_size: u64) -> u64 {
     const RAMFS_MAGIC: libc::c_long = 0x858458f6;
-    let available = if stats.f_type == libc::TMPFS_MAGIC || stats.f_type == RAMFS_MAGIC {
+    if fs_type == libc::TMPFS_MAGIC || fs_type == RAMFS_MAGIC {
         0
     } else {
-        (stats.f_bavail as u64).saturating_mul(stats.f_bsize as u64)
-    };
-    check_available(size, available)?;
+        blocks.saturating_mul(block_size)
+    }
+}
+
+// The UI estimate can expire while artwork is prepared. Check again on
+// the staging volume before encoding either kind of temporary image.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn image(directory: &std::path::Path, size: u64) -> Result<std::fs::File, String> {
+    #[cfg(target_os = "linux")]
+    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    check_available(size, free_bytes(directory)?)?;
+    let file = tempfile::tempfile_in(directory).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    check_available(size, available_on(&file)?)?;
     Ok(file)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn named_image(directory: &std::path::Path, size: u64) -> Result<(std::fs::File, String), String> {
+    check_available(size, free_bytes(directory)?)?;
+    let image = tempfile::Builder::new().prefix("holodisc-burn-").suffix(".iso")
+        .tempfile_in(directory).map_err(|e| e.to_string())?;
+    let path = image.path().to_str().ok_or("Invalid temporary image path.")?.to_owned();
+    let (file, _) = image.keep().map_err(|e| e.error.to_string())?;
+    Ok((file, path))
 }
 
 // A login1 inhibitor is released by closing the owned fd, including after a crash.
@@ -201,6 +232,27 @@ fn staging_reserves_one_gib_before_encoding() {
 #[test]
 fn oversized_image_fails_without_leaving_a_file() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(linux_image(dir.path(), u64::MAX).is_err());
+    assert!(image(dir.path(), u64::MAX).is_err());
+    assert!(named_image(dir.path(), u64::MAX).is_err());
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staging_queries_the_same_volume_and_rejects_ram_backed_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cache");
+    let available = free_bytes(&dir).unwrap();
+    assert!(dir.is_dir());
+    let file = tempfile::tempfile_in(&dir).unwrap();
+    assert_eq!(available == 0, available_on(&file).unwrap() == 0);
+    if available > 1 << 30 {
+        let (file, path) = named_image(&dir, 1).unwrap();
+        assert_eq!(std::path::Path::new(&path).parent(), Some(dir.as_path()));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+    assert_eq!(disk_bytes(libc::TMPFS_MAGIC, 8192, 4096), 0);
+    assert_eq!(disk_bytes(0x858458f6, 8192, 4096), 0);
+    assert_eq!(disk_bytes(0xef53, 8192, 4096), 8192 * 4096);
 }

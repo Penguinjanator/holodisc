@@ -5,6 +5,7 @@ import SwiftUI
 /// Centralized external product URLs so links stay consistent across Home, Sidebar, Settings, and Burn sheets.
 enum HoloDiscLinks {
     static let site = URL(string: "https://www.holodisc.app")!
+    static let compatibility = URL(string: "https://www.holodisc.app/#compatibility")!
     static let hardwareGuide = URL(string: "https://www.holodisc.app/#hardware")!
     static let sourceRepo = URL(string: "https://github.com/blosmo/holodisc")!
     static let issues = URL(string: "https://github.com/blosmo/holodisc/issues/new/choose")!

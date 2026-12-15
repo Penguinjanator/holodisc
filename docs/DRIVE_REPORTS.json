@@ -1,0 +1,36 @@
+[
+  {
+    "drive": "HL-DT-ST BP71N", "firmware": "1.03", "system": "Windows", "version": "2.2.0",
+    "disc": "BD-R · CMCMAG BA5", "speed": "2×", "write": "Completed", "image": "Visible with curved corners",
+    "source": "https://github.com/blosmo/holodisc/blob/v2.2.3/docs/OPTICAL_TESTS.md#straight-edges"
+  },
+  {
+    "drive": "Archgon ODD", "firmware": null, "system": null, "version": "Custom build",
+    "disc": "BD-R · VERBAT-IMe-000 · MK-BX6A031 S-0824", "speed": "2×", "write": null, "image": "Twin Koi visible after custom calibration",
+    "calibration": {
+      "mediaId": "VERBAT-IMe-000", "hub": "MK-BX6A031 S-0824",
+      "preset": "Verbatim IMe", "innerMm": 23.985465, "outerMm": 57.972866
+    },
+    "source": "https://github.com/blosmo/holodisc/issues/5"
+  },
+  {
+    "drive": "Pioneer BDR-UD03", "firmware": "1.11", "system": "Linux", "version": "2.2.1",
+    "disc": "BD-R · CMCMAG BA5", "speed": "2×", "write": null, "image": "Test visible with curved spokes",
+    "source": "https://github.com/blosmo/holodisc/issues/2#issuecomment-7676328717"
+  },
+  {
+    "drive": "Buffalo BRXL-PUS6U3B-TU", "firmware": null, "system": "macOS", "version": "2.1.0",
+    "disc": "BD-R · VERBAT IMe · BRF62", "speed": "2×", "write": "Completed", "image": "No visible image",
+    "source": "https://github.com/blosmo/holodisc/issues/3"
+  },
+  {
+    "drive": "Pioneer BDR-UD03", "firmware": "1.14", "system": "Windows", "version": "2.2.1",
+    "disc": "DVD-R · 4.7 GB", "speed": "2×", "write": "Failed to close (5/72/03)", "image": null,
+    "source": "https://github.com/blosmo/holodisc/issues/4"
+  },
+  {
+    "drive": "LG WH14NS40 · Vantec NexStar DX", "firmware": null, "system": "Windows 11", "version": null,
+    "disc": "CD-R, DVD-R, DVD+R and Blu-ray", "speed": null, "write": null, "image": "No visible image",
+    "source": "https://github.com/blosmo/holodisc/issues/6"
+  }
+]

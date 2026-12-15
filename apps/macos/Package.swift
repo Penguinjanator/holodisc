@@ -77,6 +77,7 @@ let package = Package(
             resources: [
                 .copy("Resources/StarterMeshes"),
                 .copy("Resources/DrivePhoto.js"),
+                .copy("Resources/DriveTest.js"),
             ],
             linkerSettings: [
                 .linkedFramework("CoreText"),

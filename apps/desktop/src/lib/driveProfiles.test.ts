@@ -78,3 +78,14 @@ test("a wide correction requires the exact visually confirmed trim", () => {
     expect(readProfile(store, key)).toBeNull();
   }
 });
+
+test.each(["verbatIMeBX6A031", "23.985465,57.972866"] as const)("manual stock %s requires explicit project selection", mediaPreset => {
+  let data = "";
+  saveProfile({ setItem: (_, value) => { data = value; } }, key, { mediaPreset, spiralShearTrimDeg: 0 }, true);
+  const store = { getItem: () => data };
+  expect(readProfile(store, key)).toBeNull();
+  expect(readProfile(store, key, "verbatimHTL")).toBeNull();
+  expect(readProfile(store, key, mediaPreset)?.mediaPreset).toBe(mediaPreset);
+  saveProfile({ setItem: (_, value) => { data = value; } }, key, { mediaPreset: "cmcmagBA5", spiralShearTrimDeg: 0 }, true);
+  expect(readProfile(store, key, mediaPreset)).toBeNull();
+});

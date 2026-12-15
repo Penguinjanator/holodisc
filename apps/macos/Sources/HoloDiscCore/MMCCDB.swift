@@ -335,6 +335,34 @@ public enum MMCCDB {
                                erasable: (status & 0x10) != 0, sessions: b.count > 4 ? Int(b[4]) : 0)
     }
 
+    public enum BDPolarity: String, Sendable, Codable {
+        case htl = "HTL"
+        case lth = "LTH"
+    }
+
+    /// The recorded-mark polarity flag is byte 15 of the DI unit, not
+    /// the push-pull polarity at byte 14. Never guess from a brand or MID.
+    public static func parseBDPolarity(_ b: [UInt8]) -> BDPolarity? {
+        // Four-byte READ DISC STRUCTURE header followed by a full DI unit.
+        guard b.count >= 116 else { return nil }
+        let length = min(b.count, Int(be16(b, 0)) + 2)
+        var polarity: BDPolarity?
+        for offset in stride(from: 4, through: length - 112, by: 112) {
+            guard b[offset] == 0x44, b[offset + 1] == 0x49,
+                  b[offset + 8] == 0x42, b[offset + 9] == 0x44, b[offset + 10] == 0x52,
+                  b[offset + 12] == 0x12 else { continue } // single-layer recordable
+            let current: BDPolarity
+            switch b[offset + 15] {
+            case 0: current = .htl
+            case 1: current = .lth
+            default: return nil
+            }
+            if let polarity, polarity != current { return nil }
+            polarity = current
+        }
+        return polarity
+    }
+
     /// Parses the BD-R/BD-RE manufacturer + media-type ID (e.g. `"CMCMAG BA5"`, `"VERBAT IMf"`)
     /// from a READ DISC STRUCTURE (0xAD, Media Type 01h, Format 00h) response.
     public static func parseBDDiscMediaID(_ b: [UInt8]) -> String? {

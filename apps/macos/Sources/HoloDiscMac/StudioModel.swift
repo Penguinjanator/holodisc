@@ -239,6 +239,25 @@ final class StudioModel {
 
     // MARK: Session print queue
 
+    #if HOLODISC_NIGHTLY
+    private static let burnHistoryKey = "Nightly.BurnHistory.v1"
+    #else
+    private static let burnHistoryKey = "BurnHistory.v1"
+    #endif
+    private(set) var burnHistory = BurnHistory()
+    private(set) var activeHistoryID: UUID?
+
+    func rateBurn(_ id: UUID, _ feedback: BurnHistory.Feedback?) {
+        burnHistory.rate(id, feedback)
+        defaults?.set(burnHistory.data, forKey: Self.burnHistoryKey)
+    }
+
+    func clearBurnHistory() {
+        burnHistory = BurnHistory()
+        activeHistoryID = nil
+        defaults?.removeObject(forKey: Self.burnHistoryKey)
+    }
+
     private var queue = PrintQueue()
     @ObservationIgnored private nonisolated(unsafe) var printCheck: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var filePreparation: Task<Void, Never>?
@@ -274,31 +293,43 @@ final class StudioModel {
         return head.accepts(driveProbe)
     }
 
+    var automaticPauseReason: String? {
+        guard autoPrint, let head = printQueue.first, head.matches(selectedDrive),
+              let driveProbe, head.accepts(driveProbe) else { return nil }
+        return head.automaticPauseReason(driveProbe, currentCalibration: savedDriveCalibration)
+    }
+
     var printQueueStatus: String {
         guard let head = printQueue.first else { return "Queue empty" }
         guard head.prepared else { return "Preparing files" }
         if isCheckingPrint { return "Checking disc" }
         if head.drive.isVirtual { return selectedDrive.isVirtual ? "Ready" : "Select the queued drive" }
         guard monitoringConnectedDrive, head.matches(selectedDrive) else { return "Select the queued drive" }
+        if let reason = driveProbe?.notReadyReason { return reason }
         guard let driveProbe, head.compatible(driveProbe) else {
             return "Insert a blank disc"
         }
         guard head.accepts(driveProbe) else { return "Check write speed" }
+        if automaticPauseReason != nil { return "Auto paused" }
         if autoPrint, queue.waitingForReplacement(selectedDrive, probe: driveProbe) { return "Insert another blank disc" }
         return "Ready"
     }
 
-    func enqueuePrint(useCalibration: Bool = true) {
-        guard canEnqueuePrint else { return }
+    private var savedDriveCalibration: Data {
         #if HOLODISC_NIGHTLY
         let key = "Nightly.DriveCalibration.v1"
         #else
         let key = "DriveCalibration.v1"
         #endif
+        return defaults?.data(forKey: key) ?? Data()
+    }
+
+    func enqueuePrint(useCalibration: Bool = true) {
+        guard canEnqueuePrint else { return }
         do {
             let item = try PrintQueueItem(project: project, document: documentToken, drive: selectedDrive,
                                           speed: burnSpeed, eject: autoEjectAfterBurn,
-                                          calibrationData: useCalibration ? (defaults?.data(forKey: key) ?? Data()) : nil)
+                                          calibrationData: useCalibration ? savedDriveCalibration : nil)
             queue.append(item)
             prepareQueuedFiles()
         } catch { fail(error) }
@@ -366,7 +397,8 @@ final class StudioModel {
     private func observePrint(_ probe: DiscProbe) {
         let allowCountdown = autoPrint && canObservePrint
         let previous = queue.countdownID
-        queue.observe(selectedDrive, probe: probe, allowCountdown: allowCountdown)
+        let profiles = allowCountdown ? savedDriveCalibration : nil
+        queue.observe(selectedDrive, probe: probe, allowCountdown: allowCountdown, currentCalibration: profiles)
         guard allowCountdown, let head = printQueue.first else { return }
         guard let countdownID = queue.countdownID else { invalidatePrintCheck(); return }
         if previous == countdownID, printCheck != nil { return }
@@ -426,8 +458,11 @@ final class StudioModel {
                     self.driveProbeError = nil
                     guard auto || probe.selection == expected else { return }
                 }
-                guard let job = self.queue.reserve(head.id, drive: target, probe: probe, auto: auto) else { return }
-                self.startBurn(overrideProject: job.project(for: probe), expectedDrive: selected, queued: job)
+                let profiles = auto ? self.savedDriveCalibration : nil
+                guard let job = self.queue.reserve(head.id, drive: target, probe: probe, auto: auto,
+                                                   currentCalibration: profiles) else { return }
+                self.startBurn(overrideProject: job.project(for: probe), expectedDrive: selected, queued: job,
+                               automaticProbe: auto ? probe : nil)
                 if !self.isBurnActive { self.queue.finish(completed: false) }
             }
         }
@@ -563,7 +598,7 @@ final class StudioModel {
     var showBurnSheet = false {
         didSet {
             if showBurnSheet { invalidatePrintCheck() }
-            else { showingDriveCalibration = false }
+            else { showingDriveCalibration = false; guideFirstDisc = false }
         }
     }
 
@@ -580,6 +615,8 @@ final class StudioModel {
     var showMeshySheet = false
     var showDepthSheet = false
     var showZoetropeSheet = false
+    var showFirstDiscSheet = false
+    var guideFirstDisc = false
     var showOnboardingSheet = false
     var showFeedbackSheet = false
     var splatPrepSession: SplatPrepSession? {
@@ -669,6 +706,7 @@ final class StudioModel {
          restoresSession: Bool = true) {
         session = ProjectSession(store: store)
         self.defaults = defaults
+        self.burnHistory = BurnHistory(data: defaults?.data(forKey: Self.burnHistoryKey))
         if let defaults, defaults.object(forKey: Self.autoEjectAfterBurnKey) != nil {
             autoEjectAfterBurn = defaults.bool(forKey: Self.autoEjectAfterBurnKey)
         }
@@ -1765,9 +1803,18 @@ final class StudioModel {
         let env = ProcessInfo.processInfo.environment
         if HoloDiscPaths.isOverridden || env["HOLODISC_SNAPSHOT_QA"] != nil { return }
         guard let defaults else { return }
-        if !defaults.bool(forKey: Self.onboardingCompletedKey) {
-            showOnboardingSheet = true
-        }
+        guard !defaults.bool(forKey: Self.onboardingCompletedKey), showHome,
+              currentDocumentURL == nil, !hasBurnSession, !showBurnSheet,
+              project.discFormat == .bdr25, burnHistory.entries.isEmpty else { return }
+        showFirstDiscSheet = true
+    }
+
+    func finishFirstDiscSetup(checkDrive: Bool) {
+        defaults?.set(true, forKey: Self.onboardingCompletedKey)
+        guideFirstDisc = checkDrive
+        showFirstDiscSheet = false
+        // Resume the current document. Never replace a project or start a write.
+        showHome = false
     }
 
     func completeAgentOnboarding() {
@@ -2860,7 +2907,8 @@ final class StudioModel {
     // MARK: Background-Capable Burn Orchestration
 
     func startBurn(overrideProject: DiscProject? = nil, expectedDrive: OpticalDrive? = nil,
-                   calibrationRing: Bool = false, queued: PrintQueueItem? = nil, photoTrial: DriveCalibration? = nil) {
+                   calibrationRing: Bool = false, queued: PrintQueueItem? = nil, photoTrial: DriveCalibration? = nil,
+                   automaticProbe: DiscProbe? = nil) {
         guard !isBurnActive, !isEjecting, expectedDrive == nil || expectedDrive == selectedDrive else { return }
         let speed = queued?.speed ?? burnSpeed
         let document = queued?.document ?? documentToken
@@ -2868,9 +2916,12 @@ final class StudioModel {
         let snapshot = overrideProject ?? project
         let drive = selectedDrive.isVirtual ? OpticalDrive.virtualDrive(for: snapshot.discFormat) : selectedDrive
         if !drive.isVirtual {
-            guard let probe = driveProbe, probe.ready, !isProbingDrive,
-                  probe.detectedDiscFormat == snapshot.discFormat else {
-                fail(BurnError.notReady("The selected disc does not match the project format."))
+            guard let probe = driveProbe, !isProbingDrive else {
+                fail(BurnError.notReady("Check the drive and insert a matching blank disc."))
+                return
+            }
+            if let issue = BurnPreflight.issue(snapshot, drive: drive, probe: probe) {
+                fail(BurnError.notReady(issue))
                 return
             }
         }
@@ -2889,6 +2940,7 @@ final class StudioModel {
         burnedCalibration = photoTrial ?? key.flatMap { DriveCalibration(key: $0, project: snapshot) }
         burnedDriveTest = nil
         burnedTileDocument = nil
+        activeHistoryID = nil
         burnProgress = nil
         burnProgressReceivedAt = Date()
         burnCancelling = false
@@ -2953,6 +3005,11 @@ final class StudioModel {
                 simulated = drive.isVirtual && writer.plan.totalClusters <= 4096
                     ? Double(targetKBs) / 1000 * 4 : nil
             }
+            if let queued, let automaticProbe,
+               let issue = queued.automaticPauseReason(automaticProbe, currentCalibration: self.savedDriveCalibration) {
+                self.fail(BurnError.notReady(issue))
+                return
+            }
             await self.runBurn(.writer(writer), drive: drive, speed: speed, simulated: simulated, cancellation: cancellation, eject: queued?.eject)
             if self.isBurnCompleted, !calibrationRing, document == self.documentToken,
                snapshot.tileGrid == original.tileGrid,
@@ -2963,7 +3020,7 @@ final class StudioModel {
         }
     }
 
-    func startDriveTest(_ image: DriveTestImage) {
+    func startDriveTest(_ image: DriveTestImage, prepared: PreparedDriveTest? = nil) {
         guard !isBurnActive, !isEjecting, !isProbingDrive, image.driveID == selectedDrive.id,
               image.key == DriveCalibrationKey(probe: driveProbe, isVirtual: selectedDrive.isVirtual, speed: burnSpeed)
         else {
@@ -2979,6 +3036,7 @@ final class StudioModel {
         burnedDriveTest = image
         burnedCalibration = nil
         burnedTileDocument = nil
+        activeHistoryID = nil
         burnProgress = nil
         burnProgressReceivedAt = Date()
         burnCancelling = false
@@ -2988,7 +3046,7 @@ final class StudioModel {
         burnedRenderStyle = nil
         burnProjectTitle = image.url.lastPathComponent
         burnedViewingInstruction = image.kind == .calibration
-            ? "Compare the five solid rings and three brightness steps under one small white light. Tilt and rotate the disc."
+            ? "Tilt and rotate the disc under one small white LED. Look for five groups of spokes. If you see only circles, stop before adjusting trim or burning another disc."
             : "Tilt the disc under one small white light to check the result."
         #if HOLODISC_NIGHTLY
         if let tip = image.kind.viewingInstruction { burnedViewingInstruction = tip }
@@ -3001,9 +3059,12 @@ final class StudioModel {
         let cancellation = OpticalBurner.Cancellation()
         burnCancellation = cancellation
         isBurning = true
-        burnTask = Task { [weak self] in
+        burnTask = Task { [weak self, prepared] in
             guard let self else { return }
-            defer { self.finishBurnJob() }
+            defer {
+                self.finishBurnJob()
+                withExtendedLifetime(prepared) {}
+            }
             await self.runBurn(.driveTest(image), drive: drive, speed: speed, simulated: nil, cancellation: cancellation)
         }
     }
@@ -3037,6 +3098,11 @@ final class StudioModel {
                 speedLabel: speedText,
                 isBurnSheetVisible: self.showBurnSheet
             )
+        }
+        if !drive.isVirtual, let progress = burnProgress {
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+            activeHistoryID = burnHistory.record(progress, source: source, drive: drive, speed: speed, version: version)
+            defaults?.set(burnHistory.data, forKey: Self.burnHistoryKey)
         }
         var didAutoEject = false
         if self.burnProgress?.stage == .completed {
@@ -3080,6 +3146,7 @@ final class StudioModel {
 
     func clearBurnSession() {
         guard !isBurnActive else { return }
+        activeHistoryID = nil
         burnProgress = nil
         burnPreparing = false
         burnCancelling = false

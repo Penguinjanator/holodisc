@@ -179,6 +179,8 @@ struct BurnQueueDrawer: View {
             return [count, progress].compactMap { $0 }.joined(separator: " · ")
         }
         if let seconds = model.printCountdown { return "Prints in \(seconds) s · \(count)" }
+        if model.automaticPauseReason != nil { return count + " · Auto paused" }
+        if expanded { return count }
         return count + " · " + (model.autoPrint ? "Auto on" : "Auto off") + " · " + model.printQueueStatus
     }
 
@@ -192,11 +194,17 @@ struct BurnQueueDrawer: View {
                         .help("Print the next design 10 seconds after a compatible blank disc is detected.")
                         .fixedSize()
                     Spacer(minLength: 4)
-                    if model.printCountdown == nil && !isActive {
+                    if model.printCountdown == nil && !isActive && model.automaticPauseReason == nil {
                         Text(model.printQueueStatus)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
+                }
+                if !isActive, let reason = model.automaticPauseReason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 ScrollView {
                     LazyVStack(spacing: 0) {

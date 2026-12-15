@@ -457,11 +457,12 @@ public struct DiscProbe: Sendable, Hashable {
         let profile: UInt16
         let mediaID: String?
         let freeBlocks: UInt32
+        let bdPolarity: MMCCDB.BDPolarity?
     }
 
     public var selection: Selection {
         Selection(vendor: vendor, product: product, revision: revision, profile: profile,
-                  mediaID: mediaID, freeBlocks: freeBlocks)
+                  mediaID: mediaID, freeBlocks: freeBlocks, bdPolarity: bdPolarity)
     }
 
     public var revision: String = ""
@@ -493,6 +494,12 @@ public struct DiscProbe: Sendable, Hashable {
     public var maxWriteSpeedKBs: UInt32? = nil
     /// Optical BD-R Media ID from READ DISC STRUCTURE DI unit (e.g. `"CMCMAG BA5"`).
     public var mediaID: String? = nil
+    public var bdPolarity: MMCCDB.BDPolarity? = nil
+    var polarityBlock: String? {
+        isBDRSRM && bdPolarity == .lth
+            ? "LTH BD-R is not supported. Use a single-layer 25 GB HTL BD-R."
+            : nil
+    }
     /// True when the inserted disc is a writable single-layer DVD-R Sequential (`0x0011`) or DVD+R (`0x001B`).
     public var isDVDR: Bool { profile == 0x0011 || profile == 0x001B }
     public var isCD: Bool { MMCCDB.isCDProfile(profile) }
@@ -514,7 +521,7 @@ public struct DiscProbe: Sendable, Hashable {
     public var opticalWarning: String? {
         guard isBDRSRM else { return nil }
         guard let detected = detectedMediaPreset else {
-            return "No verified preset for this media ID. Check contrast with calibration rings before a full burn."
+            return BluRayMediaPreset.batchHint(mediaID: mediaID ?? "") ?? "No verified preset for this media ID. Check contrast with calibration rings before a full burn."
         }
         if detected == .cmcmagBA5 && product.uppercased().contains("BDR-UD03") {
             return "A BDR-UD03 with CMC BA5 produced no visible image in a reported burn. Check contrast with calibration rings first."
@@ -536,12 +543,13 @@ public struct DiscProbe: Sendable, Hashable {
     }
 
     public var ready: Bool {
-        isSupportedWritableProfile && isBlank && (isDVDR || isCD || zeroSpareAreas) && trackStartLBA == 0
+        polarityBlock == nil && isSupportedWritableProfile && isBlank && (isDVDR || isCD || zeroSpareAreas) && trackStartLBA == 0
             && nwaValid && nextWritableAddress == 0 && isSingleLayerCapacity
     }
 
     /// Why the disc cannot be burned, nil when `ready`.
     public var notReadyReason: String? {
+        if let polarityBlock { return polarityBlock }
         if !isSupportedWritableProfile { return "insert a blank BD-R, DVD-R, DVD+R, CD-R or CD-RW (found \(profileName))" }
         if !isBlank { return "disc is not blank" }
         if isBDRSRM && !zeroSpareAreas { return "disc is formatted with spare areas" }
@@ -593,6 +601,37 @@ public struct BurnProgress: Sendable, Hashable {
     public var nominalStartKBs: UInt32?
     public var nominalEndKBs: UInt32?
     public var verifiedSectorCount = 0
+    /// Capture the writing drive here. The selected drive can be re-probed
+    /// after a failure or ejected before the user copies this report.
+    public internal(set) var writingProbe: DiscProbe?
+    public internal(set) var failedDuring: BurnStage?
+    public internal(set) var driveError: String?
+
+    /// Never copy a .failed message verbatim. Source errors can contain
+    /// personal file names. Only the burn session's MMC errors are shared.
+    public func compatibilityReport(version: String, speed: BurnSpeed) -> String {
+        let probe = writingProbe
+        var lines = [
+            "HoloDisc \(version) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "Drive: \(probe?.vendor ?? "unknown") \(probe?.product ?? "") · Firmware: \(probe.flatMap { $0.revision.isEmpty ? nil : $0.revision } ?? "unknown")",
+            "Disc: \(probe?.profileName ?? "unknown") · Media ID: \(probe?.mediaID ?? "not reported")",
+            "Requested: \(speed.label) · Clusters: \(clustersWritten)/\(totalClusters)"
+        ]
+        if let probe, probe.isBDRSRM {
+            lines.append("BD-R polarity: \(probe.bdPolarity?.rawValue ?? "unknown")")
+        }
+        if let start = nominalStartKBs, let end = nominalEndKBs {
+            lines.append("Drive speed (start/end): \(start)/\(end) kB/s")
+        }
+        if case .failed = stage {
+            lines.append("Failed during: \(failedDuring?.label ?? "Preparation")")
+            lines.append("Error: \(driveError ?? "No drive error reported")")
+        } else if stage == .completed {
+            lines.append("Completed · Verified sectors: \(verifiedSectorCount)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Seconds since the first cluster went to the drive.
     public var elapsedSeconds: Double = 0
     /// Smoothed speed over the last few seconds, MB/s.
@@ -601,6 +640,97 @@ public struct BurnProgress: Sendable, Hashable {
     /// drive synchronizes, closes and finalizes; 0 once the burn completed.
     public var estimatedRemainingSeconds: Double? = nil
     public var fraction: Double { totalClusters > 0 ? Double(clustersWritten) / Double(totalClusters) : 0 }
+}
+
+/// Only diagnostic fields are persisted. No document, artwork, path, drive
+/// serial number, or raw error from an attachment is retained.
+public struct BurnHistory: Sendable {
+    public enum Feedback: String, Codable, Sendable, CaseIterable {
+        case clear = "Clear", noneVisible = "No image", curved = "Curved", ghosting = "Ghosting"
+
+        public func guidance(for format: DiscFormat?) -> String {
+            switch self {
+            case .clear: return "Use the same drive, stock and speed for your next disc."
+            case .noneVisible:
+                return "Use one white LED and tilt slowly. Check the disc type and drive report before burning again."
+            case .curved:
+                return format == .bdr25
+                    ? "Run Drive Calibration with the same stock and speed. Check that the selected batch matches the disc."
+                    : "Check the selected format. The five-ring calibration only works with BD-R."
+            case .ghosting:
+                return format == .cdr700
+                    ? "Use a single small light. CDs work best with flat line art."
+                    : "Use one small light and reduce the depth of the design before trying again."
+            }
+        }
+    }
+
+    public struct Entry: Identifiable, Codable, Sendable {
+        public let id: UUID
+        public let date: Date
+        public let format: DiscFormat?
+        public let summary: String
+        public let details: String
+        public fileprivate(set) var feedback: Feedback?
+
+        public var report: String {
+            details + "\nVisual result: " + (feedback?.rawValue ?? "Not checked")
+        }
+    }
+
+    public static let limit = 50
+    public private(set) var entries: [Entry]
+    public init(data: Data? = nil) {
+        if let data, data.count <= 256 * 1024, let saved = try? JSONDecoder().decode([Entry].self, from: data) {
+            entries = Array(saved.prefix(Self.limit))
+        } else {
+            entries = []
+        }
+    }
+
+    public var data: Data? { try? JSONEncoder().encode(entries) }
+
+    @discardableResult
+    public mutating func record(_ progress: BurnProgress, source: BurnSource, drive: OpticalDrive,
+                                speed: BurnSpeed, version: String) -> UUID? {
+        guard !drive.isVirtual, progress.stage.isTerminal else { return nil }
+        let status: String
+        switch progress.stage {
+        case .completed: status = "Completed"
+        case .cancelled: status = "Cancelled"
+        default: status = "Failed"
+        }
+        let probe = progress.writingProbe
+        var format = probe?.detectedDiscFormat
+        var details = progress.compatibilityReport(version: version, speed: speed)
+        if probe == nil { details += "\nSelected writer: \(drive.displayName) · Firmware: \(drive.revision)" }
+        switch source {
+        case .writer(let writer):
+            let project = writer.project
+            format = format ?? project.discFormat
+            details += "\nStock: \(project.mediaPreset.rawValue) · Trim: \(project.spiralShearTrimDeg)°"
+            details += "\nDesign: \(project.renderStyle.rawValue) · \(writer.field.views) views"
+            details += String(format: " · %.2f mm coverage", writer.plan.radialMap.coveredWidthMm)
+            details += "\nLight: \(project.lightAzimuthDeg)° azimuth, \(project.lightElevationDeg)° elevation"
+        case .driveTest(let image):
+            format = format ?? .bdr25
+            details += "\nTest: \(image.kind.rawValue) · Stock: \(image.stock.rawValue)"
+        case .isoFile: details += "\nSource: ISO"
+        }
+        details += String(format: "\nElapsed: %.0f s · Average: %.2f MB/s", progress.elapsedSeconds, progress.throughputMBs)
+        if progress.stage == .cancelled { details += "\nCancelled" }
+        let entry = Entry(id: UUID(), date: Date(), format: format,
+                          summary: "\(status) · \(probe?.profileName ?? format?.shortLabel ?? drive.kind.rawValue) · \(speed.label)",
+                          details: details)
+        entries.insert(entry, at: 0)
+        if entries.count > Self.limit { entries.removeLast() }
+        return entry.id
+    }
+
+    public mutating func rate(_ id: UUID, _ feedback: Feedback?) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].feedback = feedback
+    }
 }
 
 /// Live time-remaining estimate for a stream of 64 KiB clusters (a burn or
@@ -781,6 +911,15 @@ public enum BurnSource: Sendable {
         return clusters
     }
 
+    /// A preview can be stale. Use the actual composed master, including
+    /// media masks and animated cells, before opening a physical writer.
+    func checkPhysicalArtwork() throws {
+        if case .writer(let writer) = self,
+           writer.plan.radialMap.hologramClusters == 0 || writer.field.activeOuterRadiusMm() == nil {
+            throw BurnError.notReady("No visible artwork fits the burn. Check the layers, coverage and attached files.")
+        }
+    }
+
     /// Cluster count for display; 0 when the source cannot be measured.
     var totalClusters: Int { (try? clusterCount()) ?? 0 }
 }
@@ -937,6 +1076,7 @@ public actor OpticalBurner {
             do {
                 if isCancelled() { throw BurnError.cancelled }
                 try source.validatedClusterCount()
+                if !drive.isVirtual { try source.checkPhysicalArtwork() }
                 if case .driveTest(let image) = source, drive.isVirtual || image.driveID != drive.id {
                     throw BurnError.notReady("Drive or media changed. Check the calibration before burning.")
                 }
@@ -1258,12 +1398,12 @@ struct BurnSession {
             length: 8 + 16 * 16, minimumLength: 8, cancellable: cancellable
         ) ?? []
         // Optional BD-R Media ID query (MMC READ DISC STRUCTURE 0xAD, Media Type 01h, Format 00h).
-        let mediaID: String? = (profile == 0x0041 || profile == 0x0042 || profile == 0x0043)
+        let discStructure: [UInt8]? = (profile == 0x0041 || profile == 0x0042 || profile == 0x0043)
             ? try readOptional(
                 "READ DISC STRUCTURE",
                 MMCCDB.readBDDiscInformation(),
                 length: 256, minimumLength: 116, cancellable: cancellable
-            ).flatMap(MMCCDB.parseBDDiscMediaID)
+            )
             : nil
         var result = DiscProbe(
             vendor: inquiry.vendor, product: inquiry.product, profile: profile, profileName: MMCCDB.profileName(profile),
@@ -1271,7 +1411,8 @@ struct BurnSession {
             trackStartLBA: track.trackStartLBA, nwaValid: track.nwaValid, nextWritableAddress: track.nextWritableAddress,
             freeBlocks: track.freeBlocks > 0 ? track.freeBlocks : (atip?.sectors ?? 0),
             supportsStreamingWrite: !MMCCDB.isCDProfile(profile) && streaming, maxWriteSpeedKBs: MMCCDB.maxWriteSpeedKBs(speedResponse),
-            mediaID: mediaID)
+            mediaID: discStructure.flatMap(MMCCDB.parseBDDiscMediaID),
+            bdPolarity: discStructure.flatMap(MMCCDB.parseBDPolarity))
         result.revision = inquiry.revision
         result.writeSpeedsKBs = MMCCDB.parseWriteSpeedDescriptors(speedResponse)
             .map(\.writeSpeedKBs).filter { $0 > 0 && $0 != .max }
@@ -1337,6 +1478,10 @@ struct BurnSession {
         do {
             try burn(source: source, speed: speed, progress: &progress, emit: emit)
         } catch {
+            progress.failedDuring = progress.stage
+            if let burnError = error as? BurnError, case .command = burnError {
+                progress.driveError = burnError.errorDescription
+            }
             progress.stage = (error as? BurnError) == .cancelled ? .cancelled : .failed(error.localizedDescription)
             progress.estimatedRemainingSeconds = nil
             emit(progress)
@@ -1353,6 +1498,8 @@ struct BurnSession {
         emit(progress)
 
         let probe = try probe(cancellable: true)
+        progress.writingProbe = probe
+        if let reason = probe.polarityBlock { throw BurnError.notReady(reason) }
         func radius(_ count: Int) -> Double {
             switch probe.detectedDiscFormat {
             case .cdr700: CD.radius(afterClusters: count)

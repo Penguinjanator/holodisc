@@ -1,3 +1,5 @@
+import { BurnHistory } from "./BurnHistory";
+import { compatibilityUrl, discAdvice } from "../lib/burnReport";
 import { useEffect, useState } from "react";
 import { UpdateSettings, type UpdateState } from "./AppUpdates";
 import type { DiscFormat } from "@holodisc/optical/dvd";
@@ -754,7 +756,7 @@ export function SettingsModal({
                         checked={ejectAfter}
                         onChange={(e) => handleEjectToggle(e.target.checked)}
                       />
-                      <span>Auto-eject disc when burn completes</span>
+                      <span>Eject after burn</span>
                     </label>
 
                     <label className="checkbox-row boxed-list-row">
@@ -763,13 +765,14 @@ export function SettingsModal({
                         checked={smartTrimOuterRing}
                         onChange={(e) => handleSmartTrimToggle(e.target.checked)}
                       />
-                      <span>Smart trim unused outer blank ring on full discs</span>
+                      <span>Trim blank edge on full discs</span>
                     </label>
                   </div>
                 </div>
 
                 <div className="settings-group">
-                  <h3>Transport &amp; Hardware</h3>
+                  <details>
+                  <summary style={{ cursor: "pointer" }}>Drive details</summary>
                   <div
                     style={{
                       display: "grid",
@@ -790,20 +793,20 @@ export function SettingsModal({
                       </span>
                     </div>
                   </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                      Verified drives, HTL/LTH BD-R media stock, and burn calibration notes.
-                    </span>
+                  <div className="burn-caption">{discAdvice.bdr}</div>
+                  </details>
+                  <div>
                     <button
                       type="button"
                       className="btn btn-compact"
-                      onClick={() => void openExternalUrl("https://www.holodisc.app/#hardware")}
+                      onClick={() => void openExternalUrl(compatibilityUrl)}
                     >
-                      <span>Hardware Guide</span>
+                      <span>Drive compatibility</span>
                       <IconArrowUpRight size={11} />
                     </button>
                   </div>
                 </div>
+                <BurnHistory />
               </>
             )}
 
@@ -1361,7 +1364,7 @@ export function SettingsModal({
                     <div className="brand-mark-hole" />
                   </div>
                   <div className="about-meta">
-                    <strong>HoloDisc v{updates.controller.installation?.version ?? "2.2.3"}</strong>
+                    <strong>HoloDisc v{updates.controller.installation?.version ?? "2.2.4"}</strong>
                     <span>Made by Cosmo Scharf · Apache-2.0 Open Source · Local-First</span>
                     {hostPlatform && (
                       <span>

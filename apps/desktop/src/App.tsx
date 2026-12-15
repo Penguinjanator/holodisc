@@ -1,3 +1,7 @@
+import { FirstDiscSetup, needsFirstDiscSetup } from "./components/FirstDiscSetup";
+import { recordBurn } from "./lib/burnHistory";
+import { blankArtwork, imageSpace, sameDisc, storageIssue } from "./lib/burnPreflight";
+import { MediaStock } from "./components/MediaStock";
 import { restoreDocument, serializeDocument } from "./lib/projectDocument";
 import { attachFrames, defaultMotion } from "./lib/projectArtwork";
 import { canGroup, duplicateMembers, groupEligible, groupFields, normalizeGroups, setGroup, withoutGroup } from "./lib/layerGroups";
@@ -6,7 +10,9 @@ import { isTextEntry } from "./lib/textEntry";
 import { SidebarTools, type FooterMenu } from "./components/SidebarTools";
 import { NightlyBadge } from "./components/NightlyBadge";
 import { fitParallax, focusFrontFace } from "./lib/parallax";
-import { queuedImage, type PrintJob } from "./lib/printQueue";
+import { guidedTestPlan } from "./lib/guidedTest";
+import { prepareTestImage, discardTestImage } from "./lib/testImage";
+import { blankForJob, queuedImage, type PrintJob } from "./lib/printQueue";
 import { usePrintQueue } from "./lib/printQueueController";
 import { UpdateButton, useAppUpdates } from "./components/AppUpdates";
 import { fullCoverageLabel } from "./lib/burnCoverage";
@@ -200,6 +206,7 @@ import {
   closeIsoStream,
   confirmDiscardProject,
   createIsoStream,
+  stagingFreeBytes,
   deleteSavedProject,
   detectInitialPlatform,
   duplicateSavedProject,
@@ -523,10 +530,11 @@ export function App() {
   });
 
   // Modals, Projects Library, MCP & Saved 3D Assets
+  const [firstDisc, setFirstDisc] = useState(() => isTauriRuntime() && needsFirstDiscSetup());
   const [showHome, setShowHome] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("opticalDrive");
-  const [sheetMode, setSheetMode] = useState<"burn" | "drive" | "fromBurn" | "reviewTrial" | null>(null);
+  const [sheetMode, setSheetMode] = useState<"setup" | "burn" | "drive" | "fromBurn" | "reviewTrial" | null>(null);
   const showBurnSheet = sheetMode !== null && sheetMode !== "reviewTrial";
   const setShowBurnSheet = useCallback((visible: boolean) => setSheetMode(visible ? "burn" : null), []);
   const [showZoetropeModal, setShowZoetropeModal] = useState(false);
@@ -603,7 +611,10 @@ export function App() {
     speed: BurnSpeed; eject: boolean; writer?: OpticalDrive; disc: DiscProbe | null;
   }) | null>(null);
   const [completedPhotoTrial, setCompletedPhotoTrial] = useState<DriveProfile | null>(null);
-  const [driveTest, setDriveTest] = useState<DriveTestResult | null>(null);
+  const [driveTest, setDriveTest] = useState<(DriveTestResult & {
+    writer: OpticalDrive; disc: DiscProbe; speed: BurnSpeed;
+  }) | null>(null);
+  const burnSource = submittedImage ?? driveTest;
   const [completedTile, setCompletedTile] = useState<StudioDocument | null>(null);
   const clearBurnSession = useCallback(() => {
     setSubmittedImage(null);
@@ -629,6 +640,7 @@ export function App() {
     return () => { active = false; };
   }, [showHome, showTemplatesPopover, templates.length]);
   const [burnProjectTitle, setBurnProjectTitle] = useState<string>("");
+  const [testPreparation, setTestPreparation] = useState<number | null>(null);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [queueJobs, setQueueJobs] = useState<StudioQueueJob[]>([]);
   const [statusNotice, setStatusNotice] = useState<{
@@ -1746,7 +1758,7 @@ export function App() {
   const streamIsoToPath = useCallback(
     async (targetPath: string, image: StudioImage): Promise<string> => {
       const { doc, field, clusters, mediaFiles, mediaPosition } = image;
-      const openedPath = await createIsoStream(targetPath);
+      const openedPath = await createIsoStream(targetPath, targetPath ? undefined : image.plan.totalBytes);
       try {
         let written = 0;
         const batch: Uint8Array[] = [];
@@ -1911,43 +1923,67 @@ export function App() {
     if (!controller || controller.signal.aborted) return;
     printQueue.setAuto(false);
     controller.abort();
+    if (testPreparation !== null) return;
     void cancelBurn().catch((err) => setStatusNotice({ kind: "error", text: String(err) }));
   }
 
-  async function handleDriveTest(burnSpeed: BurnSpeed, key: string | null) {
+  async function handleDriveTest(burnSpeed: BurnSpeed, key: string | null, guided: boolean) {
     const drive = selectedDrive;
     if (activeBurn.current || !readiness.canStart || doc.format !== "bdr" || !drive || drive.isVirtual ||
         !probe?.ready || !probe.isBlank || probe.profile !== 0x41 || burnSpeed === "max" || busyMessage || burnProgress) return;
     const controller = new AbortController();
     activeBurn.current = controller;
     let clusters = 0;
+    let testSettings: Pick<StudioDocument, "format" | "mediaPreset" | "spiralShearTrimDeg"> | undefined;
+    let last: BurnProgress | undefined;
+    let temporaryPath: string | undefined;
     try {
-      const chosen = await chooseDriveTest(drive.displayName, burnSpeed, key);
+      const plan = guided ? guidedTestPlan(drive, probe, burnSpeed) : null;
+      if (guided) {
+        if (!plan || plan.key !== key) throw new Error("Refresh the drive and check the blank BD-R.");
+        setTestPreparation(0);
+        setBusyMessage("Preparing five-ring test…");
+        temporaryPath = await prepareTestImage(plan.stock, controller.signal, setTestPreparation);
+        controller.signal.throwIfAborted();
+      }
+      const chosen = await chooseDriveTest(drive.displayName, burnSpeed, key, temporaryPath);
+      controller.signal.throwIfAborted();
       if (!chosen) return;
+      if (plan && (chosen.path !== temporaryPath || chosen.tag !== plan.stock || chosen.clusters !== plan.clusters))
+        throw new Error("The test image does not match the detected disc.");
+      setTestPreparation(null);
       setProbeResult({ drive, probe: null });
       clusters = chosen.clusters;
-      setDriveTest({ key: chosen.parallax ? null : key, mediaPreset: chosen.mediaPreset, tag: chosen.tag });
+      setDriveTest({ writer: drive, disc: probe, speed: burnSpeed, key: chosen.parallax ? null : key, mediaPreset: chosen.mediaPreset, tag: chosen.tag });
       setBurnProjectTitle(chosen.label);
       setBusyMessage("Checking the drive and disc…");
       const current = (await listDrives()).find((item) => item.id === selectedDriveId);
       const fresh = current ? await probeDrive(selectedDriveId) : null;
       if (!current || current.isVirtual || !fresh?.ready || !fresh.isBlank || fresh.profile !== 0x41 ||
-          fresh.detectedFormat !== "bdr" || fresh.mediaId !== probe.mediaId ||
+          !sameDisc(probe, fresh) || !blankForJob({ drive, format: "bdr", blocks: clusters * 32, speed: burnSpeed }, fresh) ||
           current.vendor !== drive.vendor || current.product !== drive.product || current.revision !== drive.revision ||
           profileKey(current, fresh, burnSpeed) !== key) {
         throw new Error("The drive or disc changed. Refresh the drive before burning.");
       }
+      testSettings = { format: "bdr", mediaPreset: chosen.mediaPreset, spiralShearTrimDeg: chosen.verificationTrim ?? 0 };
       const result = await burnIsoFile(selectedDriveId, chosen.path, burnSpeed, ejectAfter,
-        (progress) => { setBusyMessage(null); setBurnProgress(progress); }, false, "bdr", chosen.tag, key, controller.signal, probe);
-      setBurnProgress(result);
+        (progress) => { last = progress; setBusyMessage(null); setBurnProgress(progress); }, false, "bdr", chosen.tag, key, controller.signal, probe);
+      setBurnProgress(recordBurn(result, drive, probe, hostPlatform?.os, burnSpeed, testSettings, true));
     } catch (error) {
-      const cancelled = controller.signal.aborted && error === controller.signal.reason;
-      setBurnProgress({
-        stage: cancelled ? "cancelled" : "failed", clustersWritten: 0, totalClusters: clusters, bytesWritten: 0,
-        totalBytes: clusters * 65536, radiusMm: 24, speedMbS: 0, elapsedSecs: 0,
-        usedWrite10Fallback: false, message: cancelled ? "Cancelled before writing. The disc is unchanged." : String(error),
-      });
+      const cancelled = controller.signal.aborted && (!testSettings || error === controller.signal.reason);
+      const failed: BurnProgress = {
+        clustersWritten: 0, totalClusters: clusters, bytesWritten: 0, totalBytes: clusters * 65536,
+        radiusMm: 24, speedMbS: 0, elapsedSecs: 0, usedWrite10Fallback: false,
+        ...last, failedAt: last?.stage, stage: cancelled ? "cancelled" : "failed",
+        message: cancelled ? "Cancelled before writing. The disc is unchanged." : String(error),
+      };
+      setBurnProgress(testSettings ? recordBurn(failed, drive, probe, hostPlatform?.os, burnSpeed, testSettings, true) : failed);
     } finally {
+      if (temporaryPath) {
+        try { await discardTestImage(temporaryPath); }
+        catch (error) { setStatusNotice({ kind: "error", text: String(error) }); }
+      }
+      setTestPreparation(null);
       activeBurn.current = null;
       setBusyMessage(null);
     }
@@ -1992,19 +2028,33 @@ export function App() {
       // partial burn. Keep the captured probe for the final native comparison.
       driveScan.current++;
       if (selectedDrive && !selectedDrive.isVirtual) setProbeResult({ drive: selectedDrive, probe: null });
+      let last: BurnProgress | undefined;
+      let submitted = false;
       const onProgress = (progress: BurnProgress) => {
+        last = progress;
         setBusyMessage(null);
         setBurnProgress(progress);
       };
       try {
         setSubmittedImage({ ...image, speed: burnSpeed, eject, writer, disc });
         setBurnProjectTitle(image.doc.title || "HOLODISC");
-        if (profile && !queued) {
+        if (!writer) throw new Error("Select a drive.");
+        if (!writer.isVirtual && image.emptyArtwork) throw new Error(blankArtwork);
+        // The queue already checked free space and the writer during its final probe.
+        if (!queued) {
           setBusyMessage("Checking the drive and disc…");
-          const current = (await listDrives()).find((drive) => drive.id === selectedDriveId);
-          const fresh = current ? await probeDrive(selectedDriveId) : null;
-          if (doc.format !== "bdr" || profileKey(current, fresh, burnSpeed) !== profile.key) {
-            throw new Error("The drive or disc changed. Refresh the drive before burning.");
+          const required = imageSpace(image, writer);
+          const issue = required && storageIssue(required, await stagingFreeBytes().catch(() => null));
+          if (issue) throw new Error(issue);
+          if (!writer.isVirtual) {
+            const current = (await listDrives()).find(drive => drive.id === driveId);
+            const fresh = current && !current.isVirtual ? await probeDrive(driveId) : null;
+            if (!current || !disc || !fresh || !sameDisc(disc, fresh) ||
+                current.vendor !== writer.vendor || current.product !== writer.product || current.revision !== writer.revision ||
+                !blankForJob({ drive: writer, format: image.doc.format, blocks: Math.ceil(image.plan.totalBytes / 2048),
+                  speed: burnSpeed, profile }, fresh)) {
+              throw new Error(fresh?.warning || "The drive or disc changed. Refresh the drive before burning.");
+            }
           }
         }
         controller.signal.throwIfAborted();
@@ -2013,6 +2063,7 @@ export function App() {
           // Direct native Rust CHoloDiscFast + disk-streaming Mixtape into Win32 SPTI / Linux SG_IO.
           setBusyMessage("Starting optical stream...");
           const spec = await buildNativeStreamSpec(image);
+          submitted = true;
           result = await burnHologramStream(
             driveId,
             spec,
@@ -2026,6 +2077,7 @@ export function App() {
         } else {
           setBusyMessage("Packing Hybrid Mixtape ISO stream...");
           const tempIso = await streamIsoToPath("", image);
+          submitted = true;
           result = await burnIsoFile(
             driveId,
             tempIso,
@@ -2040,7 +2092,7 @@ export function App() {
             disc,
           );
         }
-        setBurnProgress(result);
+        setBurnProgress(recordBurn(result, writer, disc, hostPlatform?.os, burnSpeed, image.doc, spokes));
         if (!queued && profile?.photoTrial && result.stage === "completed" && !result.isVirtual)
           setCompletedPhotoTrial(profile);
         const tile = spokes ? null : completedTileUpdate(source, writer, result.stage);
@@ -2063,19 +2115,13 @@ export function App() {
         const msg = !cancelled ? String(err) : isVirtual
           ? "Dry run cancelled. No disc was written."
           : "Cancelled before writing. The disc is unchanged.";
-        setBurnProgress((prev) => ({
-          isVirtual,
-          stage: cancelled ? "cancelled" : "failed",
-          clustersWritten: prev?.clustersWritten ?? 0,
-          totalClusters: prev?.totalClusters ?? image.plan.clusters,
-          bytesWritten: prev?.bytesWritten ?? 0,
-          totalBytes: prev?.totalBytes ?? image.plan.totalBytes,
-          radiusMm: prev?.radiusMm ?? image.plan.coveredRadiusMm[0],
-          speedMbS: 0,
-          elapsedSecs: prev?.elapsedSecs ?? 0,
-          usedWrite10Fallback: prev?.usedWrite10Fallback ?? false,
-          message: msg,
-        }));
+        const failed: BurnProgress = {
+          isVirtual, clustersWritten: 0, totalClusters: image.plan.clusters,
+          bytesWritten: 0, totalBytes: image.plan.totalBytes, radiusMm: image.plan.coveredRadiusMm[0],
+          speedMbS: 0, elapsedSecs: 0, usedWrite10Fallback: false, ...last, failedAt: last?.stage,
+          stage: cancelled ? "cancelled" : "failed", message: msg,
+        };
+        setBurnProgress(submitted ? recordBurn(failed, writer, disc, hostPlatform?.os, burnSpeed, image.doc, spokes) : failed);
         setStatusNotice({ kind: cancelled ? "info" : "error", text: msg });
         if (queued) throw new Error(msg);
       } finally {
@@ -2089,6 +2135,7 @@ export function App() {
       busyMessage,
       burnProgress,
       readiness.canStart,
+      hostPlatform?.os,
       selectedDrive,
       probe,
       doc,
@@ -2251,6 +2298,7 @@ export function App() {
   // Global keyboard shortcuts matching full macOS Studio ergonomics (⌘ → Ctrl on Windows / Linux)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (firstDisc) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const editing =
@@ -2293,7 +2341,7 @@ export function App() {
           // The Review modal never shares the screen with the Burn sheet; a review that gated a
           // burn attempt continues to the Burn sheet once (the modal's own Escape does the same).
           closeReviewModal();
-        } else if (!isBurning) {
+        } else if (!isBurning && !activeBurn.current) {
           setShowBurnSheet(sheetMode === "fromBurn" && !burnProgress);
         }
         // Nothing left to dismiss: clear the layer selection (macOS Design-mode Escape parity).
@@ -2503,6 +2551,7 @@ export function App() {
     doc.layers,
     isBurning,
     isoPlan,
+    firstDisc,
     showBurnSheet,
     sheetMode,
     burnProgress,
@@ -6139,31 +6188,13 @@ export function App() {
 
                 </section>}
                 <section className="insp-section">
-                  <div className="inline-control-row">
-                    <span className="inline-label">Media Stock</span>
-                    <select
-                      className="inline-select"
-                      aria-label="Media Stock Preset"
-                      value={doc.format === "dvdr" ? "dvdR47" : doc.mediaPreset}
-                      onChange={(e) => {
-                        const val = e.target.value as MediaPreset;
-                        commitDoc((prev) =>
-                          withStockShearTrim(prev, {
-                            ...prev,
-                            mediaPreset: val,
-                            format: val === "cdR700" ? "cdr700" : val === "dvdR47" ? "dvdr" : "bdr",
-                          }),
-                        );
-                      }}
-                    >
-                      <option value="cmcmagBA5">Standard BD-R (CMCMAG BA5)</option>
-                      <option value="verbatimMKM">Verbatim MKM</option>
-                      <option value="verbatimHTL">Verbatim HTL</option>
-                      <option value="ritekHTL">Ritek BD-R HTL</option>
-                      <option value="dvdR47">DVD-R 4.7 GB</option>
-                      <option value="cdR700">CD-R / CD-RW</option>
-                    </select>
-                  </div>
+                  <MediaStock inspector key={doc.mediaPreset}
+                    value={doc.format === "dvdr" ? "dvdR47" : doc.mediaPreset}
+                    onChange={val => commitDoc(prev => withStockShearTrim(prev, {
+                      ...prev, mediaPreset: val,
+                      format: val === "cdR700" ? "cdr700" : val === "dvdR47" ? "dvdr" : "bdr",
+                    }))}
+                  />
 
                   <label className="checkbox-row">
                     <input
@@ -6786,11 +6817,16 @@ export function App() {
         );
       })()}
 
+      {firstDisc && !showBurnSheet && !burnProgress && <FirstDiscSetup finish={check => {
+        setFirstDisc(false);
+        if (check && doc.format === "bdr") setSheetMode("setup");
+      }} />}
+
       <BurnSheetModal
         printQueue={printQueue}
         parallax={submittedImage ? undefined : parallax}
         open={showBurnSheet}
-        calibrationOrigin={sheetMode === "drive" || sheetMode === "fromBurn" ? sheetMode : undefined}
+        calibrationOrigin={sheetMode === "setup" || sheetMode === "drive" || sheetMode === "fromBurn" ? sheetMode : undefined}
         reviewing={sheetMode === "reviewTrial"}
         onCalibrate={() => setSheetMode("fromBurn")}
         onReturnToBurn={() => sheetMode === "fromBurn" ? setShowBurnSheet(true) : openBurnSheet({ fromCalibration: true })}
@@ -6798,6 +6834,9 @@ export function App() {
         field={sheetImage?.preview.field ?? field}
         dvdFrame={sheetImage?.dvdFrame}
         emptyDvd={sheetImage?.emptyDvd}
+        emptyArtwork={sheetImage?.emptyArtwork}
+        filesOnly={!!sheetImage && !sheetImage.hasArtwork && !sheetImage.emptyArtwork}
+        packsFiles={!!sheetImage?.mediaFiles.length}
         format={sheetDoc.format}
         mediaPreset={sheetDoc.mediaPreset}
         spiralShearTrimDeg={sheetDoc.spiralShearTrimDeg}
@@ -6821,13 +6860,14 @@ export function App() {
         mediaBytes={submittedImage ? [...submittedImage.mediaFiles, ...submittedImage.diskMixtapeFiles]
           .reduce((bytes, file) => bytes + file.sizeBytes, 0) : mediaBytes}
         mediaPosition={sheetImage?.mediaPosition ?? mediaPosition}
-        drives={drives}
-        selectedDriveId={submittedImage?.writer?.id ?? selectedDriveId}
-        probe={submittedImage ? submittedImage.disc : probe}
-        probeError={submittedImage ? null : probeError}
-        speed={submittedImage ? submittedImage.speed : speed}
+        drives={burnSource?.writer ? [burnSource.writer] : drives}
+        selectedDriveId={burnSource?.writer?.id ?? selectedDriveId}
+        probe={burnSource ? burnSource.disc : probe}
+        probeError={burnSource ? null : probeError}
+        speed={burnSource?.speed ?? speed}
         ejectAfter={submittedImage ? submittedImage.eject : ejectAfter}
         busyMessage={busyMessage}
+        testPreparation={testPreparation}
         burnProgress={burnProgress}
         viewingInstruction={viewingInstructionFor(sheetDoc, (sheetDoc.animation ?? defaultMotion).mode)}
         isTauri={isTauriRuntime()}
@@ -6871,9 +6911,9 @@ export function App() {
         }}
         completedPhotoTrial={completedPhotoTrial}
         driveTest={driveTest}
-        onDriveTest={(burnSpeed, key) => {
+        onDriveTest={(burnSpeed, key, guided) => {
           printQueue.setAuto(false);
-          void handleDriveTest(burnSpeed, key);
+          void handleDriveTest(burnSpeed, key, guided);
         }}
         onBurnCalibrationRing={doc.format === "cdr700" ? undefined :
           (burnSpeed, profile) => {

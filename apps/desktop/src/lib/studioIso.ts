@@ -1,3 +1,4 @@
+import { parseStock } from "@holodisc/optical/bdStock";
 import { CD_CALIBRATION_SPOKE, CD_CLUSTERS, cdClustersToRadius } from "@holodisc/optical/cd";
 import {
   FULL_DISC_CLUSTERS,
@@ -59,8 +60,7 @@ export function studioTargetClusters({ span, format }: Pick<StudioDocument, "spa
 export function studioStock(doc: Pick<StudioDocument, "format" | "mediaPreset" | "spiralShearTrimDeg">) {
   const stock = doc.mediaPreset;
   return {
-    bdStock: doc.format === "bdr" && (stock === "cmcmagBA5" || stock === "verbatimHTL" ||
-      stock === "verbatimMKM" || stock === "ritekHTL") ? stock : "standard" as const,
+    bdStock: doc.format === "bdr" && stock !== "sonyBD" ? parseStock(stock) : "standard" as const,
     spiralShearTrimDeg: doc.spiralShearTrimDeg,
   };
 }

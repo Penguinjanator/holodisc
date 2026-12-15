@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { BurnProgress, DiscProbe, OpticalDrive } from "../tauriBridge";
 import { createDocumentFromTemplate } from "./studioEngine";
 import { composeBurnField, planStudioImage } from "./studioBurn";
+import { guidedTestPlan } from "./guidedTest";
 import { profileKey } from "./driveProfiles";
 import { blankForJob, printJob, PrintQueue, queueLimit, queuedImage, type PrintJob } from "./printQueue";
 
@@ -10,7 +11,7 @@ const drive: OpticalDrive = {
   isVirtual: false, virtualProfile: null,
 };
 const blank: DiscProbe = {
-  ...drive, ready: true, profile: 0x41, profileName: "BD-R SRM", detectedFormat: "bdr", discStatus: 0,
+  ...drive, bdPolarity: "htl", ready: true, profile: 0x41, profileName: "BD-R SRM", detectedFormat: "bdr", discStatus: 0,
   isBlank: true, zeroSpareAreas: true, supportsStreamingWrite12: true, maxWriteSpeedKbs: null, maxWriteSpeedX: 6,
   advertisedBdSpeeds: ["x2", "x6"], capacityBlocks: 12219392, mediaId: "CMCMAG BA5", trackStartLba: 0,
   nwaValid: true, nextWritableAddress: 0, freeBlocks: 12219392, warning: null,
@@ -20,12 +21,13 @@ const image = planStudioImage({ doc, field: composeBurnField(doc), clusters: 560
   diskMixtapeFiles: [], mediaPosition: "outer" });
 const makeJob = (id: string) => printJob(id, image, drive, blank, "x4", true);
 const completed = { stage: "completed", isVirtual: false } as BurnProgress;
-beforeEach(() => { vi.useFakeTimers(); });
-afterEach(() => { vi.useRealTimers(); });
+beforeEach(() => { vi.useFakeTimers(); vi.stubGlobal("localStorage", { getItem: () => null }); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function fixture() {
   const io = {
     selected: vi.fn(() => drive),
+    freeBytes: vi.fn(async () => 50 * 1024 ** 3),
     available: vi.fn(() => true),
     inspect: vi.fn(async () => ({ drive, probe: blank })),
     submit: vi.fn(async (_job: PrintJob, _probe: DiscProbe | null) => completed),
@@ -176,7 +178,7 @@ test("freshness and capacity fail closed for inconsistent or unverified physical
   const job = makeJob("first");
   expect(blankForJob(job, blank)).toBe(true);
   const errors: Partial<DiscProbe>[] = [
-    { ready: false }, { isBlank: false }, { discStatus: 1 }, { profile: 0x43 }, { revision: "1.04" },
+    { bdPolarity: "lth" }, { ready: false }, { isBlank: false }, { discStatus: 1 }, { profile: 0x43 }, { revision: "1.04" },
     { detectedFormat: "dvdr" }, { zeroSpareAreas: false }, { trackStartLba: 1 }, { nwaValid: false },
     { nextWritableAddress: null }, { nextWritableAddress: 1 }, { freeBlocks: null }, { freeBlocks: job.blocks - 1 },
     { capacityBlocks: 0 }, { freeBlocks: 13000001 }, { advertisedBdSpeeds: ["x6"] },
@@ -219,7 +221,7 @@ test("a manual eject or a different blank releases the consumed disc, but probe 
   await ticks(11);
   expect(io.submit).toHaveBeenCalledTimes(2);
   queue.add({ ...makeJob("third"), profile: undefined });
-  io.inspect.mockResolvedValue({ drive, probe: { ...blank, mediaId: "another" } });
+  io.inspect.mockResolvedValue({ drive, probe: { ...blank, mediaId: "CMCMAG/BA5/0" } });
   queue.arm(true);
   await ticks(11);
   expect(io.submit).toHaveBeenCalledTimes(3);
@@ -272,6 +274,9 @@ test("losing optional metadata cannot turn a used disc into a new blank", async 
   expect(io.submit).toHaveBeenCalledOnce();
   queue.ejected(drive.id);
   await ticks(11);
+  expect(io.submit).toHaveBeenCalledOnce();
+  expect(queue.auto).toBe(false);
+  await queue.check(true);
   expect(io.submit).toHaveBeenCalledTimes(2);
 });
 
@@ -371,4 +376,92 @@ test("a system sleep during the final probe invalidates Auto before the next tim
   expect(queue.countdown).toBeNull();
   await ticks(1);
   expect(queue.countdown).toBe(10);
+});
+
+test.each([
+  { bdPolarity: null }, { bdPolarity: undefined }, { mediaId: null }, { mediaId: "VERBAT IMe" },
+  { mediaId: "VERBAT IMf" }, { mediaId: "CMCMAG/BA5/unrecognized" },
+] as const)("Auto pauses for uncertain BD-R media %o but supports deliberate manual printing", async patch => {
+  const { queue, io, ticks } = fixture();
+  queue.jobs[0] = printJob("a", image, drive, blank, "x2", true, "x2");
+  io.inspect.mockResolvedValue({ drive, probe: { ...blank, ...patch } });
+  queue.arm(true);
+  await ticks(12);
+  expect(queue.auto).toBe(false);
+  expect(queue.countdown).toBeNull();
+  expect(queue.status).toContain("Print Next");
+  expect(io.submit).not.toHaveBeenCalled();
+  await queue.check(true);
+  expect(io.submit).toHaveBeenCalledOnce();
+});
+
+test("Auto pauses if calibration changes on the final probe", async () => {
+  const key = profileKey(drive, blank, "x2")!;
+  let trim = -5;
+  vi.stubGlobal("localStorage", { getItem: () =>
+    JSON.stringify({ key, visible: true, mediaPreset: "cmcmagBA5", spiralShearTrimDeg: trim }) });
+  const { queue, io, ticks } = fixture();
+  queue.arm(true);
+  await ticks(10);
+  expect(queue.countdown).toBe(1);
+  trim = -9;
+  await ticks(1);
+  expect(queue.auto).toBe(false);
+  expect(queue.status).toContain("calibration");
+  expect(io.submit).not.toHaveBeenCalled();
+});
+
+test("a stale profile, empty design, or LTH disc stops Auto before the countdown", async () => {
+  for (const reason of ["profile", "art", "lth"]) {
+    const { queue, io, ticks } = fixture();
+    if (reason === "profile") queue.jobs[0].profile = { key: "stale", mediaPreset: "cmcmagBA5", spiralShearTrimDeg: 8 };
+    if (reason === "art") queue.jobs[0].hasArtwork = false;
+    if (reason === "lth") io.inspect.mockResolvedValue({ drive, probe: { ...blank, ready: false, bdPolarity: "lth" } });
+    queue.arm(true);
+    await ticks(1);
+    expect(queue.auto).toBe(false);
+    expect(queue.countdown).toBeNull();
+    expect(io.submit).not.toHaveBeenCalled();
+  }
+});
+
+test("manual and Auto queue submissions recheck free space and keep the job on failure", async () => {
+  const { queue, io, ticks } = fixture();
+  queue.arm(true);
+  await ticks(10);
+  expect(queue.countdown).toBe(1);
+  io.freeBytes.mockResolvedValueOnce(image.plan.totalBytes);
+  await ticks(1);
+  expect(queue.status).toContain("GiB");
+  expect(queue.auto).toBe(false);
+  io.freeBytes.mockRejectedValueOnce(new Error("/home/username"));
+  await queue.check(true);
+  expect(io.submit).not.toHaveBeenCalled();
+  expect(queue.status).toContain("Could not check");
+  expect(queue.status).not.toContain("username");
+  expect(queue.jobs).toHaveLength(1);
+});
+
+test.each([["dvdr", 0x11], ["cdr700", 0x09]] as const)("matching %s does not require BD-R metadata", async (format, profile) => {
+  const { queue, io, ticks } = fixture();
+  queue.jobs[0] = { ...queue.jobs[0], format, blocks: 65536, profile: undefined };
+  io.inspect.mockResolvedValue({ drive, probe: { ...blank, detectedFormat: format, profile, mediaId: null,
+    bdPolarity: null, freeBlocks: 300000 } });
+  queue.arm(true);
+  await ticks(11);
+  expect(io.submit).toHaveBeenCalledOnce();
+  expect(io.freeBytes).not.toHaveBeenCalled();
+});
+
+test("guided tests require a matched blank and a supported fixed speed before preparing any image", () => {
+  expect(guidedTestPlan(drive, blank, "x2")).toEqual({
+    key: profileKey(drive, blank, "x2"), stock: "cmcmagBA5", clusters: 131072,
+  });
+  expect(guidedTestPlan(drive, { ...blank, mediaId: "VERBAT IMf" }, "x6")?.stock).toBe("verbatimHTL");
+  for (const change of [
+    { mediaId: "VERBAT IMe" }, { mediaId: "" }, { revision: "unexpected" }, { isBlank: false },
+    { freeBlocks: 131072 * 32 - 1 }, { bdPolarity: "lth" as const }, { warning: "Drive busy" },
+  ]) expect(guidedTestPlan(drive, { ...blank, ...change }, "x2")).toBeNull();
+  expect(guidedTestPlan(drive, blank, "max")).toBeNull();
+  expect(guidedTestPlan(drive, blank, "x4")).toBeNull();
 });

@@ -1,3 +1,4 @@
+import { parseStock } from "@holodisc/optical/bdStock";
 import type { BurnSpeed, DiscProbe, OpticalDrive } from "../tauriBridge";
 import type { MediaPreset } from "./studioTypes";
 
@@ -26,8 +27,18 @@ export function profileKey(drive: Hardware | undefined, probe: Medium | null, sp
   return prefix + JSON.stringify([...fields, speed]);
 }
 
+export function isBdPreset(value: unknown): value is Exclude<MediaPreset, "cdR700" | "dvdR47"> {
+  if (typeof value !== "string" || value === "standard") return false;
+  if (value === "sonyBD") return true;
+  try { return parseStock(value) === value; } catch { return false; }
+}
+
+export function manualStock(value?: MediaPreset) {
+  return value === "verbatIMeBX6A031" || !!value?.includes(",");
+}
+
 export function validSettings(settings: Settings, verificationTrim?: number): boolean {
-  return ["sonyBD", "cmcmagBA5", "verbatimHTL", "verbatimMKM", "ritekHTL"].includes(settings.mediaPreset)
+  return isBdPreset(settings.mediaPreset)
     && Number.isFinite(settings.spiralShearTrimDeg)
     && (verificationTrim === undefined
       ? Math.abs(settings.spiralShearTrimDeg) <= 45
@@ -35,10 +46,12 @@ export function validSettings(settings: Settings, verificationTrim?: number): bo
         verificationTrim === settings.spiralShearTrimDeg);
 }
 
-export function readProfile(store: Pick<Storage, "getItem">, key: string): DriveProfile | null {
+export function readProfile(store: Pick<Storage, "getItem">, key: string, stock?: MediaPreset): DriveProfile | null {
   try {
     const record = JSON.parse(store.getItem(key) ?? "null");
     if (record?.visible !== true || record.key !== key || !validSettings(record, record.verificationTrim)) return null;
+    // A media ID can span several manufacturing batches. Require an explicit project match.
+    if (stock !== record.mediaPreset && (manualStock(stock) || manualStock(record.mediaPreset))) return null;
     return { key, mediaPreset: record.mediaPreset, spiralShearTrimDeg: record.spiralShearTrimDeg };
   } catch {
     return null;
@@ -47,7 +60,7 @@ export function readProfile(store: Pick<Storage, "getItem">, key: string): Drive
 
 // A queued copy can precede disc insertion. Keep only the profiles for its
 // writer and speed. Submission still requires an exact profileKey match.
-export function snapshotDriveProfiles(drive: Hardware, speed: BurnSpeed) {
+export function snapshotDriveProfiles(drive: Hardware, speed: BurnSpeed, stock: MediaPreset) {
   const profiles = new Map<string, DriveProfile>();
   const writer = [drive.vendor, drive.product, drive.revision].map(normalize);
   try {
@@ -57,7 +70,7 @@ export function snapshotDriveProfiles(drive: Hardware, speed: BurnSpeed) {
       let fields;
       try { fields = expectedDrive(key); } catch { continue; }
       if (!Array.isArray(fields) || fields[4] !== speed || writer.some((part, j) => fields[j] !== part)) continue;
-      const profile = readProfile(localStorage, key);
+      const profile = readProfile(localStorage, key, stock);
       if (profile) profiles.set(key, profile);
     }
   } catch { /* Storage unavailable. Use project settings. */ }

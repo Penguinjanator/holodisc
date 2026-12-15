@@ -427,6 +427,7 @@ pub struct VirtualBurnerTransport {
     pub next_writable_address: u32,
     pub free_blocks_override: Option<u32>,
     pub media_id: Option<String>,
+    pub bd_mark_polarity: u8,
     pub reported_max_transfer_bytes: Option<usize>,
     pub reject_transfers_over_bytes: Option<usize>,
     pub busy_write_responses_remaining: usize,
@@ -462,6 +463,7 @@ impl VirtualBurnerTransport {
             nwa_valid: true,
             next_writable_address: 0,
             free_blocks_override: None,
+            bd_mark_polarity: 0,
             media_id: if is_dvd || is_cd {
                 None
             } else {
@@ -635,6 +637,8 @@ impl MmcTransport for VirtualBurnerTransport {
                         buf[12] = b'B';
                         buf[13] = b'D';
                         buf[14] = b'R';
+                        buf[16] = 0x12;
+                        buf[19] = self.bd_mark_polarity;
                         let mut parts = media_id.splitn(2, ' ');
                         let mfr = parts.next().unwrap_or("");
                         let typ = parts.next().unwrap_or("");

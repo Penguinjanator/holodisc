@@ -1819,6 +1819,8 @@ input[type="range"]::-webkit-slider-thumb {
 
 .burn-mac-header {
   display: flex;
+  justify-content: space-between;
+  gap: 12px;
   align-items: center;
   padding: 16px 20px 14px;
 }
@@ -1847,18 +1849,69 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .burn-mac-setup-body {
-  padding: 16px 18px;
+  --burn-label: 112px;
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
   overflow-y: auto;
 }
 
-.burn-mac-setup-body > .btn {
+.burn-mac-setup-body > * {
   flex-shrink: 0;
 }
 
+.burn-writer {
+  display: grid;
+  gap: 5px;
+}
+
+.burn-writer .inline-label {
+  width: calc(var(--burn-label) - 8px);
+}
+
+.burn-drive-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding-left: var(--burn-label);
+}
+
+.burn-ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: auto;
+}
+
+.burn-ready svg {
+  color: var(--success);
+}
+
+.burn-choice {
+  display: grid;
+  grid-template-columns: var(--burn-label) minmax(0, 1fr);
+  align-items: center;
+  row-gap: 6px;
+}
+
+.burn-choice .burn-caption {
+  grid-column: 2;
+}
+
+@media (max-width: 600px) {
+  .burn-mac-setup-body { --burn-label: 0px; }
+  .burn-writer .burn-drive-row { flex-wrap: wrap; }
+  .burn-writer .inline-label { width: 100%; }
+  .burn-choice { grid-template-columns: minmax(0, 1fr); }
+  .burn-choice .burn-caption { grid-column: 1; }
+  .modal-burn-mac .burn-mac-footer,
+  .modal-burn-mac .burn-mac-footer-right { flex-wrap: wrap; }
+}
+
 .burn-mac-active-body {
+  overflow-y: auto;
   padding: 14px 18px;
   display: flex;
   flex-direction: column;
@@ -1913,13 +1966,6 @@ input[type="range"]::-webkit-slider-thumb {
   margin: 6px 0;
 }
 
-.burn-map-card {
-  padding: 12px 13px;
-  border-radius: 10px;
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-}
-
 .burn-advanced-box {
   margin-top: 8px;
   padding: 12px;
@@ -1932,6 +1978,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .laser-chamber {
+  flex-shrink: 0;
   background: radial-gradient(circle at 50% 48%, #181a24 0%, #050507 76%);
   border: 1px solid var(--border-strong);
   border-radius: 13px;
@@ -2836,7 +2883,6 @@ input[type="range"]::-webkit-slider-thumb {
   border-top: 1px solid var(--border);
 }
 
-:root[data-platform="linux"] .burn-map-card,
 :root[data-platform="linux"] .burn-advanced-box,
 :root[data-platform="linux"] .about-card,
 :root[data-platform="linux"] .template-card,
@@ -3212,7 +3258,6 @@ input[type="range"]::-webkit-slider-thumb {
   box-shadow: 0 24px 56px rgba(0, 0, 0, 0.58);
 }
 
-:root[data-platform="windows"] .burn-map-card,
 :root[data-platform="windows"] .burn-advanced-box,
 :root[data-platform="windows"] .about-card,
 :root[data-platform="windows"] .template-card,
@@ -5293,6 +5338,7 @@ input[type="range"]::-webkit-slider-thumb {
 .burn-cal-card code { display: block; margin-top: 6px; overflow-wrap: anywhere; user-select: text; }
 .burn-cal-card .btn { min-height: 30px; }
 .burn-cal-card .field-header span { color: var(--accent); }
+.burn-cal-card:has(.burn-cal-assistant) :is(.field-header span, .burn-cal-profile) { display: none; }
 .burn-cal-block input[hidden] { display: none; }
 .burn-cal-guide, .burn-cal-result { display: grid; gap: 8px; justify-items: start; min-width: 0; }
 .burn-cal-result {
@@ -5301,3 +5347,21 @@ input[type="range"]::-webkit-slider-thumb {
   padding: 10px;
 }
 .burn-cal-result strong { color: var(--text); font-variant-numeric: tabular-nums; }
+
+.first-disc {
+  margin: auto;
+  width: min(440px, 94vw);
+  padding: 32px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  text-align: center;
+  box-shadow: 0 16px 70px #0005;
+}
+.first-disc::backdrop { background: #0007; }
+.first-disc > svg { color: var(--accent); }
+.first-disc h2 { margin: 14px 0 8px; font-size: 22px; }
+.first-disc p { margin: 0 auto 22px; max-width: 35ch; font-size: 14px; line-height: 1.5; text-wrap: balance; }
+.first-disc > div { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; }
+.first-disc button { min-height: 38px; }

@@ -68,6 +68,76 @@ private let clusterSectors = UInt32(BD.sectorsPerCluster)
 
 @Suite("Burn safety: source validation")
 struct BurnSourceValidationTests {
+    @Test func lthDiscSwapBlocksWritesEvenWhenTheMediaIDMatches() throws {
+        let transport = ScriptedTransport(VirtualBurnerTransport(mediaID: "CMCMAG BA5"))
+        let session = BurnSession(transport: transport)
+        let missing = try session.probe()
+        #expect(missing.bdPolarity == nil)
+        var flag: UInt8 = 0
+        transport.rewrite = { cdb, buffer, result in
+            if cdb[0] == 0xAD, let buffer {
+                buffer[16] = 0x12
+                buffer[19] = flag
+            }
+            return result
+        }
+        let approved = try session.probe()
+        #expect(approved.ready && approved.bdPolarity == .htl)
+        var writer = try labWriter()
+        writer.selectedDisc = approved.selection
+        flag = 1
+        let changed = try session.probe()
+        #expect(changed.bdPolarity == .lth && !changed.ready)
+        #expect(changed.notReadyReason?.contains("LTH") == true)
+        #expect(approved.selection != changed.selection)
+        let outcome = runBurn(transport, .writer(writer))
+        #expect(outcome.isFailure && outcome.last?.failedDuring == .probing)
+        #expect(transport.writes.isEmpty && transport.closes.isEmpty && transport.count(0xB6) == 0)
+    }
+
+    @Test func invalidOrConflictingDiscInformationCannotConfirmPolarity() {
+        var b = [UInt8](repeating: 0, count: 116)
+        b[1] = 114
+        b[4] = 68; b[5] = 73
+        b[12] = 66; b[13] = 68; b[14] = 82; b[16] = 0x12
+        b[18] = 1 // push-pull polarity is unrelated
+        #expect(MMCCDB.parseBDPolarity(b) == .htl)
+        #expect(MMCCDB.parseBDPolarity(Array(b.dropLast())) == nil)
+        var conflict = b + Array(b.dropFirst(4))
+        conflict[1] = 226
+        conflict[131] = 1
+        #expect(MMCCDB.parseBDPolarity(conflict) == nil)
+        b[19] = 2
+        #expect(MMCCDB.parseBDPolarity(b) == nil)
+        b[19] = 1
+        b[1] = 113
+        #expect(MMCCDB.parseBDPolarity(b) == nil)
+    }
+
+    @Test func dvdFailureReportsTheActualCommandAndOmitsPrivatePaths() throws {
+        let dir = try scratchDir("private-customer")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("private-name.iso")
+        try Data(repeating: 0, count: 4 * clusterBytes).write(to: url)
+        for profile: UInt16 in [0x11, 0x1B] {
+            let transport = ScriptedTransport(VirtualBurnerTransport(profile: profile))
+            transport.intercept = { cdb, _ in
+                cdb[0] == 0x5B && cdb[2] == 2 ? .check(3, 0x72, 3) : nil
+            }
+            let outcome = runBurn(transport, .isoFile(url))
+            #expect(transport.closes == [1, 2])
+            let last = try #require(outcome.last)
+            #expect(last.failedDuring == .finalizing)
+            let report = last.compatibilityReport(version: "2.2.3", speed: .x2)
+            #expect(report.contains("2.2.3") && report.contains("Virtual DVD-R") && report.contains("1.0"))
+            #expect(report.contains("CLOSE SESSION") && report.contains("incomplete track"))
+            #expect(report.contains("2×") && !report.contains("private-name"))
+        }
+        let failed = runBurn(ScriptedTransport(), .isoFile(dir.appendingPathComponent("private-missing.iso")))
+        let report = try #require(failed.last).compatibilityReport(version: "test", speed: .x2)
+        #expect(!report.contains("private-missing") && !report.contains(dir.path))
+    }
+
     @Test func emptyISOFileFailsBeforeTheDriveIsTouched() async throws {
         let dir = try scratchDir("empty")
         defer { try? FileManager.default.removeItem(at: dir) }

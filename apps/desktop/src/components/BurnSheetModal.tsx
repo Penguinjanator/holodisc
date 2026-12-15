@@ -1,10 +1,15 @@
-import { effectiveWriteSpeed, writeSpeedOptions, type PrintQueueControls } from "../lib/printQueue";
+import { BurnDetails } from "./BurnHistory";
+import { blankArtwork, stagingBytes, storageIssue } from "../lib/burnPreflight";
+import { MediaStock } from "./MediaStock";
+import { burnReport, compatibilityUrl, discAdvice, dvdCloseFailed } from "../lib/burnReport";
+import { blankForJob, effectiveWriteSpeed, writeSpeedOptions, type PrintQueueControls } from "../lib/printQueue";
+import { guidedTestPlan } from "../lib/guidedTest";
 import { profileKey, type DriveProfile } from "../lib/driveProfiles";
 import { driveReadiness } from "../lib/driveReadiness";
 import { ConfirmPhotoTrial, useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
 import { parallaxSummary, type ParallaxReport } from "../lib/parallax";
-import { bdGeometry, matchMediaId } from "@holodisc/optical/bdStock";
-import { CD_CALIBRATION_SPOKE, CD_EFFECT_LABEL } from "@holodisc/optical/cd";
+import { batchHint, bdGeometry, matchMediaId } from "@holodisc/optical/bdStock";
+import { CD_CALIBRATION_SPOKE } from "@holodisc/optical/cd";
 import { useEffect, useRef, useState } from "react";
 import { BurnChamberWebGL } from "./BurnChamberWebGL";
 import type { DiscFormat } from "@holodisc/optical/dvd";
@@ -21,6 +26,8 @@ import {
 } from "../lib/tileWall";
 import {
   openExternalUrl,
+  stagingFreeBytes,
+  isTauriRuntime,
   opticalImageInfo,
   type BurnProgress,
   type BurnSpeed,
@@ -55,7 +62,7 @@ interface BurnSheetModalProps {
   printQueue: Pick<PrintQueueControls, "canAdd" | "addHint" | "add">;
   parallax?: ParallaxReport;
   open: boolean;
-  calibrationOrigin?: "drive" | "fromBurn";
+  calibrationOrigin?: "setup" | "drive" | "fromBurn";
   reviewing?: boolean;
   onCalibrate: () => void;
   onReturnToBurn: () => void;
@@ -64,6 +71,9 @@ interface BurnSheetModalProps {
   format: DiscFormat;
   dvdFrame?: number;
   emptyDvd?: boolean;
+  emptyArtwork?: boolean;
+  filesOnly?: boolean;
+  packsFiles?: boolean;
   mediaPreset?: MediaPreset;
   spiralShearTrimDeg?: number;
   smartTrimOuterBlank?: boolean;
@@ -81,6 +91,7 @@ interface BurnSheetModalProps {
   speed: BurnSpeed;
   ejectAfter: boolean;
   busyMessage: string | null;
+  testPreparation?: number | null;
   burnProgress: BurnProgress | null;
   viewingInstruction: string;
   isTauri: boolean;
@@ -99,7 +110,7 @@ interface BurnSheetModalProps {
   onPreviewCalibrationSpokes?: () => void;
   completedPhotoTrial?: DriveProfile | null;
   driveTest?: DriveTestResult | null;
-  onDriveTest?: (speed: BurnSpeed, key: string | null) => void;
+  onDriveTest?: (speed: BurnSpeed, key: string | null, guided: boolean) => void;
   onBurnCalibrationRing?: (speed: BurnSpeed, profile?: DriveProfile) => void;
   onOpenReview?: () => void;
   onUseStereo3D: () => void;
@@ -378,6 +389,9 @@ export function BurnSheetModal({
   format,
   dvdFrame,
   emptyDvd = false,
+  emptyArtwork = false,
+  filesOnly = false,
+  packsFiles = false,
   mediaPreset: projectPreset = "cmcmagBA5",
   spiralShearTrimDeg: projectTrim = 0,
   smartTrimOuterBlank = false,
@@ -395,6 +409,7 @@ export function BurnSheetModal({
   speed,
   ejectAfter,
   busyMessage,
+  testPreparation,
   burnProgress,
   viewingInstruction,
   isTauri,
@@ -458,7 +473,8 @@ export function BurnSheetModal({
   const isCancelled = burnProgress?.stage === "cancelled";
   const isBurning =
     burnProgress !== null && !["completed", "cancelled", "failed"].includes(burnProgress.stage);
-  const isActive = isBurning || busyMessage !== null;
+  const preparingTest = testPreparation != null;
+  const isActive = isBurning || busyMessage !== null || preparingTest;
   const sessionActive = isActive || burnProgress !== null;
 
   useEffect(() => {
@@ -505,27 +521,63 @@ export function BurnSheetModal({
   const speedProbe = probe?.detectedFormat === format ? probe : null;
   const advertised = format === "bdr" && !selectedDrive?.isVirtual ? speedProbe?.advertisedBdSpeeds ?? [] : undefined;
   const speedOpts = writeSpeedOptions(speedProbe?.maxWriteSpeedX, speed, advertised);
-  const effectiveSpeed = effectiveWriteSpeed(speed, speedOpts);
+
   // A review can temporarily replace the sheet before a one-time trial.
   const allowCalibration = (open || reviewing) && !sessionActive && isTauri && format === "bdr";
   const calibrating = allowCalibration && !!calibrationOrigin;
+  // Test speed is local. Opening the guide must not overwrite the project’s burn settings.
+  const [testSpeed, setTestSpeed] = useState<BurnSpeed | null>(null);
+  useEffect(() => {
+    if (!open || !calibrationOrigin) setTestSpeed(null);
+  }, [open, calibrationOrigin]);
+  const testing = !!calibrating && testSpeed !== null;
+  const effectiveSpeed = effectiveWriteSpeed(testing ? testSpeed : speed, speedOpts);
+  const changeSpeed = testing ? setTestSpeed : onSpeedChange;
   const backToBurn = calibrating && calibrationOrigin === "fromBurn";
   const dismiss = backToBurn ? onReturnToBurn : onClose;
   const driveTest = pendingTest;
   const image = driveTest ? opticalImageInfo(driveTest.tag ?? driveTest.mediaPreset) : null;
   const viewingTip = image?.viewing ?? viewingInstruction;
+  const required = isoPlan ? stagingBytes(format, isVirtual, packsFiles, isoPlan.totalBytes) : 0;
+  const [free, setFree] = useState<number | null | undefined>();
+  const [refresh, setRefresh] = useState(0);
+  const checkSpace = open && !sessionActive && isTauriRuntime() && (required > 0 || (!isVirtual && format === "bdr"));
+  useEffect(() => {
+    if (!checkSpace) return;
+    let cancelled = false;
+    setFree(undefined);
+    void stagingFreeBytes().catch(() => null).then(value => { if (!cancelled) setFree(value); });
+    return () => { cancelled = true; };
+  }, [checkSpace, refresh, required]);
+  const issue = (bytes: number) => !bytes || !checkSpace ? null : free === undefined
+    ? "Checking temporary space…" : storageIssue(bytes, free);
+  const manualTest = allowCalibration && readiness.canStart && !isVirtual && onDriveTest &&
+    probe?.profile === 0x41 && effectiveSpeed !== "max"
+    ? () => onDriveTest(effectiveSpeed, profileKey(selectedDrive, probe, effectiveSpeed), false) : undefined;
+  const plan = testing && manualTest ? guidedTestPlan(selectedDrive, probe, effectiveSpeed) : null;
+  const testIssue = plan ? issue(stagingBytes("bdr", false, false, plan.clusters * 65536)) : null;
   const calibration = useDriveCalibration(
     allowCalibration && readiness.canStart ? profileKey(selectedDrive, probe, effectiveSpeed) : null,
     projectPreset, projectTrim, span === "full" && renderStyle === "stereoParallax3D",
-    allowCalibration && readiness.canStart && !isVirtual && onDriveTest && probe?.profile === 0x41 && effectiveSpeed !== "max"
-      ? () => onDriveTest(effectiveSpeed, profileKey(selectedDrive, probe, effectiveSpeed)) : undefined,
+    {
+      firstSetup: calibrationOrigin === "setup",
+      testing, setTesting: openTest => setTestSpeed(openTest ? "x2" : null),
+      chooseTest: manualTest,
+      prepare: plan && !testIssue && onDriveTest ? () => onDriveTest(effectiveSpeed, plan.key, true) : undefined,
+      hint: testIssue ?? (plan ? `${probe?.mediaId} · ${speedLabel(effectiveSpeed)} · Uses one blank BD-R.`
+        : manualTest ? batchHint(probe?.mediaId ?? "") ?? "This drive or disc could not be matched to a test preset. Check the media ID before continuing."
+        : effectiveSpeed === "max" ? "Choose a fixed write speed." : "Select your burner and insert a blank HTL BD-R."),
+    },
     effectiveSpeed === "max" ? "Choose a fixed write speed." : "Select your burner and load a matching blank BD-R.",
   );
   const profile = calibration.active ?? undefined;
   const mediaPreset = profile?.mediaPreset ?? projectPreset;
   const spiralShearTrimDeg = profile?.spiralShearTrimDeg ?? projectTrim;
   if (!open) return null;
-
+  const storageProblem = issue(required);
+  const invalidWriter = !calibrating && isTauriRuntime() && !isVirtual && readiness.canStart && isoPlan &&
+    (!probe || !selectedDrive || !blankForJob({ drive: selectedDrive, format, blocks: Math.ceil(isoPlan.totalBytes / 2048),
+      speed: effectiveSpeed, profile }, probe));
 
   const { preparing, percent: progressPct } = burnPhase(burnProgress);
 
@@ -542,6 +594,7 @@ export function BurnSheetModal({
 
   const spokeBytes = studioTargetClusters({ format, span: format === "cdr700" ? "halfDisc" : "quickRing" }) *
     PAYLOAD_BYTES_PER_CLUSTER;
+  const spokeProblem = issue(stagingBytes(format, isVirtual, false, spokeBytes));
   const spokeTime = formatDuration(estimateBurnSeconds(spokeBytes, format, effectiveSpeed, probe));
   const estSeconds = isoPlan ? estimateBurnSeconds(isoPlan.totalBytes, format, effectiveSpeed, probe) : 0;
   const estDuration = isoPlan ? formatDuration(estSeconds) : "—";
@@ -618,8 +671,8 @@ export function BurnSheetModal({
         {/* Header — clean left-aligned typography without redundant disc icon */}
         <div className="burn-mac-header hover-tools-container">
           <div className="burn-mac-header-text">
-            <h2>{calibrating ? "Drive calibration" : headerTitle}</h2>
-            {!calibrating && <div className="burn-mac-subtitle">
+            <h2>{preparingTest ? "Preparing five-ring test" : calibrating ? "Drive calibration" : headerTitle}</h2>
+            {!calibrating && !preparingTest && <div className="burn-mac-subtitle">
               <span>
                 {image ? image.label : <>{title || "HOLODISC"} · {format === "dvdr" ? "DVD still" : RENDER_STYLE_LABELS[renderStyle]} · {estSize}</>}
                 {!sessionActive && isoPlan && ` (${estDuration} to write at ${effectiveSpeedLabel})`}
@@ -634,12 +687,23 @@ export function BurnSheetModal({
               </button>}
             </div>}
           </div>
+          {!sessionActive && !calibrating && onOpenReview && (
+            <button type="button" className="btn btn-compact" onClick={onOpenReview}
+              title="Multi-angle preview, anaglyph &amp; optical checks">
+              <IconListChecks size={14} /> Run Review…
+            </button>
+          )}
         </div>
 
         <div className="insp-divider" />
 
         {/* Body swaps cleanly between Pre-Burn Setup and Full-Width Immersive Laser Chamber */}
-        {sessionActive ? (
+        {preparingTest ? (
+          <div className="burn-mac-setup-body">
+            <progress aria-label="Preparing five-ring test" value={testPreparation} max={1} style={{width: "100%"}} />
+            <span>{Math.floor(testPreparation * 100)}% · Nothing has been written. You’ll confirm before burning.</span>
+          </div>
+        ) : sessionActive ? (
           <div className="burn-mac-active-body">
             <div
               ref={stageRef}
@@ -781,7 +845,7 @@ export function BurnSheetModal({
                   </div>
                   {!isVirtual && (
                     <div style={{ marginTop: 4 }}>
-                      {driveTest && !image?.parallax
+                      {driveTest && !image?.parallax && !image?.reference
                         ? <RecordDriveTest key={JSON.stringify([driveTest.key, driveTest.tag])}
                             result={driveTest} verificationTrim={image?.verificationTrim} />
                         : viewingTip}
@@ -814,6 +878,8 @@ export function BurnSheetModal({
               <div className="notice notice-error">
                 <strong>{isVirtual ? "Dry run failed" : "Burn failed"}</strong>
                 <div style={{ marginTop: 4 }}>{burnProgress.message}</div>
+                {!isVirtual && dvdCloseFailed(format, burnProgress) &&
+                  <div>The drive couldn’t finish the DVD. Share the burn details before trying another disc.</div>}
               </div>
             ) : isCancelled && burnProgress ? (
               <div className="notice">
@@ -839,37 +905,94 @@ export function BurnSheetModal({
                 )}
               </div>
             )}
+            {!isVirtual && burnProgress && (isCompleted || isFailed) &&
+              <>
+                {isCompleted && <div className="burn-caption">Tilt under one white LED to view.</div>}
+                <BurnDetails historyId={burnProgress.historyId} report={burnReport(format, hostPlatform?.os, selectedDrive, probe, speed, burnProgress)} />
+              </>}
           </div>
         ) : (
           <div className="burn-mac-setup-body" key={calibrating ? "calibration" : "burn"}>
-            {!calibrating && parallax && <div className={parallax.warning ? "banner-row banner-warn" : "notice"}>
-              {parallaxSummary(parallax)}
-            </div>}
-            {/* 1. Readiness Banners (with SF-matched status icons) */}
+            <div className="burn-writer">
+              <div className="burn-drive-row">
+                <span className="inline-label">Optical Drive</span>
+                <select
+                  aria-label="Optical Drive"
+                  value={selectedDriveId}
+                  onChange={(e) => onSelectDrive(e.target.value)}
+                  style={{ flex: 1 }}
+                >
+                  {drives.filter((d) => !d.isVirtual || d.id === `virtual://${format}`).map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.displayName}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => { setRefresh(n => n + 1); onRefreshDrives(); }}
+                  title="Refresh optical drives"
+                  aria-label="Refresh drives"
+                >
+                  <IconRefresh size={13} />
+                </button>
+                {selectedDrive && !isVirtual && (
+                  <button type="button" className="icon-btn" onClick={onEjectDrive}
+                    title="Eject disc tray" aria-label="Eject disc">
+                    <IconEject size={14} />
+                  </button>
+                )}
+              </div>
+              <div className="burn-drive-meta burn-caption">
+                {isTauri && readiness.canStart && !invalidWriter && !isVirtual && (
+                  <span className="burn-ready" role="status">
+                    <IconCheckCircle size={14} />Ready · Blank {probe?.profileName}
+                  </span>
+                )}
+                {allowCalibration && !calibrating && (
+                  <button type="button" className="disclosure-btn" aria-label="Drive calibration" onClick={onCalibrate}>
+                    Calibrate…{profile && ` · ${profile.spiralShearTrimDeg}°`}
+                  </button>
+                )}
+                <button type="button" className="disclosure-btn" aria-label="Drive compatibility" title={discAdvice[format]}
+                  onClick={() => void openExternalUrl(compatibilityUrl)}>
+                  <IconHelp size={13} />
+                </button>
+              </div>
+            </div>
+
             {!isTauri ? (
               <div className="notice">
                 Browser preview mode — run HoloDisc Desktop (Windows or Linux) for direct SCSI optical burning.
               </div>
-            ) : !readiness.canStart ? (
+            ) : !readiness.canStart || invalidWriter ? (
               <div className="banner-row banner-warn" role="status">
                 <span className="banner-row-lead">
                   <IconWarning size={14} style={{ flexShrink: 0 }} />
-                  <span>{readiness.message}</span>
+                  <span>{readiness.message || "Check the selected drive, speed and disc capacity, then refresh drives."}</span>
                 </span>
               </div>
             ) : isVirtual ? (
               !calibrating && <span className="burn-caption" role="status">Dry run only. No disc will be written.</span>
-            ) : (
-              <div className="banner-row banner-ok">
+            ) : format === "bdr" && !probe?.bdPolarity && (
+              <div className="banner-row banner-warn" role="status">
                 <span className="banner-row-lead">
-                  <IconCheckCircle size={14} style={{ flexShrink: 0 }} />
-                  <span>
-                    Ready · Blank {probe?.profileName} in {selectedDrive?.displayName}.
-                  </span>
+                  <IconWarning size={14} />
+                  <span>Check the label for HTL. This drive could not confirm the disc type.</span>
                 </span>
               </div>
             )}
 
+            {!calibrating && parallax?.warning && <div className="banner-row banner-warn" role="status">
+              {parallaxSummary(parallax)}
+            </div>}
+            {!calibrating && !emptyDvd && (emptyArtwork || filesOnly) &&
+              <div className="notice" role="status">{filesOnly ? "This disc contains files only. No image will appear." : blankArtwork}</div>}
+            {storageProblem && !calibrating && <div className="banner-row banner-warn" role="status">
+              {storageProblem}
+              {free !== undefined && <button className="btn btn-compact" type="button" onClick={() => setRefresh(n => n + 1)}>Check again</button>}
+            </div>}
             {format === "dvdr" && (emptyDvd || dvdFrame !== undefined || renderStyle === "stereoParallax3D") && (
               <div className={emptyDvd ? "banner-row banner-warn" : "notice"} role="status">
                 {emptyDvd
@@ -923,7 +1046,7 @@ export function BurnSheetModal({
                   <button
                     type="button"
                     className="btn btn-compact"
-                    onClick={() => onSpeedChange(sharpSpeed)}
+                    onClick={() => changeSpeed(sharpSpeed)}
                   >
                     Use {speedLabel(sharpSpeed)}
                   </button>
@@ -934,15 +1057,15 @@ export function BurnSheetModal({
             {/* BD-R Media ID Stock Mismatch Banner (matches macOS BurnSheetView) */}
             {!isVirtual && !profile &&
               format === "bdr" &&
-              probe?.ready &&
+              probe?.ready && probe.bdPolarity !== "lth" &&
               (() => {
                 const recommended = matchMediaId(probe.mediaId ?? "");
                 const caution = !recommended
-                  ? "No verified preset for this media ID. Check contrast with calibration rings before a full burn."
+                  ? batchHint(probe.mediaId ?? "") ?? "No verified preset for this media ID. Check contrast with calibration rings before a full burn."
                   : recommended === "cmcmagBA5" && probe.product.toUpperCase().includes("BDR-UD03")
                     ? "A BDR-UD03 with CMC BA5 produced no visible image in a reported burn. Check contrast with calibration rings first."
                     : null;
-                const change = recommended && recommended !== mediaPreset && onMediaPresetChange;
+                const change = !testing && recommended && recommended !== mediaPreset && onMediaPresetChange;
                 if (!change && !caution) return null;
                 const label = recommended && {
                   verbatimMKM: "Verbatim MKM", verbatimHTL: "Verbatim HTL",
@@ -966,47 +1089,6 @@ export function BurnSheetModal({
                 );
               })()}
 
-            {/* 2. Optical Drive Picker Row (placed above Pre-Burn Review, matching macOS) */}
-            <div className="burn-drive-row">
-              <span className="inline-label">Optical Drive</span>
-              <select
-                aria-label="Optical Drive"
-                value={selectedDriveId}
-                onChange={(e) => onSelectDrive(e.target.value)}
-                style={{ flex: 1 }}
-              >
-                {drives.filter((d) => !d.isVirtual || d.id === `virtual://${format}`).map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.displayName}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={onRefreshDrives}
-                title="Refresh optical drives"
-                aria-label="Refresh drives"
-              >
-                <IconRefresh size={13} />
-              </button>
-              {allowCalibration && !calibrating && (
-                <button type="button" className="btn btn-compact" aria-label="Drive calibration" onClick={onCalibrate}>
-                  Calibrate…{profile && ` · ${profile.spiralShearTrimDeg}°`}
-                </button>
-              )}
-              {selectedDrive && !isVirtual && (
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  onClick={onEjectDrive}
-                  title="Eject disc tray"
-                >
-                  <IconEject size={12} />
-                  <span>Eject</span>
-                </button>
-              )}
-            </div>
             {hostPlatform?.os === "linux" && isTauri && (isVirtual || !selectedDrive || probeError) && (
               <details className="burn-caption linux-drive-help">
                 <summary>Can’t see your burner?</summary>
@@ -1021,26 +1103,6 @@ export function BurnSheetModal({
 
             {calibrating ? calibration.panel : <>
             {calibration.temporary && <span className="burn-caption" role="status">This burn only · {spiralShearTrimDeg}°</span>}
-            {/* 3. Pre-Burn Review Row */}
-            {onOpenReview && (
-              <div
-                className="banner-row"
-                style={{
-                  justifyContent: "space-between",
-                  background: "var(--panel-2)",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                <span className="banner-row-lead">
-                  <IconListChecks size={14} className="accent-icon" style={{ flexShrink: 0 }} />
-                  <span>Pre-Burn Review · Multi-angle preview, anaglyph &amp; optical checks</span>
-                </span>
-                <button type="button" className="btn btn-compact" onClick={onOpenReview}>
-                  Run Review…
-                </button>
-              </div>
-            )}
-
             {wallActive && wallMetrics && activeTileLabel && (
               <div
                 style={{
@@ -1146,10 +1208,10 @@ export function BurnSheetModal({
             )}
 
             {/* 4. Burn Coverage Segmented Row */}
-            <div className="field-row hover-tools-container">
+            <div className="burn-choice hover-tools-container">
               <div className="field-header">
                 <span className="field-label-group">
-                  <span>Burn Coverage</span>
+                  <span>Coverage</span>
                   <button
                     type="button"
                     className="icon-ghost hover-only-tool"
@@ -1188,7 +1250,7 @@ export function BurnSheetModal({
 
             </>}
             {/* 4. Write Speed Segmented Row (dedupes fixed speeds >= drive max) */}
-            <div className="field-row hover-tools-container">
+            <div className="burn-choice hover-tools-container">
               <div className="field-header">
                 <span className="field-label-group">
                   <span>Write Speed</span>
@@ -1208,7 +1270,7 @@ export function BurnSheetModal({
                     key={sp}
                     type="button"
                     className={`mac-seg-btn ${effectiveSpeed === sp ? "mac-seg-active" : ""}`}
-                    onClick={() => onSpeedChange(sp)}
+                    onClick={() => changeSpeed(sp)}
                   >
                     {speedLabel(sp, speedProbe?.maxWriteSpeedX)}
                   </button>
@@ -1226,38 +1288,6 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {/* 5. Radial Disc Map Card */}
-            <div className="burn-map-card">
-              <div className="field-header" style={{ marginBottom: 6 }}>
-                <span>Radial Disc Map</span>
-                <strong>
-                  {coveredStartMm.toFixed(1)}–{coveredEndMm.toFixed(1)} mm
-                </strong>
-              </div>
-              <div className="radial-bar" aria-label="Radial disc map">
-                <div className="radial-seg radial-hub" style={{ width: "22%" }}>
-                  Hub
-                </div>
-                {mediaBytes > 0 && mediaPosition === "inner" && (
-                  <div className="radial-seg radial-media" style={{ width: "14%" }}>
-                    Media
-                  </div>
-                )}
-                <div
-                  className="radial-seg radial-holo"
-                  style={{ width: `${holoWidthPct}%`, padding: "0 4px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                  title={`Hologram (${coveredWidthMm.toFixed(1)} mm)`}
-                >
-                  {coveredWidthMm < 12 ? `${coveredWidthMm.toFixed(1)} mm` : `Hologram (${coveredWidthMm.toFixed(1)} mm)`}
-                </div>
-                {mediaBytes > 0 && mediaPosition === "outer" && (
-                  <div className="radial-seg radial-media" style={{ width: "14%" }}>
-                    Media
-                  </div>
-                )}
-              </div>
-            </div>
-
             {/* 6. Collapsible Advanced Options (macOS BurnSheetView parity) */}
             <div>
               <button
@@ -1272,6 +1302,44 @@ export function BurnSheetModal({
 
               {showAdvanced && (
                 <div className="burn-advanced-box">
+                  <div className="burn-drive-row">
+                    <span className="burn-caption" style={{ flex: 1 }}>{discAdvice[format]}</span>
+                    <button type="button" className="btn btn-compact" onClick={onExportIso} disabled={!isoPlan || emptyDvd}>
+                      <IconImport size={13} /> Export .iso…
+                    </button>
+                  </div>
+                  {parallax && !parallax.warning && <div className="burn-caption">{parallaxSummary(parallax)}</div>}
+                  <div className="burn-map-card">
+                    <div className="field-header" style={{ marginBottom: 6 }}>
+                      <span>Radial Disc Map</span>
+                      <strong>
+                        {coveredStartMm.toFixed(1)}–{coveredEndMm.toFixed(1)} mm
+                      </strong>
+                    </div>
+                    <div className="radial-bar" aria-label="Radial disc map">
+                      <div className="radial-seg radial-hub" style={{ width: "22%" }}>
+                        Hub
+                      </div>
+                      {mediaBytes > 0 && mediaPosition === "inner" && (
+                        <div className="radial-seg radial-media" style={{ width: "14%" }}>
+                          Media
+                        </div>
+                      )}
+                      <div
+                        className="radial-seg radial-holo"
+                        style={{ width: `${holoWidthPct}%`, padding: "0 4px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={`Hologram (${coveredWidthMm.toFixed(1)} mm)`}
+                      >
+                        {coveredWidthMm < 12 ? `${coveredWidthMm.toFixed(1)} mm` : `Hologram (${coveredWidthMm.toFixed(1)} mm)`}
+                      </div>
+                      {mediaBytes > 0 && mediaPosition === "outer" && (
+                        <div className="radial-seg radial-media" style={{ width: "14%" }}>
+                          Media
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
@@ -1292,26 +1360,8 @@ export function BurnSheetModal({
                     </label>
                   )}
 
-                  {onMediaPresetChange && (
-                    <div className="burn-drive-row" style={{ marginTop: 4 }}>
-                      <span className="inline-label">Media Stock</span>
-                      <select
-                        aria-label="Media Stock"
-                        disabled={!!profile}
-                        value={mediaPreset}
-                        onChange={(e) => onMediaPresetChange(e.target.value as MediaPreset)}
-                        style={{ flex: 1 }}
-                      >
-                        {mediaPreset === "sonyBD" && <option value="sonyBD">Standard</option>}
-                        <option value="cmcmagBA5">Standard BD-R (CMCMAG BA5)</option>
-                        <option value="verbatimMKM">Verbatim MKM</option>
-                        <option value="verbatimHTL">Verbatim HTL</option>
-                        <option value="ritekHTL">Ritek BD-R HTL</option>
-                        <option value="dvdR47">DVD-R / DVD+R 4.7 GB</option>
-                        <option value="cdR700">CD-R / CD-RW · {CD_EFFECT_LABEL}</option>
-                      </select>
-                    </div>
-                  )}
+                  {onMediaPresetChange && <MediaStock key={mediaPreset} value={mediaPreset}
+                    disabled={!!profile} onChange={onMediaPresetChange} />}
 
                   {onSpiralShearChange && (
                     <div className="burn-cal-block">
@@ -1355,12 +1405,13 @@ export function BurnSheetModal({
                             type="button"
                             className="btn btn-compact"
                             onClick={() => onBurnCalibrationRing(effectiveSpeed, profile)}
-                            disabled={!isTauri || !readiness.canStart}
+                            disabled={!isTauri || !readiness.canStart || !!spokeProblem}
                           >
                             {isVirtual ? "Simulate Spokes" : "Burn Spokes"}
                           </button>
                         )}
                       </div>
+                      {onBurnCalibrationRing && spokeProblem && <span className="burn-caption">{spokeProblem}</span>}
                       {onBurnCalibrationRing && (
                         <div className="burn-caption">
                           {isVirtual ? "Simulate the calibration spokes without writing a disc."
@@ -1433,7 +1484,9 @@ export function BurnSheetModal({
 
         {/* Footer Bar — exact macOS BurnSheetView.swift alignment (Export .iso left; Cancel + Primary CTA right) */}
         <div className="modal-footer burn-mac-footer">
-          {calibrating ? (
+          {preparingTest ? (
+            <button type="button" className="btn" style={{marginLeft: "auto"}} onClick={onCancelBurn}>Cancel</button>
+          ) : calibrating ? (
             <div className="burn-mac-footer-right" style={{ marginLeft: "auto" }}>
               <button type="button" className="btn btn-primary"
                 onClick={backToBurn || calibration.temporary ? onReturnToBurn : onClose}>
@@ -1505,19 +1558,10 @@ export function BurnSheetModal({
             </>
           ) : (
             <>
-              <button
-                type="button"
-                className="btn"
-                onClick={onExportIso}
-                disabled={!isoPlan || emptyDvd}
-              >
-                <IconImport size={13} />
-                <span>Export .iso…</span>
+              <button type="button" className="btn" onClick={onClose}>
+                Cancel
               </button>
               <div className="burn-mac-footer-right">
-                <button type="button" className="btn" onClick={onClose}>
-                  Cancel
-                </button>
                 <button
                   type="button"
                   className="btn"
@@ -1533,7 +1577,7 @@ export function BurnSheetModal({
                   type="button"
                   className="btn btn-primary btn-pill-cta"
                   onClick={() => onStartBurn(effectiveSpeed, profile)}
-                  disabled={!isTauri || !isoPlan || !readiness.canStart || emptyDvd}
+                  disabled={!isTauri || !isoPlan || !readiness.canStart || !!invalidWriter || !!storageProblem || emptyDvd || (emptyArtwork && !isVirtual)}
                 >
                   {isVirtual ? <IconPlayCircle size={14} /> : <IconDisc size={14} />}
                   <span>

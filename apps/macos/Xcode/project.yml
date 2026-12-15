@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     SDKROOT: macosx
-    MARKETING_VERSION: "2.2.3"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "2.2.4"
+    CURRENT_PROJECT_VERSION: "7"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -47,6 +47,7 @@ targets:
           fi
 
           cp -f "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/DrivePhoto.js" "${RES_DIR}/"
+          cp -f "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/DriveTest.js" "${RES_DIR}/"
           if [ -d "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/StarterMeshes" ]; then
             cp -f "${MACOS_ROOT}/Sources/HoloDiscCore/Resources/StarterMeshes/"*.hdm1 "${RES_DIR}/StarterMeshes/"
           fi

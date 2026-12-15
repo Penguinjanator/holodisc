@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{Emitter, Manager, State, WindowEvent};
@@ -39,14 +40,13 @@ use transport::{
     HostPlatformInfo, OpenMode, OpticalDrive,
 };
 
-static TEMP_ISO_SEQ: AtomicU64 = AtomicU64::new(1);
-
 struct AppState {
     update: tokio::sync::Mutex<Option<updater::Saved>>,
     update_open: Arc<updater::OpenConfirmation>,
     drive: Arc<DriveAccess>,
     queue_files: Arc<queue_files::QueueFiles>,
     open_iso_files: Mutex<HashMap<String, File>>,
+    calibration_file: Mutex<Option<tempfile::TempPath>>,
 }
 
 #[tauri::command]
@@ -65,6 +65,25 @@ async fn snapshot_queue_files(
 #[tauri::command]
 fn release_queue_files(state: State<'_, AppState>, token: String) -> Result<(), String> {
     state.queue_files.release(&token)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn staging_directory(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    // Match the native and hybrid stream paths. On Linux /tmp can be RAM-backed.
+    #[cfg(windows)]
+    return Ok(std::env::temp_dir());
+    #[cfg(target_os = "linux")]
+    _app.path().app_cache_dir().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn staging_free_bytes(app: tauri::AppHandle) -> Result<u64, String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    return tauri::async_runtime::spawn_blocking(move || {
+        staged_image::free_bytes(&staging_directory(&app)?)
+    }).await.map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Err("Image staging is unavailable on this platform.".into())
 }
 
 fn update_taskbar_progress(app: &tauri::AppHandle, progress: Option<&BurnProgress>) {
@@ -312,16 +331,7 @@ async fn burn_hologram_stream(
             let failure = |e: std::io::Error| {
                 format!("Could not prepare the disc image. The disc is unchanged. {e}")
             };
-            #[cfg(windows)]
-            let mut image = {
-                staged_image::check_space(total_bytes)?;
-                tempfile::tempfile().map_err(failure)?
-            };
-            #[cfg(target_os = "linux")]
-            let mut image = staged_image::linux_image(
-                &app.path().app_cache_dir().map_err(|e| e.to_string())?,
-                total_bytes,
-            )?;
+            let mut image = staged_image::image(&staging_directory(&app)?, total_bytes)?;
             let ready =
                 staged_image::prepare(&mut reader, &mut image, total_bytes, &cancel_flag, |done| {
                     notify(done, false);
@@ -384,23 +394,67 @@ async fn export_hologram_iso(path: String, spec: HologramStreamSpec) -> Result<S
     .map_err(|e| format!("ISO export worker panicked: {e}"))?
 }
 
+// Keep ownership through confirmation and readback. The webview can release
+// only this temporary file, never a project or a manually selected image.
 #[tauri::command]
-fn create_iso_stream(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    let target = if path.is_empty() {
-        let seq = TEMP_ISO_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir()
-            .join(format!("holodisc-burn-{}-{seq}.iso", std::process::id()))
-            .display()
-            .to_string()
+fn begin_calibration_image(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let mut current = state.calibration_file.lock().map_err(|_| "Calibration lock unavailable")?;
+        if current.is_some() {
+            return Err("A test is already in progress.".into());
+        }
+        let dir = staging_directory(&app)?;
+        staged_image::check_available(drive_test::SIZE, staged_image::free_bytes(&dir)?)?;
+        let image = tempfile::Builder::new().prefix("holodisc-test-").suffix(".iso")
+            .tempfile_in(dir).map_err(|e| e.to_string())?;
+        let path = image.path().to_str().ok_or("Invalid temporary image path.")?.to_owned();
+        let (file, owned) = image.into_parts();
+        state.open_iso_files.lock().map_err(|_| "ISO handle lock unavailable")?.insert(path.clone(), file);
+        *current = Some(owned);
+        Ok(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Err("Image staging is unavailable on this platform.".into())
+}
+
+#[tauri::command]
+fn discard_calibration_image(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let mut current = state.calibration_file.lock().map_err(|_| "Calibration lock unavailable")?;
+    if current.as_deref() != Some(std::path::Path::new(&path)) {
+        return Err("Unknown test file.".into());
+    }
+    state.open_iso_files.lock().map_err(|_| "ISO handle lock unavailable")?.remove(&path);
+    if let Some(owned) = current.take() {
+        owned.close().map_err(|e| format!("Could not remove temporary test: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn create_iso_stream(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    size_bytes: Option<u64>,
+) -> Result<String, String> {
+    let (file, target) = if path.is_empty() {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let size = size_bytes.filter(|bytes| *bytes > 0).ok_or("Invalid disc image size.")?;
+            staged_image::named_image(&staging_directory(&app)?, size)?
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return Err("Image staging is unavailable on this platform.".into());
     } else {
-        path
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|e| format!("Could not create ISO file '{path}': {e}"))?;
+        (file, path)
     };
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&target)
-        .map_err(|e| format!("Could not create ISO file '{target}': {e}"))?;
     state
         .open_iso_files
         .lock()
@@ -742,6 +796,7 @@ pub fn run() {
             drive: Arc::new(DriveAccess::default()),
             queue_files: Arc::new(queue_files::QueueFiles::default()),
             open_iso_files: Mutex::new(HashMap::new()),
+            calibration_file: Mutex::new(None),
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
@@ -764,11 +819,14 @@ pub fn run() {
             get_host_platform,
             list_drives,
             probe_drive,
+            staging_free_bytes,
             eject_drive,
             cancel_burn,
             snapshot_queue_files,
             release_queue_files,
             inspect_drive_test,
+            begin_calibration_image,
+            discard_calibration_image,
             burn_iso_file,
             burn_hologram_stream,
             export_hologram_iso,

@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { bdGeometry, matchMediaId } from "./bdStock";
+import { bdGeometry, matchMediaId, parseStock } from "./bdStock";
 import { placeBdCluster } from "./bdPlacement";
 import { buildIsoImage, planIso } from "./isoWriter";
 import { applyScrambler, buildDataFrame } from "./channel";
@@ -99,4 +99,16 @@ test("contrast controls form five contiguous single-byte bands after scrambling"
       expect(decoded.subarray(0, 2048).every((v) => v === band.pattern.bytes[0])).toBe(true);
     }
   }
+});
+
+test("the IMe stamper is opt-in and matches its measured full-disc endpoints", () => {
+  expect(matchMediaId("VERBAT-IMe-000")).toBeNull();
+  for (const stock of ["verbatIMeBX6A031", "23.985465,57.972866"]) {
+    const geometry = bdGeometry(parseStock(stock));
+    expect(geometry.r0).toBe(23.985465);
+    expect(geometry.radiusAfterClusters(CLUSTERS_PER_LAYER)).toBeCloseTo(57.972866, 7);
+    expect(geometry.pitchMm * 1000).toBeCloseTo(0.31971910, 6);
+  }
+  for (const bad of ["VERBAT IMe", "23,58", "24,58.11", "24,NaN", "24,58,58", "24, 58", "24,58.0000000001", "2.4e1,58"])
+    expect(() => parseStock(bad)).toThrow();
 });

@@ -289,7 +289,8 @@ Usage:
                      [--media <file|folder>]… [--media-position inner|outer] [--volume NAME]
                      [--out path.iso] [--drive /dev/sr0]
 
-  BD-R stock: standard (default), cmcmagBA5, verbatimHTL, verbatimMKM or ritekHTL.
+  BD-R stock: standard (default), cmcmagBA5, verbatimHTL, verbatimMKM, ritekHTL,
+    verbatIMeBX6A031 (MK-BX6A031 S-0824 only) or measured inner_mm,outer_mm.
   calibrate --rings writes a 2 GiB test ISO. It does not write a disc.
   --media is repeatable: a file mounts at the disc root, a folder keeps its name
   (--media ./BDMV --media ./CERTIFICATE → /BDMV/…, /CERTIFICATE/…). Without

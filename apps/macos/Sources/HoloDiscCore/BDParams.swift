@@ -209,76 +209,91 @@ public struct BluRayTrackGeometry: Sendable {
 
 /// Measured data-zone radii of real single-layer BD-R stock (r0 = first
 /// user-data PSN, r1 = end of layer 0).
-public enum BluRayMediaPreset: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
-    case verbatimHTL
-    case cmcmagBA5
-    case standard
-    case verbatimMKM
-    case ritekHTL
-    case dvdR47
-    case cdR700
-
+public struct BluRayMediaPreset: RawRepresentable, Sendable, Hashable, Codable, CaseIterable, Identifiable {
+    public let rawValue: String
+    public let label: String
+    public let innerRadiusMm: Double
+    public let outerRadiusMm: Double
+    public let discFormat: DiscFormat
     public var id: String { rawValue }
-
-    public var discFormat: DiscFormat {
-        switch self {
-        case .dvdR47: .dvdr47
-        case .cdR700: .cdr700
-        default: .bdr25
-        }
-    }
-
     public var isDVD: Bool { discFormat == .dvdr47 }
+    public var isCustom: Bool { rawValue.contains(",") }
+    public var options: [Self] { isCustom ? Self.allCases + [self] : Self.allCases }
 
-    public var label: String {
-        switch self {
-        case .verbatimHTL: "Verbatim HTL"
-        case .cmcmagBA5: "CMC Mag BA5"
-        case .standard: "Standard BD-R"
-        case .verbatimMKM: "Verbatim MKM"
-        case .ritekHTL: "Ritek HTL"
-        case .dvdR47: "DVD-R / DVD+R (4.7 GB)"
-        case .cdR700: DiscFormat.cdr700.label
-        }
+    private init(_ id: String, _ label: String, _ inner: Double, _ outer: Double, _ format: DiscFormat = .bdr25) {
+        rawValue = id
+        self.label = label
+        innerRadiusMm = inner
+        outerRadiusMm = outer
+        discFormat = format
     }
 
-    public var innerRadiusMm: Double {
-        switch self {
-        case .verbatimHTL: 23.987042157339335
-        case .cmcmagBA5: 23.986982
-        case .standard: 24.0
-        case .verbatimMKM: 23.962489434873689
-        case .ritekHTL: 23.988051132988176
-        case .dvdR47: DVD.innerRadiusMm
-        case .cdR700: CD.innerRadiusMm
+    public static let verbatimHTL = Self("verbatimHTL", "Verbatim HTL", 23.987042157339335, 57.987960341783236)
+    public static let cmcmagBA5 = Self("cmcmagBA5", "CMC Mag BA5", 23.986982, 57.987900)
+    public static let standard = Self("standard", "Standard BD-R", 24, 58)
+    public static let verbatimMKM = Self("verbatimMKM", "Verbatim MKM", 23.962489434873689, 57.932193309676293)
+    // Reported for this batch only. The VERBAT IMe media ID alone cannot identify it.
+    public static let verbatIMeBX6A031 = Self("verbatIMeBX6A031", "Verbatim IMe · MK-BX6A031 S-0824", 23.985465, 57.972866)
+    public static let ritekHTL = Self("ritekHTL", "Ritek HTL", 23.988051132988176, 58.02240348485193)
+    public static let dvdR47 = Self("dvdR47", "DVD-R / DVD+R (4.7 GB)", DVD.innerRadiusMm, DVD.outerRadiusMm, .dvdr47)
+    public static let cdR700 = Self("cdR700", DiscFormat.cdr700.label, CD.innerRadiusMm, CD.outerRadiusMm, .cdr700)
+    public static let allCases: [Self] = [.verbatimHTL, .cmcmagBA5, .standard, .verbatimMKM, .verbatIMeBX6A031, .ritekHTL, .dvdR47, .cdR700]
+
+    /// The portable project and CLI both use the same single string.
+    public init?(rawValue: String) {
+        if let named = Self.allCases.first(where: { $0.rawValue == rawValue }) {
+            self = named
+            return
         }
+        guard rawValue.utf8.count <= 25 else { return nil }
+        let pair = rawValue.split(separator: ",", omittingEmptySubsequences: false)
+        func radius(_ token: Substring) -> Double? {
+            let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+            guard (1...2).contains(parts.count), parts[0].count == 2,
+                  parts.count == 1 || (1...9).contains(parts[1].count),
+                  parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
+            return Double(token)
+        }
+        guard pair.count == 2, let r0 = radius(pair[0]), let r1 = radius(pair[1]),
+              (23.9...24.1).contains(r0), (57.9...58.1).contains(r1) else { return nil }
+        self.init(rawValue, "Custom BD-R · \(pair[0])–\(pair[1]) mm", r0, r1)
     }
 
-    public var outerRadiusMm: Double {
-        switch self {
-        case .verbatimHTL: 57.987960341783236
-        case .cmcmagBA5: 57.987900
-        case .standard: 58.0
-        case .verbatimMKM: 57.932193309676293
-        case .ritekHTL: 58.02240348485193
-        case .dvdR47: DVD.outerRadiusMm
-        case .cdR700: CD.outerRadiusMm
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        guard let preset = Self(rawValue: try value.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Invalid media stock or BD-R radii")
         }
+        self = preset
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+
+    public static func batchHint(mediaID: String) -> String? {
+        guard normalizedMediaID(mediaID) == "VERBAT IME" else { return nil }
+        return "No verified preset by media ID alone. Check the hub. Only choose Verbatim IMe in Media Stock if the full code is MK-BX6A031 S-0824."
     }
 
     /// Maps an optical BD-R Media ID string (from MMC READ DISC STRUCTURE / `drutil status`,
     /// e.g. `"CMCMAG BA5"`, `"VERBAT IMf"`, `"RITEK BR3"`) to its calibrated spiral stock preset.
     public static func matching(mediaID: String) -> BluRayMediaPreset? {
-        var parts = mediaID.uppercased().split { $0.isWhitespace || "-_/".contains($0) }.map(String.init)
-        if parts.starts(with: ["CMC", "MAG"]) { parts.replaceSubrange(0..<2, with: ["CMCMAG"]) }
-        if parts.count == 3, parts[2].allSatisfy({ $0.isASCII && $0.isNumber }) { parts.removeLast() }
-        switch parts.joined(separator: " ") {
+        switch normalizedMediaID(mediaID) {
         case "CMCMAG BA5": return .cmcmagBA5
         case "MKM 003": return .verbatimMKM
         case "VERBAT IMF": return .verbatimHTL
         case "RITEK BR3": return .ritekHTL
         default: return nil
         }
+    }
+
+    private static func normalizedMediaID(_ mediaID: String) -> String {
+        var parts = mediaID.uppercased().split { $0.isWhitespace || "-_/".contains($0) }.map(String.init)
+        if parts.starts(with: ["CMC", "MAG"]) { parts.replaceSubrange(0..<2, with: ["CMCMAG"]) }
+        if parts.count == 3, parts[2].allSatisfy({ $0.isASCII && $0.isNumber }) { parts.removeLast() }
+        return parts.joined(separator: " ")
     }
 }
 

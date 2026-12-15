@@ -48,10 +48,13 @@ pub const DEFAULT_TRELLIS_DARK_PERIOD_UM: f64 = 0.4470;
 // Media Presets & Clockwise Spiral Calibration
 // =========================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BluRayMediaPreset {
     VerbatimHTL,
+    #[serde(rename = "verbatIMeBX6A031")]
+    VerbatIMeBX6A031,
+    Custom(f64, f64),
     CmcmagBA5,
     Standard,
     VerbatimMKM,
@@ -60,16 +63,43 @@ pub enum BluRayMediaPreset {
 }
 
 impl BluRayMediaPreset {
-    pub fn from_str_loose(raw: &str) -> Self {
-        let norm = raw.trim().to_ascii_lowercase();
-        match norm.as_str() {
+    pub fn is_dvd_format(raw: &str) -> bool {
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "dvdr47" | "dvd-r" | "dvdr" | "dvd+r")
+    }
+
+    /// Keep a full pair within the 25 bytes available after HD_STK_ in the PVD.
+    pub fn custom(raw: &str) -> Option<Self> {
+        fn radius(text: &str) -> Option<f64> {
+            let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+            if whole.len() != 2 || !whole.bytes().all(|b| b.is_ascii_digit())
+                || text.ends_with('.') || fraction.len() > 9
+                || !fraction.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            text.parse().ok()
+        }
+        let (inner, outer) = raw.split_once(',')?;
+        let (r0, r1) = (radius(inner)?, radius(outer)?);
+        ((23.9..=24.1).contains(&r0) && (57.9..=58.1).contains(&r1))
+            .then_some(Self::Custom(r0, r1))
+    }
+
+    pub fn parse_bd(raw: &str) -> Result<Self, String> {
+        if raw.contains(',') {
+            return Self::custom(raw).ok_or_else(||
+                "Use an inner radius of 23.9–24.1 mm and an outer radius of 57.9–58.1 mm.".into()
+            );
+        }
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
             "verbatimhtl" | "verbatim_htl" | "verbatim-htl" => Self::VerbatimHTL,
+            "verbatimebx6a031" => Self::VerbatIMeBX6A031,
             "cmcmagba5" | "cmcmag_ba5" | "cmcmag-ba5" | "cmc" => Self::CmcmagBA5,
             "verbatimmkm" | "verbatim_mkm" | "verbatim-mkm" | "mkm" => Self::VerbatimMKM,
             "ritekhtl" | "ritek_htl" | "ritek-htl" | "ritek" => Self::RitekHTL,
-            "dvdr47" | "dvd-r" | "dvdr" | "dvd+r" => Self::DvdR47,
-            "standard" | "sonybd" | "sony_bd" | _ => Self::Standard,
-        }
+            "standard" | "sonybd" | "sony_bd" => Self::Standard,
+            _ => return Err("Unknown disc preset. Select a supported disc or enter both radii in millimeters.".into()),
+        })
     }
 
     /// Maps an optical BD-R Media ID string (from MMC READ DISC STRUCTURE, e.g.
@@ -99,6 +129,8 @@ impl BluRayMediaPreset {
 
     pub fn inner_radius_mm(self) -> f64 {
         match self {
+            Self::VerbatIMeBX6A031 => 23.985_465,
+            Self::Custom(inner, _) => inner,
             Self::VerbatimHTL => 23.987_042_157_339_335,
             Self::CmcmagBA5 => 23.986_982,
             Self::Standard => 24.0,
@@ -110,6 +142,8 @@ impl BluRayMediaPreset {
 
     pub fn outer_radius_mm(self) -> f64 {
         match self {
+            Self::VerbatIMeBX6A031 => 57.972_866,
+            Self::Custom(_, outer) => outer,
             Self::VerbatimHTL => 57.987_960_341_783_236,
             Self::CmcmagBA5 => 57.987_900,
             Self::Standard => 58.0,

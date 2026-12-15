@@ -20,7 +20,10 @@
     },
     "mediaPreset": {
       "type": "string",
-      "enum": ["verbatimHTL", "cmcmagBA5", "sonyBD", "dvdR47", "cdR700"],
+      "oneOf": [
+        { "enum": ["verbatimHTL", "cmcmagBA5", "sonyBD", "dvdR47", "cdR700", "verbatIMeBX6A031", "standard", "verbatimMKM", "ritekHTL"] },
+        { "pattern": "^(23[.]9[0-9]{0,8}|24([.](0[0-9]{0,8}|10{0,8}))?),(57[.]9[0-9]{0,8}|58([.](0[0-9]{0,8}|10{0,8}))?)$" }
+      ],
       "default": "cmcmagBA5"
     },
     "renderStyle": {

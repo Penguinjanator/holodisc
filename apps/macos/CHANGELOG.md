@@ -2,6 +2,15 @@
 
 All notable changes to HoloDisc are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.4] - Unreleased
+
+- On first launch, choose **Check my setup** or **Start designing**. You can calibrate later.
+- Open **Drive calibration → Guide me** on Mac, Windows or Linux. Start with a disc you already burned. If you see only circles, the guide walks you through lighting and checks before you use another blank.
+- Prepare the five-ring test in Studio for recognized 25 GB HTL BD-R media. Allow 9 GiB of free space. You approve the write. Photos and reports stay on your device.
+- Check **Burn History** for drive errors and record what you saw. A successful data check alone cannot tell you whether the image is visible.
+- **Burn Disc** checks readiness and keeps advanced settings out of the way. HoloDisc blocks detected LTH discs. Auto pauses if the saved calibration changes.
+- Select a measured BD-R batch or enter measured spiral endpoints. Matching media IDs alone cannot identify the batch.
+
 ## [2.2.3] - 2026-12-14
 
 - **Windows and Linux** · HoloDisc now closes the DVD track before closing the session. This addresses the `5/72/03` error some drives reported at 100%. The fix passed simulated burns. We have not tested it on a physical Pioneer drive.

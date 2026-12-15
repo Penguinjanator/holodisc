@@ -1,5 +1,37 @@
 import Foundation
 
+/// Mac writers stream the master directly to the burner. Only the private
+/// copies of queued attachments require space on the temporary volume.
+public enum BurnPreflight {
+    public static func issue(_ project: DiscProject, drive: OpticalDrive, probe: DiscProbe? = nil) -> String? {
+        guard !drive.isVirtual else { return nil }
+        guard drive.id != 0, project.discFormat != .bdr25 || drive.kind == .bd,
+              project.discFormat != .dvdr47 || drive.kind != .cd else {
+            return "Choose a writer that supports \(project.discFormat.shortLabel)."
+        }
+        guard project.layers.contains(where: \.isVisible) else { return "Show at least one layer before burning." }
+        guard project.minimumClusters <= project.discClusters else { return "The files exceed the selected coverage." }
+        if let probe {
+            if let reason = probe.notReadyReason { return reason }
+            if probe.detectedDiscFormat != project.discFormat { return "Insert a matching blank disc." }
+            let trims = project.trimUnusedOuterMargin && project.discSpan == .full
+            let needed = (trims ? project.minimumClusters : project.discClusters) * BD.sectorsPerCluster
+            if needed > Int(probe.freeBlocks) { return "The image exceeds the disc’s free space." }
+        }
+        return nil
+    }
+
+    static func checkStorage(sizes: [Int64], available: Int64) throws {
+        var remaining = available
+        for size in sizes {
+            guard size >= 0, size <= remaining else {
+                throw BurnError.notReady("Free space on this Mac to copy the queued files.")
+            }
+            remaining -= size
+        }
+    }
+}
+
 /// A queue item is a value snapshot. Its private media directory must outlive
 /// the writer, including the last asynchronously produced batch.
 public struct PrintQueueItem: Identifiable, Sendable {
@@ -19,6 +51,7 @@ public struct PrintQueueItem: Identifiable, Sendable {
 
     public init(project: DiscProject, document: Int, drive: OpticalDrive, speed: BurnSpeed,
                 eject: Bool, calibrationData: Data?) throws {
+        if let issue = BurnPreflight.issue(project, drive: drive) { throw BurnError.notReady(issue) }
         original = project
         self.document = document
         self.drive = drive.isVirtual ? .virtualDrive(for: project.discFormat) : drive
@@ -94,6 +127,10 @@ public struct PrintQueueItem: Identifiable, Sendable {
     func preparingFiles(copy: (URL, URL) throws -> Void) throws -> Self {
         guard !prepared else { return self }
         try Task.checkCancellation()
+        let volume = try FileManager.default.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        if let bytes = volume.volumeAvailableCapacity {
+            try BurnPreflight.checkStorage(sizes: sources.map(\.size), available: Int64(bytes))
+        }
         let storage = try Files(directory: directory)
         for (index, source) in sources.enumerated() {
             try Task.checkCancellation()
@@ -121,7 +158,7 @@ public struct PrintQueueItem: Identifiable, Sendable {
             }
         }
         if let calibrationData, let key = DriveCalibrationKey(probe: probe, isVirtual: drive.isVirtual, speed: speed),
-           let profile = DriveCalibration.lookup(key, in: calibrationData)
+           let profile = DriveCalibration.lookup(key, in: calibrationData, for: snapshot.mediaPreset)
                 ?? DriveCalibration.edgeCorrection(key, project: snapshot) {
             return profile.applying(to: snapshot)
         }
@@ -147,6 +184,27 @@ public struct PrintQueueItem: Identifiable, Sendable {
         let fingerprint = [drive.vendor, drive.product, drive.revision].map(clean)
         return drive.id != 0 && fingerprint == [probe.vendor, probe.product, probe.revision].map(clean)
             && fingerprint.allSatisfy { !["", "UNKNOWN", "-", "N/A", "NONE"].contains($0) && !$0.contains("VIRTUAL") }
+    }
+
+    /// Manual printing stays available after an explicit review of unfamiliar stock.
+    public func automaticPauseReason(_ probe: DiscProbe, currentCalibration: Data? = nil) -> String? {
+        guard !drive.isVirtual, format == .bdr25 else { return nil }
+        guard probe.bdPolarity == .htl else { return "Check the package for HTL." }
+        guard let stock = probe.detectedMediaPreset else { return "Disc stock is unknown." }
+        guard stock == original.mediaPreset else { return "Disc stock differs from the design." }
+        // A queue item owns its settings. Only changes to the exact drive,
+        // firmware, MID and requested speed can invalidate its authorization.
+        if let calibrationData,
+           let key = DriveCalibrationKey(probe: probe, isVirtual: false, speed: speed) {
+            let captured = DriveCalibration.lookup(key, in: calibrationData)
+            if let currentCalibration, DriveCalibration.lookup(key, in: currentCalibration) != captured {
+                return "Calibration changed. Re-add the design to use the new settings."
+            }
+            if let captured, captured.preset != stock {
+                return "The saved calibration uses different stock."
+            }
+        }
+        return nil
     }
 
     public func accepts(_ probe: DiscProbe) -> Bool {
@@ -221,7 +279,8 @@ public struct PrintQueue: Sendable {
         return previous == current
     }
 
-    public mutating func observe(_ drive: OpticalDrive, probe: DiscProbe, allowCountdown: Bool = true) {
+    public mutating func observe(_ drive: OpticalDrive, probe: DiscProbe, allowCountdown: Bool = true,
+                                 currentCalibration: Data? = nil) {
         // A successful READ DISC INFORMATION can show the written disc even
         // when the next poll misses the empty tray. Media IDs identify stock.
         if active == nil, !drive.isVirtual, !probe.isBlank, let used = blocked[drive.id],
@@ -230,6 +289,7 @@ public struct PrintQueue: Sendable {
         }
         guard allowCountdown else { return }
         guard active == nil, automatic, let head = items.first, head.matches(drive), head.accepts(probe),
+              head.automaticPauseReason(probe, currentCalibration: currentCalibration) == nil,
               !waitingForReplacement(drive, probe: probe) else {
             resetCountdown()
             return
@@ -260,9 +320,12 @@ public struct PrintQueue: Sendable {
 
     /// Reserve a slot and retain the staged files through mastering, writes
     /// and finalization. Pending jobs remain editable during the burn.
-    public mutating func reserve(_ id: UUID, drive: OpticalDrive, probe: DiscProbe, auto: Bool) -> PrintQueueItem? {
+    public mutating func reserve(_ id: UUID, drive: OpticalDrive, probe: DiscProbe, auto: Bool,
+                                 currentCalibration: Data? = nil) -> PrintQueueItem? {
         guard active == nil, let head = items.first, head.id == id, head.matches(drive), head.accepts(probe),
-              auto ? (automatic && elapsedGrace && approved == probe.selection) : seconds == nil else { return nil }
+              auto ? (automatic && elapsedGrace && approved == probe.selection
+                      && head.automaticPauseReason(probe, currentCalibration: currentCalibration) == nil)
+                   : seconds == nil else { return nil }
         used(drive, probe: probe)
         active = head
         remove(id)

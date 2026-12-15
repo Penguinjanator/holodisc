@@ -1,3 +1,4 @@
+import { isBdPreset } from "./driveProfiles";
 import { parseObjMesh } from "@holodisc/optical/multiview";
 import type { HoloDiscLayerPayload, HoloDiscProjectPayload } from "../tauriBridge";
 import { groupFields, normalizeGroups } from "./layerGroups";
@@ -6,7 +7,7 @@ import { restoreAnimation, restoreImage, serializeAnimation, serializeImage } fr
 import { getBuiltInShapeMesh, meshToObjText } from "./studioEngine";
 import {
   parseStereoViewPreset, serializeStereoViewPreset, SHAPE_LABELS,
-  type MediaPreset, type ShapeId, type SpectralTint, type StereoProjectionMode,
+  type ShapeId, type SpectralTint, type StereoProjectionMode,
   type StudioDocument, type StudioLayer, type SymmetryMode, type TileGridConfig,
 } from "./studioTypes";
 import { normalizeTileGrid } from "./tileWall";
@@ -101,7 +102,7 @@ export function serializeDocument(doc: StudioDocument): HoloDiscProjectPayload {
     animation: serializeAnimation(doc.animation, doc.layers),
     title: doc.title,
     discFormat: doc.format === "cdr700" ? "cdr700" : doc.format === "dvdr" ? "dvdr47" : "bdr25",
-    mediaPreset: doc.format === "dvdr" ? "dvdR47" : doc.mediaPreset,
+    mediaPreset: doc.format === "dvdr" ? "dvdR47" : doc.mediaPreset === "sonyBD" ? "standard" : doc.mediaPreset,
     renderStyle: doc.renderStyle,
     discSpan: doc.span,
     lightElevationDeg: doc.lightElevationDeg,
@@ -161,6 +162,11 @@ export async function restoreDocument(loaded: HoloDiscProjectPayload, smartTrimD
   if (loaded.media?.length) {
     throw new Error("This project links to files on another computer. Open it in the app that created it.");
   }
+  // The Mac and CLI use "standard" for the desktop's historical sonyBD.
+  const stock = loaded.mediaPreset === "standard" ? "sonyBD" : (loaded.mediaPreset ?? "cmcmagBA5");
+  if (stock !== "dvdR47" && stock !== "cdR700" && !isBdPreset(stock)) {
+    throw new Error("Unknown disc preset. Select a supported disc or enter both radii in millimeters.");
+  }
   const ids = new Set<string>();
   const restoredLayers: StudioLayer[] = [];
   for (const l of loaded.layers) {
@@ -218,7 +224,7 @@ export async function restoreDocument(loaded: HoloDiscProjectPayload, smartTrimD
       loaded.discFormat === "cdr700" || loaded.mediaPreset === "cdR700"
         ? "cdr700"
         : loaded.discFormat === "dvdr47" || loaded.mediaPreset === "dvdR47" ? "dvdr" : "bdr",
-    mediaPreset: (loaded.mediaPreset as MediaPreset) || "cmcmagBA5",
+    mediaPreset: stock,
     renderStyle:
       loaded.renderStyle === "sculpted3D" || loaded.renderStyle === "crispHologram"
         ? loaded.renderStyle

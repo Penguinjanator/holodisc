@@ -46,6 +46,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
 struct ConnectionsSettingsView: View {
     @Bindable var model: StudioModel
     private let initialCategory: SettingsCategory?
+    @State private var showingBurnHistory = false
     @State private var meshyKey = ""
     @State private var gatewayKey = ""
     @State private var geminiKey = ""
@@ -266,7 +267,7 @@ struct ConnectionsSettingsView: View {
                 get: { model.project.mediaPreset },
                 set: { model.setMediaPreset($0) }
             )) {
-                ForEach(BluRayMediaPreset.allCases) { preset in
+                ForEach(model.project.mediaPreset.options) { preset in
                     Text(preset.label).tag(preset)
                 }
             }
@@ -275,6 +276,11 @@ struct ConnectionsSettingsView: View {
                 get: { model.project.trimUnusedOuterMargin },
                 set: { model.setTrimUnusedOuterMargin($0) }
             ))
+            Button("Burn History…") { showingBurnHistory = true }
+                .sheet(isPresented: $showingBurnHistory) { BurnHistoryView(model: model) }
+            LabeledContent("Disc compatibility") {
+                Link("Check drive and disc results", destination: HoloDiscLinks.compatibility)
+            }
             LabeledContent("Recommended Hardware") {
                 Link("holodisc.app/#hardware", destination: HoloDiscLinks.hardwareGuide)
             }
@@ -285,8 +291,8 @@ struct ConnectionsSettingsView: View {
 
     @ViewBuilder
     private var aboutSection: some View {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.3"
-        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "6"
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.4"
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
         Section {
             HStack(alignment: .center, spacing: 14) {
                 if let icon = AppIconManager.shared.previewImage(for: AppIconManager.shared.selected, pointSize: 56) {
@@ -534,4 +540,90 @@ private func bringStudioWindowToFront() {
         studio.makeKeyAndOrderFront(nil)
     }
     NSApp.activate(ignoringOtherApps: true)
+}
+
+
+struct BurnHistoryView: View {
+    @Bindable var model: StudioModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var expanded: UUID?
+    @State private var copied: UUID?
+    @State private var confirmClear = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Burn History").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            Text("Last 50 burns · Stored on this Mac")
+                .foregroundStyle(.secondary)
+            if model.burnHistory.entries.isEmpty {
+                ContentUnavailableView("No burns yet", systemImage: "opticaldisc")
+            } else {
+                List(model.burnHistory.entries) { entry in
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { expanded == entry.id },
+                        set: { expanded = $0 ? entry.id : nil }
+                    )) {
+                        details(entry)
+                    } label: {
+                        HStack {
+                            Text(entry.summary).fontWeight(.medium)
+                            Spacer()
+                            Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .listStyle(.inset)
+                HStack {
+                    Link("Share a result", destination: HoloDiscLinks.compatibility)
+                    Spacer()
+                    Button("Clear History…") { confirmClear = true }
+                        .confirmationDialog("Clear burn history on this Mac?", isPresented: $confirmClear) {
+                            Button("Clear History", role: .destructive) { model.clearBurnHistory() }
+                        }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 480)
+        .onAppear { expanded = model.burnHistory.entries.first?.id }
+    }
+
+    private func details(_ entry: BurnHistory.Entry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let error = entry.details.split(separator: "\n").first(where: { $0.hasPrefix("Error:") }) {
+                Text(String(error)).foregroundStyle(Theme.warn).textSelection(.enabled)
+            }
+            DisclosureGroup("Technical details") {
+                Text(entry.details)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Picker("Image", selection: Binding(
+                get: { entry.feedback },
+                set: { model.rateBurn(entry.id, $0); copied = nil }
+            )) {
+                Text("Not checked").tag(nil as BurnHistory.Feedback?)
+                ForEach(BurnHistory.Feedback.allCases, id: \.self) { result in
+                    Text(result.rawValue).tag(Optional(result))
+                }
+            }
+            if let feedback = entry.feedback {
+                Text(feedback.guidance(for: entry.format))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.secondary)
+            }
+            Button(copied == entry.id ? "Copied" : "Copy burn details") {
+                NSPasteboard.general.clearContents()
+                if NSPasteboard.general.setString(entry.report, forType: .string) { copied = entry.id }
+            }
+        }
+        .padding(.vertical, 8)
+    }
 }

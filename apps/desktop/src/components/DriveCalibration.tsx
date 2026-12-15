@@ -1,21 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { IconImage, IconDisc } from "./Icons";
 import { matchMediaId } from "@holodisc/optical/bdStock";
-import { expectedDrive, type DriveProfile, edgeCorrection, readProfile, saveProfile, validSettings } from "../lib/driveProfiles";
+import { expectedDrive, type DriveProfile, edgeCorrection, manualStock, readProfile, saveProfile, validSettings } from "../lib/driveProfiles";
+import { calibrationStep, type Observation } from "@holodisc/optical/calibrationAgent";
+import { readHistory } from "../lib/burnHistory";
 import { inspectDrivePhoto } from "@holodisc/optical/photo";
 import type { OpticalImageTag } from "../tauriBridge";
 import type { MediaPreset } from "../lib/studioTypes";
 
+type TestGuide = {
+  firstSetup?: boolean;
+  testing: boolean;
+  setTesting: (open: boolean) => void;
+  chooseTest?: () => void;
+  prepare?: () => void;
+  hint: string;
+};
+
+const checkTest = "Tilt the shiny side under one white LED. If you see five groups of spokes, take a straight-on photo and crop it to the rim. Only rings? Stop here. Don’t burn another disc or guess the trim.";
+
 export function useDriveCalibration(key: string | null, mediaPreset: MediaPreset, spiralShearTrimDeg: number, fullStereo: boolean,
-  chooseTest?: () => void, setupHint = "Select the same drive, disc type and fixed speed as the test.") {
+  guide: TestGuide, setupHint = "Select the same drive, disc type and fixed speed as the test.") {
   const [manual, setManual] = useState<string | null>(null);
   useEffect(() => { setManual(null); }, [key]);
   const [version, setVersion] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const saved = useMemo(() => {
     if (!key) return null;
-    try { return readProfile(localStorage, key); } catch { return null; }
-  }, [key, version]);
+    try { return readProfile(localStorage, key, mediaPreset); } catch { return null; }
+  }, [key, version, mediaPreset]);
   const estimate = !saved && edgeCorrection(key, {mediaPreset, spiralShearTrimDeg}, fullStereo);
   const [trial, setTrial] = useState<DriveProfile | null>(null);
   useEffect(() => { setTrial(null); }, [key, mediaPreset]);
@@ -36,7 +49,7 @@ export function useDriveCalibration(key: string | null, mediaPreset: MediaPreset
   }
   const preset = active?.mediaPreset ?? mediaPreset;
   const writer = expectedDrive(key);
-  const matches = writer && matchMediaId(writer[3]) === mediaPreset;
+  const matches = writer && (matchMediaId(writer[3]) === mediaPreset || manualStock(mediaPreset));
   const panel = (
     <section className="burn-cal-block burn-cal-card" aria-label="Drive calibration">
       <div className="field-header">
@@ -53,13 +66,13 @@ export function useDriveCalibration(key: string | null, mediaPreset: MediaPreset
             <ConfirmProfile key={JSON.stringify([key, mediaPreset, spiralShearTrimDeg])} save={(visible) => update(false, visible)} />
           </details>
         )}
-          chooseTest={chooseTest} preset={mediaPreset} hint={key && !matches
+          guide={guide} hint={key && !matches
           ? "Match the project’s media preset to the test disc first." : setupHint}
           writer={writer}
           apply={key && matches ? degrees => setTrial({
             key, mediaPreset, spiralShearTrimDeg: degrees, photoTrial: true,
           }) : undefined} />
-        {key && (saved || estimate) && <div className="burn-cal-btns">
+        {key && (saved || estimate) && <div className="burn-cal-btns burn-cal-profile">
           <span>{preset === "sonyBD" ? "Standard" : preset} · {saved ? "Saved profile" : "BP71N at 2×"}</span>
           <button type="button" className="btn btn-compact" onClick={() => setManual(active ? key : null)}>
             {active ? "Use project settings" : saved ? "Use saved settings" : "Use suggestion"}
@@ -127,15 +140,27 @@ function PhotoPicker({ reading, onPhoto }: { reading: boolean; onPhoto: (photo: 
   </>;
 }
 
-function PhotoTrial({ apply, chooseTest, preset, hint, writer, manualSettings }: {
+function PhotoTrial({ apply, guide, hint, writer, manualSettings }: {
   manualSettings: React.ReactNode;
-  writer?: ReturnType<typeof expectedDrive>; apply?: (degrees: number) => void; chooseTest?: () => void; preset: MediaPreset; hint: string;
+  writer?: ReturnType<typeof expectedDrive>; apply?: (degrees: number) => void; guide: TestGuide; hint: string;
 }) {
-  const [testing, setTesting] = useState(false);
+  const { testing, setTesting, chooseTest, prepare } = guide;
   const [reading, setReading] = useState(false);
   const [degrees, setDegrees] = useState<number | null>(null);
   const [message, setMessage] = useState("");
+  const [observation, setObservation] = useState<Observation | null>(guide.firstSetup ? "start" : null);
+  const receipt = useMemo(() => observation === "failed" || observation === "still"
+    ? readHistory().find(r => observation === "failed" ? /^Error: /m.test(r.report) : r.completed && r.format === "bdr")
+    : undefined, [observation]);
+  const step = observation && calibrationStep(observation, receipt?.report);
+  function guideTo(next: Observation | null) {
+    setTesting(false);
+    setDegrees(null);
+    setMessage("");
+    setObservation(next);
+  }
   async function inspect(file: File) {
+    setObservation(null);
     setTesting(false);
     setReading(true);
     setDegrees(null);
@@ -145,6 +170,7 @@ function PhotoTrial({ apply, chooseTest, preset, hint, writer, manualSettings }:
       if ("status" in report) {
         const trial = report.trial;
         setDegrees(trial?.trimDegrees ?? null);
+        if (!trial) setObservation("retake");
         setMessage(trial
           ? `Estimated bend from 31.5 to 38.5 mm · ${trial.beforeDegrees}° → ${trial.afterDegrees}°. The rim is unverified.`
           : report.message);
@@ -153,27 +179,52 @@ function PhotoTrial({ apply, chooseTest, preset, hint, writer, manualSettings }:
         setMessage(`Check group ${report.bars} under a small white light. The rim is unverified.`);
       }
     } catch (error) {
+      setObservation("retake");
       setMessage(error instanceof Error ? error.message : "Could not read the photo.");
     } finally { setReading(false); }
   }
   return <>
-    <div className="burn-cal-btns">
+    {step ? <div className="burn-cal-guide burn-cal-assistant">
+      {receipt && <details>
+        <summary>{observation === "failed" ? "Last failed burn" : "Last completed BD-R"} · {new Date(receipt.when).toLocaleString()}</summary>
+        <pre style={{whiteSpace: "pre-wrap", userSelect: "text"}}>{receipt.report}</pre>
+      </details>}
+      <strong role="status">{step.prompt}</strong>
+      <div className="burn-cal-btns">
+        {step.actions.map(({ id, label }) => id === "photo"
+          ? <PhotoPicker key={id} reading={reading} onPhoto={inspect} />
+          : <button key={id} className="btn btn-compact" type="button" onClick={() => {
+              if (id === "check") { setObservation(null); setTesting(true); }
+              else guideTo(id);
+            }}>{label}</button>)}
+        <button type="button" className="btn btn-compact" onClick={() => guideTo(observation === "start" ? null : "start")}>
+          {observation === "start" ? "Close guide" : "Start over"}
+        </button>
+      </div>
+    </div> : <div className="burn-cal-btns">
+      <button type="button" className="btn btn-compact btn-primary" disabled={reading} onClick={() => guideTo("start")}>Guide me</button>
       <PhotoPicker reading={reading} onPhoto={inspect} />
       <button type="button" className="btn btn-compact" aria-expanded={testing} disabled={reading}
-        onClick={() => setTesting(!testing)}><IconDisc aria-hidden="true" />{testing ? "Hide test" : "New test"}</button>
-    </div>
+        onClick={() => { setDegrees(null); setMessage(""); setTesting(!testing); }}><IconDisc aria-hidden="true" />{testing ? "Hide test" : "New test"}</button>
+    </div>}
     {testing ? <div className="burn-cal-guide">
-      <p>Use one blank BD-R for the five-ring test. Choose a fixed write speed.</p>
-      {chooseTest ? <button type="button" className="btn btn-compact" onClick={chooseTest}>Choose test or parallax ISO…</button>
-        : <span>{hint}</span>}
+      <span role="status">{guide.hint}</span>
+      {prepare && <button type="button" className="btn btn-compact btn-primary" onClick={prepare}>Prepare test…</button>}
       <details>
-        <summary>Create a test ISO with the CLI</summary>
-        <code>npm run holodisc -- drive-test --stock {preset === "sonyBD" ? "standard" : preset} --out test.iso</code>
+        <summary>Advanced</summary>
+        <div className="burn-cal-guide">
+          {chooseTest ? <button type="button" className="btn btn-compact" onClick={chooseTest}>Choose ISO…</button>
+            : <span>{hint}</span>}
+          {import.meta.env.MODE === "nightly" && <details>
+            <summary>Reference lines</summary>
+            <code>node holodisc-nightly.mjs reference-lines --out reference.iso</code>
+            <p>Burn this ISO to a blank HTL BD-R. Open the photo in Reference Lines.html.</p>
+          </details>}
+          {manualSettings}
+        </div>
       </details>
-      <p>After the burn, photograph the disc straight on. Crop to the rim and import the photo here.</p>
-      {manualSettings}
     </div> : <>
-      {!message && !reading && <span>Use a square photo of the five-ring BD-R test. Crop to the rim.</span>}
+      {!step && !message && !reading && <span>Look for five groups of spokes. Only rings? Stop and choose Guide me. The Spiral Calibration template uses a different pattern.</span>}
       <p role="status">{message}</p>
       {degrees !== null && <div className="burn-cal-result">
         <strong>Suggested correction · {degrees}°</strong>
@@ -232,13 +283,12 @@ export function RecordDriveTest({ result, verificationTrim }: { result: DriveTes
   const sixBars = trim === "verify" && verificationTrim !== undefined;
   return (
     <div className="burn-cal-block">
-      <span>Compare the five solid rings and three brightness steps under one small white light. Tilt and rotate the disc.</span>
+      <span>{checkTest}</span>
       {result.key && <>
         {verificationTrim !== undefined ?
           <span>Check the six extra bars between groups 1 and 2. Leave the profile unsaved if they curve.</span> :
           <div className="burn-cal-btns">
             <PhotoPicker reading={reading} onPhoto={recommend} />
-            <span>Photograph the disc straight on and crop to the rim.</span>
           </div>}
         <label>Or choose the straightest group by bar count.{" "}
           <select disabled={reading} value={trim} onChange={(e) => { setTrim(e.target.value); setMessage(""); }}>

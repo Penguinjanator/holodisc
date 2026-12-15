@@ -130,6 +130,8 @@ export function ActivityQueueDrawer({
     void tick;
     if (showNext) {
       if (countdown !== null) return `Prints in ${countdown} s · ${queuedCount}`;
+      if (printQueue.status.startsWith("Auto paused")) return queuedCount + " · Auto paused";
+      if (expanded) return queuedCount;
       return [queuedCount, printQueue.auto ? "Auto on" : "Auto off", printQueue.status].filter(Boolean).join(" · ");
     }
     if (hasBurnSession) {
@@ -267,7 +269,7 @@ export function ActivityQueueDrawer({
                       Auto
                     </label>
                     <span className="print-queue-status" title={printQueue.status}>
-                      {burnActive ? queuedCount : printQueue.status || (next.isVirtual ? "Virtual drive" : "")}
+                      {burnActive ? queuedCount : countdown !== null ? null : printQueue.status.replace(/^Auto paused\. /, "") || (next.isVirtual ? "Virtual drive" : "")}
                     </span>
                   </div>
                   <ol className="print-queue-list" aria-label="Queued designs">

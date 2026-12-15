@@ -1,8 +1,30 @@
 # Optical tests on macOS, Windows and Linux
 
-Use Node.js 24 and run `npm install --ignore-scripts` in the open-source checkout.
-Generate an ISO locally. Select it in the burn sheet and confirm the drive.
-Each write requires its own blank disc. The normal project path keeps its stereo encoder.
+Open **Drive calibration → Guide me** in Studio. Select what you see.
+If you have a five-ring BD-R, start with that disc. Tilt the shiny side
+under one small white LED. Only circles? Keep the disc and check the matching
+report in Burn History before trying another blank.
+
+For a new test, select **I haven’t made a test**. Studio checks the drive
+and offers to prepare the image for recognized media. Allow 9 GiB of free
+space. Review the drive and speed before you confirm the write. You can
+import an existing photo without a blank disc. Guidance, reports and photos
+stay on your device. The guide cannot start a write or save a profile.
+
+## Check a job and review the result
+
+Studio checks the writer, disc, available space and artwork before a physical
+burn. Mac streams the image and needs space for queued file copies. Windows
+and Linux check the staging volume when they need a temporary image.
+
+Auto pauses if it cannot match the BD-R stock or if the relevant saved
+calibration changes. Check the disc and settings before starting manually.
+Remove the queued job and add it again to capture a new calibration.
+
+Open **Burn History** in Settings to review the last 50 physical attempts.
+Record what you see to get advice for a missing image, curved lines or
+ghosting. These results stay on this device. A successful data check alone
+cannot tell you how the artwork looks.
 
 ## Compare speeds
 
@@ -19,8 +41,18 @@ test to check contrast and find a spiral adjustment on one blank, unformatted
 25 GB BD-R. It uses 8 GiB and ends near a radius of 39 mm. The remaining
 space is outside the test. Use a new disc for the artwork.
 
+### Optional command line
+
+Use Node.js 24 and run `npm install --ignore-scripts` in the open-source checkout.
+
 1. Choose a starting preset. For CMCMAG BA5, use the example below. For
    unknown media such as VERBAT IMe, try `standard` as an unverified baseline.
+   Check the hub before selecting a batch preset. Only use `verbatIMeBX6A031`
+   for the [reported Verbatim MK-BX6A031 S-0824 batch](https://github.com/blosmo/holodisc/issues/5).
+   Media ID alone cannot distinguish batches. Its measured radii are equivalent to
+   `--stock 23.985465,57.972866`. For another measured batch, enter the inner
+   and outer radii in mm (23.9–24.1 and 57.9–58.1, up to nine decimal places).
+   These are spiral endpoints, not the artwork margins or a photo trim.
    Other options are `verbatimHTL`, `verbatimMKM` and `ritekHTL`.
 2. Run the first command to see the test layout. Run the second to make the
    ISO. Allow at least 8.25 GiB of free space on a volume with hard links.
@@ -48,8 +80,7 @@ npm run holodisc -- drive-test --stock cmcmagBA5 --out test.iso
 | 4 | 0° |
 | 5 | +6° |
 
-If all the rings look alike, check the light and try a different disc type
-before another full burn. If the rings differ but no group looks straight,
+If all the rings look alike, check the light and the burn report first. If the rings differ but no group looks straight,
 leave the profile unsaved. A file check cannot confirm visible contrast.
 This test does not measure parallax or verify the outer rim.
 

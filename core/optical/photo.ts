@@ -328,3 +328,5 @@ function measureWideDrift(pixels: Uint8Array, size: number) {
     message,
   };
 }
+
+export { calibrationStep } from "./calibrationAgent";

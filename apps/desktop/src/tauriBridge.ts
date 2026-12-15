@@ -1,9 +1,10 @@
+import { matchMediaId } from "@holodisc/optical/bdStock";
 /**
  * Typed bridge to Tauri v2 Rust native SCSI (Win32 SPTI / Linux SG_IO) & project commands,
  * with a clean Virtual Dry-Run fallback when previewed in a regular browser.
  */
 
-import { expectedDrive } from "./lib/driveProfiles";
+import { expectedDrive, isBdPreset } from "./lib/driveProfiles";
 import type { CurvedTextSpecPayload, MediaPreset, ProjectRelief } from "./lib/studioTypes";
 import type { AnimationMode, IlluminantKind, MotionPreset } from "./lib/opticalParity";
 
@@ -49,6 +50,7 @@ export interface DiscProbe {
   ready: boolean;
   profile: number;
   profileName: string;
+  bdPolarity?: "lth" | "htl" | null;
   detectedFormat: "bdr" | "dvdr" | "cdr700" | null;
   discStatus: number;
   isBlank: boolean;
@@ -72,6 +74,9 @@ export interface DiscProbe {
 export type BurnSpeed = "x2" | "x4" | "x6" | "x8" | "max";
 
 export interface BurnProgress {
+  historyId?: string | null;
+  /** Last native phase before the command rejected. */
+  failedAt?: BurnProgress["stage"];
   /** The drive acknowledged ejection. A successful write alone is insufficient. */
   ejected?: boolean;
   /** Captured at submission, before the user can change the selected drive. */
@@ -163,7 +168,7 @@ export interface HoloDiscProjectPayload {
   schemaVersion?: number;
   title: string;
   discFormat: "bdr25" | "dvdr47" | "cdr700";
-  mediaPreset: "cmcmagBA5" | "verbatimHTL" | "verbatimMKM" | "ritekHTL" | "sonyBD" | "dvdR47" | "cdR700";
+  mediaPreset: MediaPreset | "standard";
   renderStyle: "stereoParallax3D" | "sculpted3D" | "crispHologram" | "flat2D";
   discSpan: "lab" | "band" | "track" | "ring" | "quickRing" | "halfDisc" | "full";
   lightElevationDeg: number;
@@ -331,8 +336,12 @@ export async function cancelBurn(): Promise<void> {
   await tauriInvoke<void>("cancel_burn");
 }
 
-export async function createIsoStream(path = ""): Promise<string> {
-  return tauriInvoke<string>("create_iso_stream", { path });
+export async function stagingFreeBytes(): Promise<number> {
+  return tauriInvoke<number>("staging_free_bytes");
+}
+
+export async function createIsoStream(path = "", sizeBytes?: number): Promise<string> {
+  return tauriInvoke<string>("create_iso_stream", { path, sizeBytes });
 }
 
 export async function writeIsoChunk(path: string, chunk: Uint8Array): Promise<void> {
@@ -412,7 +421,7 @@ export async function burnIsoFile(
 }
 
 type ParallaxTag = "HD_FP_EXPERIMENT" | "HD_FP_CAL" | "HD_FP_RADIAL";
-export type OpticalImageTag = MediaPreset | ParallaxTag | `${MediaPreset}#${number}`;
+export type OpticalImageTag = "HD_REF_LINES" | MediaPreset | ParallaxTag | `${MediaPreset}#${number}`;
 
 function isParallaxTag(tag: OpticalImageTag): tag is ParallaxTag {
   return tag.startsWith("HD_FP_");
@@ -420,12 +429,18 @@ function isParallaxTag(tag: OpticalImageTag): tag is ParallaxTag {
 
 export function opticalImageInfo(tag: OpticalImageTag): {
   parallax: boolean;
+  reference?: boolean;
   mediaPreset: MediaPreset;
   verificationTrim?: number;
   label: string;
   clusters: number;
   viewing?: string;
 } {
+  if (import.meta.env.MODE === "nightly" && tag === "HD_REF_LINES") {
+    return { parallax: false, reference: true, mediaPreset: "cmcmagBA5", clusters: 381856,
+      label: "Reference lines · 23.31 GiB",
+      viewing: "Open Reference Lines.html in the Nightly tools. Import a straight-on photo cropped to the outer rim." };
+  }
   if (isParallaxTag(tag)) {
     const base = { parallax: true, mediaPreset: "cmcmagBA5" as const };
     if (tag === "HD_FP_CAL")
@@ -440,7 +455,7 @@ export function opticalImageInfo(tag: OpticalImageTag): {
   }
   // Native code retains the complete tag for a second check on the open ISO.
   const [stock, check, extra] = tag.split("#");
-  if (extra !== undefined || !["sonyBD", "cmcmagBA5", "verbatimHTL", "verbatimMKM", "ritekHTL"].includes(stock))
+  if (extra !== undefined || !isBdPreset(stock))
     throw new Error("Unsupported drive test.");
   const base = { parallax: false, mediaPreset: stock as MediaPreset, label: "HD_DRIVE_TEST · 8 GiB", clusters: 131072 };
   if (check === undefined) return base;
@@ -450,23 +465,24 @@ export function opticalImageInfo(tag: OpticalImageTag): {
   return { ...base, verificationTrim, label: `${base.label} · Six check bars at ${verificationTrim}°` };
 }
 
-export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: string | null) {
+export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: string | null, preparedPath?: string) {
   if (!isTauriRuntime()) return null;
   const { open, confirm } = await import("@tauri-apps/plugin-dialog");
-  const path = await open({ multiple: false, directory: false, filters: [{ name: "HoloDisc", extensions: ["iso"] }] });
+  const path = preparedPath ?? await open({ multiple: false, directory: false, filters: [{ name: "HoloDisc", extensions: ["iso"] }] });
   if (typeof path !== "string") return null;
   const tag = await tauriInvoke<OpticalImageTag>("inspect_drive_test", { path });
   const image = opticalImageInfo(tag);
   if (image.parallax && expectedDrive(key)?.[3] !== "CMCMAG BA5") {
     throw new Error("This image needs CMCMAG BA5 media.");
   }
+  if (preparedPath && (image.parallax || image.mediaPreset !== matchMediaId(expectedDrive(key)?.[3] ?? "")))
+    throw new Error("The test does not match the detected disc.");
   const approved = await confirm(
     `This permanently uses one blank BD-R.
 
-${image.label}${image.viewing ? "\n" + image.viewing : ""}
-${path}
+${preparedPath ? "Five-ring test · 8 GiB" : image.label + (image.viewing ? "\n" + image.viewing : "") + "\n" + path}
 ${drive} · ${speed} · ${image.mediaPreset === "sonyBD" ? "Standard" : image.mediaPreset}`,
-    { title: "Burn ISO", kind: "warning", okLabel: "Burn disc", cancelLabel: "Cancel" },
+    { title: preparedPath ? "Burn test disc?" : "Burn ISO", kind: "warning", okLabel: "Burn disc", cancelLabel: "Cancel" },
   );
   return approved ? { path, tag, ...image } : null;
 }

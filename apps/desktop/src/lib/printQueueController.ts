@@ -1,6 +1,6 @@
 import { useLayoutEffect, useReducer, useRef, useState } from "react";
 import {
-  isTauriRuntime, listDrives, probeDrive, releaseQueueFiles, snapshotQueueFiles,
+  isTauriRuntime, listDrives, probeDrive, stagingFreeBytes, releaseQueueFiles, snapshotQueueFiles,
   type BurnProgress, type BurnSpeed, type DiscProbe, type OpticalDrive,
 } from "../tauriBridge";
 import {
@@ -32,6 +32,7 @@ export function usePrintQueue(options: Options): PrintQueueControls & { ejected:
       const drive = (await listDrives()).find(item => item.id === id);
       return { drive, probe: drive && !drive.isVirtual ? await probeDrive(id) : null };
     },
+    freeBytes: stagingFreeBytes,
     submit: (job, probe) => current.current.submit(job, probe),
     release: token => { void releaseQueueFiles(token).catch(current.current.report); },
     changed: () => { if (mounted.current) update(); },
@@ -67,7 +68,7 @@ export function usePrintQueue(options: Options): PrintQueueControls & { ejected:
   }, [queue, queue.auto, selected, paused, busy]);
 
   const addHint = !isTauriRuntime() ? "Open HoloDisc Desktop to queue a print."
-    : !image || image.emptyDvd ? "Check the project before adding it."
+    : !image || image.emptyArtwork ? "Check the project before adding it."
     : !drive || !identifiedDrive(drive, image.doc.format) ? "Select a drive."
     : queue.jobs.length >= queueLimit ? "The queue is full." : undefined;
   const autoHint = !head ? "Add a project first." : head.drive.isVirtual ? "Auto needs a physical drive."

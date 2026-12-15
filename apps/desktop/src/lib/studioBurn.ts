@@ -52,8 +52,14 @@ export function planStudioImage(input: ImageSource) {
     mediaPlan = planIso({ ...options, media: sizes });
   }
   const preview = burnPreviewLayout(doc, field, plan, mediaPlan);
-  const emptyDvd = doc.format === "dvdr" && !mediaPlan.mediaRegion && !field.field.some(value => value >= 0.05);
-  return { ...input, plan, mediaPlan, preview, emptyDvd };
+  // An animated Blu-ray can begin on a dark frame. Do not mistake its
+  // static preview for the entire multiview image.
+  const motion = doc.format === "bdr" && (doc.animation?.mode ?? "static3D") !== "static3D";
+  const hasArtwork = doc.layers.some(layer => layer.isVisible) &&
+    (motion || field.field.some(value => value >= (doc.format === "dvdr" ? 0.05 : 0.5 / 255)));
+  const emptyArtwork = !hasArtwork && !mediaPlan.mediaRegion;
+  const emptyDvd = doc.format === "dvdr" && emptyArtwork;
+  return { ...input, plan, mediaPlan, preview, emptyDvd, emptyArtwork, hasArtwork };
 }
 
 export type StudioImage = ReturnType<typeof planStudioImage>;

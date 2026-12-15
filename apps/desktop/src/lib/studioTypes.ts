@@ -1,3 +1,4 @@
+import type { BdStock } from "@holodisc/optical/bdStock";
 import { CD_EFFECT_DESCRIPTION } from "@holodisc/optical/cd";
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import type { AnimationConfig, AnimationMode } from "./opticalParity";
@@ -20,7 +21,7 @@ export type ShapeId =
   | "icosahedron";
 
 export type RenderStyle = "stereoParallax3D" | "sculpted3D" | "crispHologram";
-export type MediaPreset = "cmcmagBA5" | "verbatimHTL" | "verbatimMKM" | "ritekHTL" | "sonyBD" | "dvdR47" | "cdR700";
+export type MediaPreset = Exclude<BdStock, "standard"> | "sonyBD" | "dvdR47" | "cdR700";
 export type StereoViewPreset = "continuousFullBand8" | "ultraBrightPair" | "balancedStereo4" | "narrowband532";
 // The project format names the number of views. The Studio control names the light.
 export function parseStereoViewPreset(value: unknown): StereoViewPreset | undefined {

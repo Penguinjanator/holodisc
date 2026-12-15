@@ -359,14 +359,14 @@ enum StudioE2EHarness {
         // Wait briefly for window & AppDelegate setup to finish.
         try? await Task.sleep(for: .milliseconds(500))
 
-        // 1. Studio window + bundle icon + v2.2.3 metadata
+        // 1. Studio window + bundle icon + v2.2.4 metadata
         await record("window-and-bundle") {
             let hasWindow = NSApp.windows.contains { $0.isVisible && $0.frame.width > 500 }
             try assertTrue(hasWindow, "Main HoloDisc window did not become visible")
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
             let iconName = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconName") as? String ?? ""
             if Bundle.main.bundleURL.pathExtension == "app" {
-                try assertTrue(version == "2.2.3", "Expected CFBundleShortVersionString 2.2.3, got \(version)")
+                try assertTrue(version == "2.2.4", "Expected CFBundleShortVersionString 2.2.4, got \(version)")
                 try assertTrue(iconName == "HoloDisc", "Expected CFBundleIconName HoloDisc, got \(iconName)")
                 let assetsCar = Bundle.main.resourceURL?.appending(path: "Assets.car").path ?? ""
                 try assertTrue(FileManager.default.fileExists(atPath: assetsCar), "Missing Icon Composer Assets.car")
@@ -443,6 +443,14 @@ enum StudioE2EHarness {
                 let displayMatched = model.displayedBurnDrive == other
                 model.selectDrive(.virtualDryRun)
                 let virtual = try await model.burner.probe(.virtualDryRun)
+                let ready = BurnSheetView.readySummary(virtual, format: .bdr25, issue: nil)
+                var unsupported = virtual
+                unsupported.bdPolarity = .lth
+                try assertTrue(ready?.contains(virtual.profileName) == true &&
+                               BurnSheetView.readySummary(virtual, format: .dvdr47, issue: nil) == nil &&
+                               BurnSheetView.readySummary(virtual, format: .bdr25, issue: "No artwork") == nil &&
+                               BurnSheetView.readySummary(unsupported, format: .bdr25, issue: nil) == nil,
+                               "Burn setup showed a misleading disc readiness summary")
                 let previous = model.drives
                 model.drives = [other, .virtualDryRun]
                 model.driveProbe = virtual

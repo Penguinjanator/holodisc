@@ -1889,6 +1889,7 @@ public enum DiscDesignEngine {
     }
 
     public static func mediaPreset(named raw: String) -> BluRayMediaPreset? {
+        if raw.contains(",") { return BluRayMediaPreset(rawValue: raw) }
         let key = DiscAgentText.key(raw)
         if let exact = BluRayMediaPreset.allCases.first(where: {
             DiscAgentText.key($0.rawValue) == key || DiscAgentText.key($0.label) == key

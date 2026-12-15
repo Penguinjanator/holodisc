@@ -120,6 +120,8 @@ test("warns before burning the reported combinations without blacklisting other 
   const buffalo = sheet("Optical Drive", "VERBAT IMe");
   expect(buffalo).toContain("No verified preset");
   expect(buffalo).not.toContain("Auto-Match");
+  expect(sheet("Archgon", "VERBAT-IMe-000")).toContain("MK-BX6A031 S-0824");
+  expect(sheet("Archgon", "VERBAT IMf")).not.toContain("Check the hub");
   expect(sheet("BD-RW BDR-UD03", "CMCMAG/BA5/0")).toContain("no visible image");
   expect(sheet("BP71N", "CMCMAG BA5")).not.toContain("calibration rings");
   expect(sheet("Optical Drive", "VERBAT IMf")).toContain("Match spiral calibration to Verbatim HTL");
@@ -161,6 +163,10 @@ test("the drive test records only a completed test with the captured identity, e
     expect(html).not.toContain('type="file"');
   }
   if (import.meta.env.MODE === "nightly") {
+    const reference = render("completed", null, "HD_REF_LINES");
+    expect(reference).toContain("Reference Lines.html");
+    expect(reference).not.toContain("straightest group");
+    expect(opticalImageInfo("HD_REF_LINES")).toMatchObject({ reference: true, parallax: false, clusters: 381856 });
     const radial = render("completed", null, "HD_FP_RADIAL");
     expect(radial).toContain("Center a 532 nm point light 530 mm above the disc.");
     expect(radial).not.toContain("Project white light");
@@ -171,6 +177,7 @@ test("the drive test records only a completed test with the captured identity, e
     expect(render("completed", null, "HD_FP_EXPERIMENT")).toContain("60 mm to the right of center");
     expect(render("completed", null, "HD_FP_CAL")).not.toContain("532 nm");
   } else {
+    expect(() => opticalImageInfo("HD_REF_LINES")).toThrow(/Unsupported/);
     expect(() => opticalImageInfo("HD_FP_RADIAL")).toThrow(/Unsupported/);
     expect(render("completed", null, "HD_FP_EXPERIMENT")).toContain("Project white light");
   }

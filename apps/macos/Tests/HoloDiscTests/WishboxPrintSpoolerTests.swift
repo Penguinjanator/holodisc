@@ -135,7 +135,7 @@ struct WishboxPrintSpoolerTests {
                 selectedDisc: ready ? .init(vendor: "Mock", product: "Writer", revision: "1",
                                             profile: dvd ? 0x11 : 0x41,
                                             mediaID: dvd ? nil : "CMCMAG BA5",
-                                            freeBlocks: dvd ? 2_295_104 : 12_219_392) : nil,
+                                            freeBlocks: dvd ? 2_295_104 : 12_219_392, bdPolarity: dvd ? nil : .htl) : nil,
                 driveName: "Mock BD-R Drive",
                 mediaReady: ready,
                 mediaKind: ready ? kind : "none",

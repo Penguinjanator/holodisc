@@ -1,3 +1,5 @@
+import { matchMediaId } from "@holodisc/optical/bdStock";
+import { stagingBytes, storageIssue } from "./burnPreflight";
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import type { BurnProgress, BurnSpeed, DiscProbe, OpticalDrive } from "../tauriBridge";
 import { edgeCorrection, profileKey, readProfile, snapshotDriveProfiles, type DriveProfile } from "./driveProfiles";
@@ -59,6 +61,8 @@ export type PrintJob = Pick<StudioImage, "doc" | "clusters" | "dvdFrame" | "medi
   profile?: DriveProfile;
   profiles?: ReadonlyMap<string, DriveProfile>;
   blocks: number;
+  hasArtwork: boolean;
+  savedAtQueue?: boolean;
   copying: boolean;
   token?: string;
 };
@@ -77,10 +81,12 @@ export function printJob(id: string, image: StudioImage, drive: OpticalDrive, pr
   const speed = sheetSpeed ?? effectiveWriteSpeed(defaultSpeed, speeds(doc.format, defaultSpeed, drive, probe));
   const key = doc.format === "bdr" ? profileKey(drive, probe, speed) : null;
   let profile = sheetProfile;
+  let saved = null;
+  if (key) {
+    try { saved = readProfile(localStorage, key, doc.mediaPreset); } catch { /* Auto rechecks storage. */ }
+  }
   // The sheet can explicitly opt out of a saved calibration.
   if (!sheetSpeed && key) {
-    let saved = null;
-    try { saved = readProfile(localStorage, key); } catch { /* Storage unavailable. */ }
     profile = saved ?? edgeCorrection(key, doc, doc.span === "full" && doc.renderStyle === "stereoParallax3D") ?? undefined;
   }
   return {
@@ -88,8 +94,9 @@ export function printJob(id: string, image: StudioImage, drive: OpticalDrive, pr
     mediaFiles: mediaFiles.map(file => ({ ...file })), diskMixtapeFiles: diskMixtapeFiles.map(file => ({ ...file })),
     speed, ejectAfter, profile: profile && { ...profile },
     profiles: !key && !drive.isVirtual && speed !== "max" && doc.format === "bdr"
-      ? snapshotDriveProfiles(drive, speed) : undefined,
+      ? snapshotDriveProfiles(drive, speed, doc.mediaPreset) : undefined,
     drive: { ...drive }, driveName: drive.displayName, isVirtual: drive.isVirtual,
+    hasArtwork: image.hasArtwork, savedAtQueue: !!saved,
     blocks: Math.ceil(image.plan.totalBytes / 2048), copying: diskMixtapeFiles.length > 0,
   };
 }
@@ -130,9 +137,9 @@ export function selectedForJob(job: PrintJob, drive?: OpticalDrive) {
     && drive.id.startsWith("virtual://") && identifiedDrive(job.drive, job.format));
 }
 
-export function blankForJob(job: PrintJob, probe: DiscProbe) {
+export function blankForJob(job: Pick<PrintJob, "drive" | "format" | "blocks" | "speed" | "profile">, probe: DiscProbe) {
   const { drive, format, blocks, speed, profile } = job;
-  return !drive.isVirtual && identifiedDrive(drive, format) && probe.ready && !probe.warning &&
+  return !drive.isVirtual && identifiedDrive(drive, format) && probe.ready && !probe.warning && probe.bdPolarity !== "lth" &&
     probe.vendor === drive.vendor && probe.product === drive.product && probe.revision === drive.revision &&
     probe.isBlank && probe.discStatus === 0 && probe.detectedFormat === format && profiles[format].includes(probe.profile) &&
     probe.zeroSpareAreas && probe.trackStartLba === 0 && probe.nwaValid === true && probe.nextWritableAddress === 0 &&
@@ -143,7 +150,33 @@ export function blankForJob(job: PrintJob, probe: DiscProbe) {
     (!profile || profileKey(drive, probe, speed) === profile.key);
 }
 
+const calibrationPause = "Auto paused. Saved calibration changed. Review and requeue.";
+
+export function autoPause(job: PrintJob, probe: DiscProbe): string | null {
+  if (!job.hasArtwork) return "Auto paused. Files only. Use Print Next to confirm.";
+  if (job.format !== "bdr") return null;
+  const matched = matchMediaId(probe.mediaId ?? "");
+  if (probe.bdPolarity !== "htl" || !matched || matched !== job.doc.mediaPreset) {
+    return "Auto paused. Check disc and preset, then choose Print Next.";
+  }
+  const key = profileKey(job.drive, probe, job.speed);
+  if (!key) return "Auto paused. Choose a fixed write speed or use Print Next.";
+  if (job.profile && (job.profile.key !== key || job.profile.mediaPreset !== matched || job.profile.photoTrial))
+    return calibrationPause;
+  // A profile may have been removed or replaced while a different window
+  // had the queue open. Recheck at every poll, including the final probe.
+  try {
+    const raw = localStorage.getItem(key);
+    const saved = readProfile({ getItem: () => raw }, key, job.doc.mediaPreset);
+    if ((raw !== null && !saved) || !!saved !== !!(job.savedAtQueue || job.profiles?.has(key)) ||
+        (saved && (saved.mediaPreset !== matched || saved.spiralShearTrimDeg !== job.profile?.spiralShearTrimDeg)))
+      return calibrationPause;
+  } catch { return calibrationPause; }
+  return null;
+}
+
 type QueueIO = {
+  freeBytes: () => Promise<number>;
   selected: () => OpticalDrive | undefined;
   available: () => boolean;
   inspect: (id: string) => Promise<{ drive?: OpticalDrive; probe: DiscProbe | null }>;
@@ -239,7 +272,10 @@ export class PrintQueue {
       this.io.changed();
     }
     try {
-      const { drive, probe } = await this.io.inspect(job.drive.id);
+      const required = stagingBytes(job.format, job.isVirtual, !!job.mediaFiles.length, job.blocks * 2048);
+      const [{ drive, probe }, free] = await Promise.all([
+        this.io.inspect(job.drive.id), required ? this.io.freeBytes().catch(() => null) : null,
+      ]);
       if (this.generation !== generation) return;
       if (!this.io.available() || !selectedForJob(job, this.io.selected()) || !matchesWriter(job, drive)) {
         this.arm(false, "Check the selected drive.");
@@ -250,7 +286,9 @@ export class PrintQueue {
         this.reset("Check the drive and try again.");
         return;
       }
-      const signature = probe && JSON.stringify([probe.profile, probe.mediaId, probe.freeBlocks, probe.capacityBlocks]);
+      const spaceError = storageIssue(required, free);
+      if (spaceError) return this.arm(false, spaceError);
+      const signature = probe && JSON.stringify([probe.profile, probe.mediaId, probe.bdPolarity, probe.freeBlocks, probe.capacityBlocks]);
       if (!job.drive.isVirtual) {
         if (probe && (probe.vendor !== job.drive.vendor || probe.product !== job.drive.product || probe.revision !== job.drive.revision)) {
           this.arm(false, "Check the selected drive.");
@@ -259,6 +297,10 @@ export class PrintQueue {
         if (probe && !probe.ready && !probe.isBlank && ([1, 2].includes(probe.discStatus) ||
             (probe.profile === 0 && probe.warning?.includes("0x0000")))) {
           this.used.delete(job.drive.id);
+        }
+        if (!manual && probe?.isBlank && probe.detectedFormat === job.format && (probe.ready || probe.bdPolarity === "lth")) {
+          const paused = autoPause(applyQueuedProfile(job, probe), probe);
+          if (paused) return this.arm(false, probe.bdPolarity === "lth" ? "Auto paused. Use a single-layer 25 GB HTL BD-R." : paused);
         }
         if (!probe || !signature || !blankForJob(job, probe)) {
           const message = probe?.warning || `Insert a matching blank ${medium[job.format]}.`;

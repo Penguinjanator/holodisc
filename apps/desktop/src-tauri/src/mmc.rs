@@ -530,6 +530,36 @@ pub fn parse_track_information(response: &[u8]) -> TrackInformation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BdPolarity {
+    Htl,
+    Lth,
+}
+
+/// READ DISC STRUCTURE, BD format 00h. In a single-layer BD-R DI unit,
+/// byte 15 bit 0 is the recorded-mark polarity (byte 14 is push-pull).
+/// Ignore incomplete, conflicting or unfamiliar units. Never infer from MID.
+pub fn parse_bd_polarity(response: &[u8]) -> Option<BdPolarity> {
+    let declared = usize::from(u16::from_be_bytes(response.get(..2)?.try_into().ok()?)) + 2;
+    let mut polarity = None;
+    for unit in response.get(4..declared.min(response.len()))?.chunks_exact(112) {
+        if &unit[..2] != b"DI" || &unit[8..11] != b"BDR" || unit[12] != 0x12 {
+            continue;
+        }
+        let value = match unit[15] {
+            0 => BdPolarity::Htl,
+            1 => BdPolarity::Lth,
+            _ => return None,
+        };
+        if polarity.is_some_and(|previous| previous != value) {
+            return None;
+        }
+        polarity = Some(value);
+    }
+    polarity
+}
+
 /// Parses the BD-R/BD-RE manufacturer + media-type ID (e.g. `"CMCMAG BA5"`, `"VERBAT IMf"`, `"RITEK BR3"`)
 /// from a `READ DISC STRUCTURE` (`0xAD`, Media Type `0x01`, Format `0x00`) response.
 pub fn parse_bd_disc_media_id(response: &[u8]) -> Option<String> {
@@ -690,20 +720,20 @@ impl SenseCode {
     }
 
     pub fn message(self) -> String {
-        match (self.key, self.asc, self.ascq) {
-            (0x02, 0x3A, _) => "No disc in drive".to_string(),
-            (0x02, 0x04, 0x01) => "Drive is becoming ready".to_string(),
-            (0x02, 0x04, 0x08) => "Long write operation in progress".to_string(),
-            (0x03, 0x73, 0x03) => "Power calibration area error".to_string(),
-            (0x05, 0x21, 0x02) => "Invalid address for write".to_string(),
-            (0x05, 0x24, 0x00) => "Invalid field in CDB".to_string(),
-            (0x05, 0x30, 0x05) => "Cannot write medium — incompatible format".to_string(),
-            (0x06, 0x28, 0x00) => "Medium changed (Unit Attention)".to_string(),
-            _ => format!(
-                "SCSI sense {:X}/{:02X}/{:02X}",
-                self.key, self.asc, self.ascq
-            ),
-        }
+        let code = format!("SCSI sense {:X}/{:02X}/{:02X}", self.key, self.asc, self.ascq);
+        let reason = match (self.key, self.asc, self.ascq) {
+            (0x02, 0x3A, _) => "No disc in drive",
+            (0x02, 0x04, 0x01) => "Drive is becoming ready",
+            (0x02, 0x04, 0x08) => "Long write operation in progress",
+            (_, 0x72, 0x03) => "The drive reported an incomplete track in the session",
+            (0x03, 0x73, 0x03) => "Power calibration area error",
+            (0x05, 0x21, 0x02) => "Invalid address for write",
+            (0x05, 0x24, 0x00) => "Invalid field in CDB",
+            (0x05, 0x30, 0x05) => "Cannot write medium — incompatible format",
+            (0x06, 0x28, 0x00) => "Medium changed (Unit Attention)",
+            _ => return code,
+        };
+        format!("{reason} ({code})")
     }
 }
 
@@ -851,6 +881,36 @@ mod tests {
         );
         assert_eq!(BurnSpeed::X4.kilobytes_per_second(DiscFormat::Bdr), 17_980);
         assert_eq!(BurnSpeed::X4.kilobytes_per_second(DiscFormat::Dvdr), 5_540);
+    }
+
+    #[test]
+    fn bd_recorded_mark_polarity_requires_a_complete_single_layer_bdr_unit() {
+        let mut reply = [0u8; 228];
+        reply[..2].copy_from_slice(&226u16.to_be_bytes());
+        // First 16 bytes of VERBAT IMe (HTL) and IMw (LTH) DI units.
+        // https://www.videohelp.com/dvdmedia/verbatim-non-lth-bd-r-verbatime-6/4916
+        // https://www.videohelp.com/dvdmedia/verbatim-bd-r-verbatimw-2/4908
+        reply[4..20].copy_from_slice(&[
+            0x44, 0x49, 1, 0x28, 0, 0, 0x62, 0, 0x42, 0x44, 0x52, 1, 0x12, 1, 0, 0,
+        ]);
+        assert_eq!(parse_bd_polarity(&reply), Some(BdPolarity::Htl));
+        reply[18] = 1; // Push-pull polarity is independent.
+        assert_eq!(parse_bd_polarity(&reply), Some(BdPolarity::Htl));
+        reply[7] = 0x10;
+        reply[19] = 1;
+        assert_eq!(parse_bd_polarity(&reply), Some(BdPolarity::Lth));
+        assert_eq!(parse_bd_polarity(&reply[..115]), None);
+        reply.copy_within(4..116, 116);
+        reply[131] = 0;
+        assert_eq!(parse_bd_polarity(&reply), None);
+        reply[..2].copy_from_slice(&113u16.to_be_bytes());
+        assert_eq!(parse_bd_polarity(&reply), None);
+        reply[..2].copy_from_slice(&114u16.to_be_bytes());
+        for (byte, value) in [(4, 0), (14, b'W'), (16, 0x22), (19, 3)] {
+            let mut invalid = reply;
+            invalid[byte] = value;
+            assert_eq!(parse_bd_polarity(&invalid), None);
+        }
     }
 
     #[test]

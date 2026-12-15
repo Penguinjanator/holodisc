@@ -34,6 +34,8 @@ fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<String, Strin
     let id = std::str::from_utf8(&pvd[40..72]).map_err(|_| invalid)?.trim_end_matches(' ');
     let preset = match (id, bytes, stock) {
         #[cfg(feature = "nightly")]
+        ("HD_REF_LINES", FULL_SIZE, "HD_REF_BA5_V1") => "HD_REF_LINES",
+        #[cfg(feature = "nightly")]
         ("HD_FP_RADIAL", FULL_SIZE, "HD_BA5_532NM_R0_Z530") => "HD_FP_RADIAL",
         ("HD_FP_EXPERIMENT", FULL_SIZE, "MACOS") => "HD_FP_EXPERIMENT",
         ("HD_FP_CAL", TARGET_SIZE, "MACOS") => "HD_FP_CAL",
@@ -41,6 +43,12 @@ fn validate(reader: &mut (impl Read + Seek), bytes: u64) -> Result<String, Strin
             "HD_STOCK_STANDARD" => "sonyBD",
             "HD_STOCK_CMCMAGBA5" => "cmcmagBA5",
             "HD_STOCK_VERBATIMHTL" => "verbatimHTL",
+            "HD_STOCK_VERBATIMEBX6A031" => "verbatIMeBX6A031",
+            _ if stock.starts_with("HD_STK_") => {
+                let pair = &stock[7..];
+                crate::fast_optical::BluRayMediaPreset::custom(pair).ok_or(invalid)?;
+                pair
+            }
             "HD_STOCK_VERBATIMMKM" => "verbatimMKM",
             "HD_STOCK_RITEKHTL" => "ritekHTL",
             _ => return Err(invalid.into()),
@@ -99,6 +107,19 @@ mod tests {
         assert!(validate(&mut file, SIZE - 2048).is_err());
         assert_eq!(validate(&mut file, SIZE).unwrap(), "cmcmagBA5");
         assert_eq!(file.position(), 0);
+        let stock_range = 16 * 2048 + 8..16 * 2048 + 40;
+        for (marker, expected) in [
+            ("HD_STOCK_VERBATIMEBX6A031", Some("verbatIMeBX6A031")),
+            ("HD_STK_23.985465000,57.972866000", Some("23.985465000,57.972866000")),
+            ("HD_STK_23.8,58", None),
+            ("HD_STK_24,58#2", None),
+            ("HD_STOCK_CMCMAGBA5", Some("cmcmagBA5")),
+        ] {
+            let field = &mut file.get_mut()[stock_range.clone()];
+            field.fill(b' ');
+            field[..marker.len()].copy_from_slice(marker.as_bytes());
+            assert_eq!(validate(&mut file, SIZE).ok().as_deref(), expected);
+        }
         let start = 16 * 2048 + 883;
         for (v, trim) in [(0u8, -60), (4, -56), (60, 0), (120, 60)] {
             file.get_mut()[start..start + 6].copy_from_slice(&[72, 68, 54, 1, v, !v]);
@@ -123,6 +144,7 @@ mod tests {
             ("HD_FP_EXPERIMENT", FULL_SIZE),
             ("HD_FP_CAL", TARGET_SIZE),
             ("HD_FP_RADIAL", FULL_SIZE),
+            ("HD_REF_LINES", FULL_SIZE),
         ] {
             let mut bytes = vec![0u8; 17 * 2048];
             let pvd = &mut bytes[16 * 2048..];
@@ -137,10 +159,10 @@ mod tests {
             let mut file = Cursor::new(bytes);
             assert!(validate(&mut file, SIZE).is_err());
             assert!(validate(&mut file, size - 2048).is_err());
-            if id == "HD_FP_RADIAL" {
+            if id == "HD_FP_RADIAL" || id == "HD_REF_LINES" {
                 // A normal project called "HD FP Radial" also has this volume ID.
                 assert!(validate(&mut file, FULL_SIZE).is_err());
-                let marker = b"HD_BA5_532NM_R0_Z530";
+                let marker: &[u8] = if id == "HD_REF_LINES" { b"HD_REF_BA5_V1" } else { b"HD_BA5_532NM_R0_Z530" };
                 let start = 16 * 2048 + 8;
                 file.get_mut()[start..start + marker.len()].copy_from_slice(marker);
                 if !cfg!(feature = "nightly") {
@@ -150,7 +172,7 @@ mod tests {
             }
             let tag = validate(&mut file, size).unwrap();
             assert_eq!(tag, id);
-            assert!(requires_ba5(&tag));
+            assert_eq!(requires_ba5(&tag), id != "HD_REF_LINES");
             assert_eq!(file.position(), 0);
             file.get_mut()[16 * 2048 + 8] = b'X';
             assert!(validate(&mut file, size).is_err());

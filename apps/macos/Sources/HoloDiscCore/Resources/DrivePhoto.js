@@ -23,6 +23,7 @@ var HoloDiscPhoto = (() => {
   var photo_exports = {};
   __export(photo_exports, {
     analyzeDrivePhoto: () => analyzeDrivePhoto,
+    calibrationStep: () => calibrationStep,
     inspectDrivePhoto: () => inspectDrivePhoto
   });
 
@@ -30,6 +31,65 @@ var HoloDiscPhoto = (() => {
   var driveTestTrims = [-12, -6, -3, 0, 6];
   var spokeSpacing = 0.075;
   var spokeHalfWidth = spokeSpacing * 0.185;
+
+  // src/bd/calibrationAgent.ts
+  function diagnose(report) {
+    if (/failed verification|READ\(10\)|readback failed/i.test(report))
+      return "The drive couldn\u2019t verify the data. Check the report before using another disc.";
+    if (/CLOSE (TRACK|SESSION)|5\/72\/03|unclosed data track|incomplete track/i.test(report))
+      return "The drive reported a closing error. Changing trim won\u2019t fix it. Keep the disc and share the report.";
+    if (/permission denied|access denied/i.test(report))
+      return "Check drive permissions and close other burning apps before trying again.";
+    if (/power calibration area error|incompatible format/i.test(report))
+      return "Check the drive\u2019s supported media and speeds. Image calibration won\u2019t fix this drive error.";
+    return "Check the failed burn in Burn History before trying again. A failed write can\u2019t tell us the trim.";
+  }
+  function calibrationStep(observation, failedReport = "") {
+    const spokes = { id: "spokes", label: "Five groups of spokes" };
+    const check = { id: "check", label: "Check my drive" };
+    const photo = { id: "photo", label: "Import photo\u2026" };
+    const failed = { id: "failed", label: "Burn error" };
+    switch (observation) {
+      case "start":
+        return { prompt: "What do you see?", actions: [
+          spokes,
+          { id: "rings", label: "Only circles" },
+          { id: "other", label: "Another pattern" },
+          failed,
+          { id: "check", label: "I haven\u2019t made a test" }
+        ] };
+      case "rings":
+        return {
+          prompt: "Tilt the shiny side under one small white LED. Rotate the disc slowly.",
+          actions: [spokes, { id: "still", label: "Still only circles" }, failed]
+        };
+      case "still":
+        return {
+          prompt: "Keep this disc. Share a short video as you tilt it and the matching burn report. Don\u2019t change trim or burn another disc.",
+          actions: [],
+          showReport: true
+        };
+      case "failed":
+        return { prompt: diagnose(failedReport), actions: [], showReport: true };
+      case "other":
+        return {
+          prompt: "Artwork and the Spiral Calibration template use different patterns. Look for an existing five-ring BD-R test first.",
+          actions: [spokes, check]
+        };
+      case "spokes":
+        return {
+          prompt: "Photograph the five-ring BD-R straight on. Crop a square to the rim, at least 640 pixels wide. All five groups must be visible.",
+          actions: [photo]
+        };
+      case "retake":
+        return {
+          prompt: "Use the same disc. Move the light to clear glare, center the hub and include the full rim.",
+          actions: [photo, { id: "rings", label: "Only circles" }, { id: "other", label: "Another pattern" }]
+        };
+      default:
+        return { prompt: "Check the disc before continuing.", actions: [] };
+    }
+  }
 
   // src/bd/photo.ts
   var tau = 2 * Math.PI;
