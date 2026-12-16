@@ -19,7 +19,7 @@ export function dvdCloseFailed(format: DiscFormat, progress: BurnProgress) {
 
 // The native error can include the user's project or temporary file path.
 // Copy only known command names, device responses and numeric codes.
-function failureDetails(message: string) {
+export function failureDetails(message: string) {
   const tokens = message.match(/\b(?:CLOSE TRACK|CLOSE SESSION|FINALIZE|SYNCHRONIZE CACHE|WRITE\((?:10|12)\)|READ\(10\)|SCSI status 0x[0-9a-f]{2}|SCSI sense [0-9a-f]{1,2}\/[0-9a-f]{2}\/[0-9a-f]{2}|LBA \d+|sector \d+|OS error \d+|no disc in drive|power calibration area error|invalid address for write|invalid field in CDB|incompatible format|medium changed|unclosed data track|incomplete track|permission denied|timed out|failed verification|disc is still open|disc finalization incomplete|disc_status=\d+|could not confirm the disc was finalized)/gi);
   return tokens?.join(" · ") || "No recognized drive error code";
 }
@@ -38,6 +38,9 @@ export function burnReport(format: DiscFormat, os: string | undefined, drive: Op
     `Disc: ${hardware(probe?.profileName)} · Media ID: ${hardware(probe?.mediaId)}${polarity}`,
     `Selected speed: ${speed === "max" ? "Max" : speed.slice(1) + "×"}`,
     formatDriveRates(progress),
+    probe?.maxWriteSpeedKbs ? `Maximum speed: ${probe.maxWriteSpeedKbs} kB/s` : null,
+    probe?.capacityBlocks ? `Disc capacity: ${probe.capacityBlocks} blocks` : null,
+    progress.usedWrite10Fallback ? "Write command: WRITE(10)" : null,
     `Stage: ${progress.stage === "failed" ? progress.failedAt ?? "unknown" : progress.stage} · ${progress.bytesWritten} bytes written`,
     progress.stage === "failed" ? "Error: " + failureDetails(progress.message) : null,
   ].filter(Boolean).join("\n");

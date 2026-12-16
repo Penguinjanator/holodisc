@@ -3,7 +3,7 @@ import type { StudioDocument } from "./studioTypes";
 import type { BurnProgress, BurnSpeed, DiscProbe, OpticalDrive } from "../tauriBridge";
 
 const storageKey = import.meta.env.MODE === "nightly" ? "holodisc.nightly.burns.v1" : "holodisc.burns.v1";
-export const outcomes = ["Clear image", "No image", "Curved lines", "Ghosting"] as const;
+export const outcomes = ["Clear image", "Only rings", "No image", "Curved lines", "Ghosting"] as const;
 export type Outcome = typeof outcomes[number];
 export type Receipt = {
   id: string;
@@ -16,6 +16,7 @@ export type Receipt = {
 
 export function guidance(format: Receipt["format"], outcome?: Outcome) {
   switch (outcome) {
+    case "Only rings": return "Tilt the shiny side under one small white LED. If you still see rings, keep the disc and attach a short video as you tilt it.";
     case "No image": return "Tilt under one white LED. Check compatibility before retrying.";
     case "Curved lines": return format === "bdr"
       ? "Calibrate with a five-ring photo. Verify before saving."
@@ -69,7 +70,9 @@ export function recordBurn(progress: BurnProgress, drive: OpticalDrive | undefin
     ].filter(Boolean).join("\n");
     const id = crypto.randomUUID();
     const receipt = { id, when: Date.now(), format, completed: progress.stage === "completed", report };
-    return { ...progress, historyId: saveHistory([receipt, ...readHistory()]) ? id : null };
+    return saveHistory([receipt, ...readHistory()])
+      ? { ...progress, historyId: id }
+      : { ...progress, historyId: null, unsavedReport: report };
   } catch {
     // A local history failure must never mark a completed burn as failed or cause a retry.
     return { ...progress, historyId: null };

@@ -40,6 +40,25 @@ struct SidebarView: View {
     private var pinnedTopControls: some View {
         VStack(alignment: .leading, spacing: 13) {
             discOverviewButton
+            Picker("Disc format", selection: Binding(
+                get: { model.project.discFormat },
+                set: { format in
+                    guard format != model.project.discFormat else { return }
+                    switch format {
+                    case .bdr25: model.setMediaPreset(.cmcmagBA5)
+                    case .dvdr47: model.setMediaPreset(.dvdR47)
+                    case .cdr700: model.setMediaPreset(.cdR700)
+                    }
+                }
+            )) {
+                Text("Blu-ray").tag(DiscFormat.bdr25)
+                Text("DVD").tag(DiscFormat.dvdr47)
+                Text("CD").tag(DiscFormat.cdr700)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.large)
+            .help(model.project.discFormat.label)
             pinnedQuickAddBar
         }
         .padding(.horizontal, 10)

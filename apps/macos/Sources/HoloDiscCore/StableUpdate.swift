@@ -46,7 +46,7 @@ public struct StableUpdate: Sendable, Equatable {
         let version = String(release.tag_name.dropFirst())
         let candidate = try components(version)
         let installed = try components(current)
-        let name = "HoloDisc-\(version)-macOS-universal.dmg"
+        let name = "HoloDisc-\(version)-macOS-universal.zip"
         let path = "https://github.com/blosmo/holodisc/releases/download/v\(version)/\(name)"
         let matches = release.assets.filter { $0.name == name }
         guard matches.count == 1, let asset = matches.first, asset.state == "uploaded",
@@ -94,9 +94,7 @@ public struct StableUpdate: Sendable, Equatable {
         try await select(from: fetch(), current: current)
     }
 
-    public func download(progress: @escaping @Sendable (Int) -> Void) async throws -> URL {
-        let directory = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
-                                                     appropriateFor: nil, create: false)
+    public func download(in directory: URL, progress: @escaping @Sendable (Int) -> Void) async throws -> URL {
         let file = try UpdateFile(update: self, directory: directory)
         defer { file.discard() }
         _ = try await UpdateTransfer(package: file, progress: progress).fetch()
@@ -105,9 +103,9 @@ public struct StableUpdate: Sendable, Equatable {
     }
 
     /// Hash off the main thread. Keep the descriptor open through the final path
-    /// identity check and the synchronous handoff to Launch Services.
-    public func withVerifiedDownload(at file: URL, perform: @MainActor @Sendable (URL) -> Void) async throws {
-        guard file.isFileURL, file.pathExtension == "dmg",
+    /// identity check and the synchronous handoff to the archive reader.
+    public func withVerifiedDownload(at file: URL, perform: @Sendable (URL) throws -> Void) async throws {
+        guard file.isFileURL, file.pathExtension == "zip",
               try file.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
         else { throw UpdateError.invalidPackage }
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -129,7 +127,7 @@ public struct StableUpdate: Sendable, Equatable {
         guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == digest
         else { throw UpdateError.invalidPackage }
         let original = info
-        try await MainActor.run {
+        do {
             try Task.checkCancellation()
             var current = stat()
             guard lstat(file.path, &current) == 0, current.st_dev == original.st_dev,
@@ -137,7 +135,7 @@ public struct StableUpdate: Sendable, Equatable {
                   current.st_ctimespec.tv_sec == original.st_ctimespec.tv_sec,
                   current.st_ctimespec.tv_nsec == original.st_ctimespec.tv_nsec
             else { throw UpdateError.invalidPackage }
-            perform(file)
+            try perform(file)
         }
     }
 }
@@ -186,7 +184,7 @@ final class UpdateFile {
               hash.finalize().map({ String(format: "%02x", $0) }).joined() == update.digest
         else { throw UpdateError.invalidPackage }
 
-        // Quarantine the verified inode before it gets a visible .dmg name. Fail closed
+        // Quarantine the verified inode before it gets a visible .zip name. Fail closed
         // on filesystems that cannot retain quarantine or publish without replacing.
         let quarantine = "0081;\(String(Int(Date().timeIntervalSince1970), radix: 16));HoloDisc;\(UUID().uuidString)"
         let result = quarantine.withCString {
@@ -196,7 +194,7 @@ final class UpdateFile {
         try handle.synchronize()
         let stem = update.url.deletingPathExtension().lastPathComponent
         for index in 0..<100 {
-            let name = index == 0 ? "\(stem).dmg" : "\(stem) (\(index)).dmg"
+            let name = index == 0 ? "\(stem).zip" : "\(stem) (\(index)).zip"
             let destination = partial.deletingLastPathComponent().appendingPathComponent(name)
             // link(2) is atomic and treats even a dangling destination symlink as occupied.
             guard owns(partial, size: written) else { throw UpdateError.invalidPackage }

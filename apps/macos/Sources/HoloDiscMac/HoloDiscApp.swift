@@ -263,6 +263,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             let model = StudioModel.shared
+            if let approved = AppUpdater.shared.approveRestart(model: model) {
+                return approved ? .terminateNow : .terminateCancel
+            }
             if model.isBurnActive, model.burnedDrive?.isVirtual == false {
                 let burnAlert = NSAlert()
                 burnAlert.alertStyle = .critical

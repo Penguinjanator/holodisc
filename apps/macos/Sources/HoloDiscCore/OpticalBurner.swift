@@ -620,6 +620,11 @@ public struct BurnProgress: Sendable, Hashable {
         if let probe, probe.isBDRSRM {
             lines.append("BD-R polarity: \(probe.bdPolarity?.rawValue ?? "unknown")")
         }
+        if let probe {
+            lines.append("Free blocks before burn: \(probe.freeBlocks)")
+            if let maximum = probe.maxWriteSpeedKBs { lines.append("Maximum speed: \(maximum) kB/s") }
+        }
+        if usedWrite10Fallback { lines.append("Write command: WRITE(10)") }
         if let start = nominalStartKBs, let end = nominalEndKBs {
             lines.append("Drive speed (start/end): \(start)/\(end) kB/s")
         }
@@ -646,11 +651,13 @@ public struct BurnProgress: Sendable, Hashable {
 /// serial number, or raw error from an attachment is retained.
 public struct BurnHistory: Sendable {
     public enum Feedback: String, Codable, Sendable, CaseIterable {
-        case clear = "Clear", noneVisible = "No image", curved = "Curved", ghosting = "Ghosting"
+        case clear = "Clear", noneVisible = "No image", rings = "Rings only", curved = "Curved", ghosting = "Ghosting"
 
         public func guidance(for format: DiscFormat?) -> String {
             switch self {
             case .clear: return "Use the same drive, stock and speed for your next disc."
+            case .rings:
+                return "Tilt the shiny side under one small white LED. If you still see rings, keep the disc and add a short video as you tilt it."
             case .noneVisible:
                 return "Use one white LED and tilt slowly. Check the disc type and drive report before burning again."
             case .curved:
@@ -704,6 +711,7 @@ public struct BurnHistory: Sendable {
         var format = probe?.detectedDiscFormat
         var details = progress.compatibilityReport(version: version, speed: speed)
         if probe == nil { details += "\nSelected writer: \(drive.displayName) · Firmware: \(drive.revision)" }
+        if !drive.interconnect.isEmpty { details += "\nConnection: \(drive.interconnect)" }
         switch source {
         case .writer(let writer):
             let project = writer.project
@@ -715,6 +723,7 @@ public struct BurnHistory: Sendable {
         case .driveTest(let image):
             format = format ?? .bdr25
             details += "\nTest: \(image.kind.rawValue) · Stock: \(image.stock.rawValue)"
+            if let trim = image.verificationTrim { details += " · Verification trim: \(trim)°" }
         case .isoFile: details += "\nSource: ISO"
         }
         details += String(format: "\nElapsed: %.0f s · Average: %.2f MB/s", progress.elapsedSeconds, progress.throughputMBs)

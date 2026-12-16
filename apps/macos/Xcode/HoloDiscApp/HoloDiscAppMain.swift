@@ -4,6 +4,6 @@ import HoloDiscStudio
 @main
 enum HoloDiscAppEntry {
     static func main() {
-        HoloDiscApp.main()
+        HoloDiscApp.launch()
     }
 }

@@ -168,42 +168,33 @@ struct BurnSheetView: View {
     private var burnView: some View {
         let map = activeMap
         let probe = model.driveProbe
-        let isCD = burnFormat == .cdr700
-        let estTime = Self.durationText(map.estimatedBurnSeconds(speed: speed, probe: probe))
         let estSize = formatBytes(Int64(map.totalClusters) * Int64(BD.payloadBytesPerCluster))
 
         return VStack(spacing: 0) {
-            // Clean typographic header (no redundant disc icon above the 3D laser chamber)
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(sessionActive && model.burnedDriveTest?.kind == .calibration ? "Drive Calibration" : sessionActive ? (completed ? (drive.isVirtual ? "Virtual Dry-Run Complete" : "Burn Complete") : (drive.isVirtual ? "Virtual Laser Dry-Run" : "Burning Hologram Disc")) : "Burn Disc")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    HStack(spacing: 5) {
-                        let title = sessionActive && !model.burnProjectTitle.isEmpty ? model.burnProjectTitle : model.project.title
-                        let style = (sessionActive ? model.burnedRenderStyle : nil) ?? model.project.renderStyle
-                        let effect = isCD ? CD.effectLabel : style.creativeLabel
-                        let label = sessionActive && model.burnedDriveTest?.kind == .calibration && completed ? "Burn Complete" : sessionActive && isDriveTest ? title : "\(title) · \(effect)"
-                        Text("\(label) · \(estSize)" +
-                             (sessionActive ? "" : " (\(estTime) to write at \(speedDisplayLabel(speed)))"))
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        HelpInfoIcon(viewingGuideText)
+            HStack(spacing: 16) {
+                if sessionActive {
+                    sessionHeader(size: estSize)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Burn Disc")
+                            .font(.title2.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Text(model.project.title)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("· \(burnFormat.shortLabel)").fixedSize()
+                        }
+                        .foregroundStyle(.secondary)
                     }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(Self.durationText(map.estimatedBurnSeconds(speed: speed, probe: probe)))
+                            .font(.title3.weight(.semibold))
+                        Text(estSize).foregroundStyle(.secondary)
+                    }
+                    .monospacedDigit()
+                    .fixedSize()
                 }
-                Spacer(minLength: 8)
-                if !sessionActive { reviewButton }
-                Button {
-                    showingHistory = true
-                } label: {
-                    Label("Burn History", systemImage: "clock.arrow.circlepath")
-                }
-                .controlSize(sessionActive && model.burnedDriveTest?.kind == .calibration ? .large : .small)
-                .labelStyle(.iconOnly)
-                .help("Burn History")
-                .sheet(isPresented: $showingHistory) { BurnHistoryView(model: model) }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 16)
@@ -221,8 +212,8 @@ struct BurnSheetView: View {
                 activeBurnStage(map: map)
             } else {
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        VStack(alignment: .leading, spacing: 10) {
                             drivePickerRow
                             readinessBanner
                             if canStartBurn, let issue = preflightIssue {
@@ -243,9 +234,46 @@ struct BurnSheetView: View {
             Divider()
 
             footerBar
+                .controlSize(sessionActive && model.burnedDriveTest?.kind != .calibration ? .regular : .large)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
         }
+    }
+
+    private func sessionHeader(size: String) -> some View {
+        let calibration = model.burnedDriveTest?.kind == .calibration
+        let title = model.burnProjectTitle.isEmpty ? model.project.title : model.burnProjectTitle
+        let style = model.burnedRenderStyle ?? model.project.renderStyle
+        let effect = burnFormat == .cdr700 ? CD.effectLabel : style.creativeLabel
+        let label = calibration && completed ? "Burn Complete" : isDriveTest ? title : "\(title) · \(effect)"
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(calibration ? "Drive Calibration" : completed ? (drive.isVirtual ? "Virtual Dry-Run Complete" : "Burn Complete") : (drive.isVirtual ? "Virtual Laser Dry-Run" : "Burning Hologram Disc"))
+                    .font(.system(size: 17, weight: .semibold))
+                HStack(spacing: 5) {
+                    Text("\(label) · \(size)")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HelpInfoIcon(viewingGuideText)
+                }
+            }
+            Spacer(minLength: 8)
+            historyButton
+                .controlSize(calibration ? .large : .small)
+                .labelStyle(.iconOnly)
+        }
+    }
+
+    private var historyButton: some View {
+        Button {
+            showingHistory = true
+        } label: {
+            Label("Burn History", systemImage: "clock.arrow.circlepath")
+        }
+        .help("Burn History")
+        .sheet(isPresented: $showingHistory) { BurnHistoryView(model: model) }
     }
 
     // MARK: Immersive Metal Laser-Scan Stage (Active / Completed Burn)
@@ -363,8 +391,7 @@ struct BurnSheetView: View {
                             .controlSize(.small)
                             .disabled(model.burnHistory.entries.first?.id != id)
                     }
-                    Link("Share a result", destination: HoloDiscLinks.compatibility)
-                        .font(Theme.caption)
+                    reportButton(progress)
                 }
             }
         }
@@ -388,6 +415,8 @@ struct BurnSheetView: View {
     }
 
     private var viewingGuideText: String {
+        if burnFormat == .cdr700 { return CD.effectDescription }
+        if burnFormat == .dvdr47 { return ViewingConfigurationPreset.dvdStereo.viewingGuide }
         let viewingPreset: ViewingConfigurationPreset = model.viewingPreset == .benchDefault
             ? (model.project.renderStyle == .stereoParallax3D ? .bdWideStereo : .benchDefault)
             : model.viewingPreset
@@ -407,7 +436,6 @@ struct BurnSheetView: View {
                 model.openReviewPanel()
             }
             .help("Inspects optical diffraction and stereo depth sheets with your connected AI agents before burning.")
-            .controlSize(.small)
             .disabled(burning)
         }
         .fixedSize()
@@ -429,12 +457,12 @@ struct BurnSheetView: View {
             )
         } else if drive.isVirtual {
             HStack {
-                Text("Simulates a \(burnFormat.shortLabel). No disc will be written.")
+                Label("This simulation won’t write to a disc.", systemImage: "play.circle")
                     .foregroundStyle(.secondary)
                 Spacer()
                 Link("Hardware Guide", destination: HoloDiscLinks.hardwareGuide)
             }
-            .font(Theme.caption)
+            .font(model.showingDriveCalibration ? Theme.caption : .body)
         } else if model.isEjecting {
             // The drive picker already shows progress in place of its eject button.
             EmptyView()
@@ -443,7 +471,7 @@ struct BurnSheetView: View {
                          symbol: "opticaldisc", tone: .warn)
             if let detected = probe.detectedMediaPreset {
                 Button("Match \(Self.mediaLabel(detected))") { model.setMediaPreset(detected) }
-                    .controlSize(.small)
+                    .controlSize(model.showingDriveCalibration ? .small : .regular)
                     .disabled(burning || model.isEjecting)
             }
         } else if let probe = model.driveProbe, probe.ready {
@@ -466,10 +494,10 @@ struct BurnSheetView: View {
                     .help(compatibilityHint)
                     .fixedSize()
             }
-            .font(Theme.caption)
+            .font(model.showingDriveCalibration ? Theme.caption : .body)
             if probe.isBDRSRM, probe.bdPolarity == nil {
                 Text(compatibilityHint)
-                    .font(Theme.caption)
+                    .font(model.showingDriveCalibration ? Theme.caption : .body)
                     .foregroundStyle(Theme.warn)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -481,14 +509,14 @@ struct BurnSheetView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(Theme.warn)
                     Text("Media stock mismatch: disc is \(probe.mediaID ?? detected.label), but project uses \(model.project.mediaPreset.label). A different preset can shift the image.")
-                        .font(Theme.caption)
+                        .font(model.showingDriveCalibration ? Theme.caption : .body)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
                     Button("Match \(Self.mediaLabel(detected))") {
                         model.setMediaPreset(detected)
                     }
-                    .controlSize(.small)
+                    .controlSize(model.showingDriveCalibration ? .small : .regular)
                     .disabled(burning)
                 }
                 .padding(10)
@@ -506,7 +534,7 @@ struct BurnSheetView: View {
                 tone: .warn
             )
             Link("Disc compatibility", destination: HoloDiscLinks.compatibility)
-                .font(Theme.caption)
+                .font(model.showingDriveCalibration ? Theme.caption : .body)
         }
 
         if !burning, !model.showingDriveCalibration,
@@ -522,14 +550,14 @@ struct BurnSheetView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(Theme.warn)
                 Text("Radial 3D array uses Top-Arc projection — side copies will nod up–down instead of tilting left–right.")
-                    .font(Theme.caption)
+                    .font(model.showingDriveCalibration ? Theme.caption : .body)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
                 Button("Use 360° Radial") {
                     model.setStereoProjectionMode(.tangential)
                 }
-                .controlSize(.small)
+                .controlSize(model.showingDriveCalibration ? .small : .regular)
             }
             .padding(10)
             .background(Theme.warn.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -548,14 +576,14 @@ struct BurnSheetView: View {
                 Image(systemName: "cube.transparent")
                     .foregroundStyle(Theme.warn)
                 Text("Render style is \(model.project.renderStyle.label) — burns flat rainbow shading with no binocular 3D stereo parallax.")
-                    .font(Theme.caption)
+                    .font(model.showingDriveCalibration ? Theme.caption : .body)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
                 Button("Use 3D Stereo") {
                     model.setRenderStyle(.stereoParallax3D)
                 }
-                .controlSize(.small)
+                .controlSize(model.showingDriveCalibration ? .small : .regular)
             }
             .padding(10)
             .background(Theme.warn.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -568,7 +596,7 @@ struct BurnSheetView: View {
                 Image(systemName: "gauge.with.dots.needle.100percent")
                     .foregroundStyle(Theme.warn)
                 Text("\(speedDisplayLabel(.max)) write speed increases laser mark bloom and softens fine 3D diffraction gratings. 2× or 4× gives the sharpest holograms.")
-                    .font(Theme.caption)
+                    .font(model.showingDriveCalibration ? Theme.caption : .body)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
@@ -577,7 +605,7 @@ struct BurnSheetView: View {
                         model.requestedBurnSpeed = sharp
                         model.burnSpeed = sharp
                     }
-                    .controlSize(.small)
+                    .controlSize(model.showingDriveCalibration ? .small : .regular)
                 }
             }
             .padding(10)
@@ -608,50 +636,46 @@ struct BurnSheetView: View {
             if !model.showingDriveCalibration, let tg = model.project.tileGrid?.normalized, tg.isActive {
                 tileWallBurnSection(tg)
             }
-            HStack(spacing: 10) {
-            Text("Optical Drive")
-                .font(Theme.labelMedium)
-                .foregroundStyle(.secondary)
-            Picker("Optical Drive", selection: Binding(
-                get: { model.selectedDrive.isVirtual ? .virtualDrive(for: burnFormat) : model.selectedDrive },
-                set: { model.selectDrive($0) }
-            )) {
-                ForEach(model.drives.filter { !$0.isVirtual } + [.virtualDrive(for: burnFormat)]) { d in
-                    Text(d.displayName).tag(d)
-                }
-            }
-            .labelsHidden()
-            .disabled(burning)
-
-            Button {
-                model.refreshDrives(probe: true)
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .controlSize(.small)
-            .disabled(burning || model.isProbingDrive)
-            .accessibilityLabel("Refresh drives")
-
-            if burnFormat == .bdr25 && !model.showingDriveCalibration {
-                Button("Calibrate…") {
-                    enteredFromBurn = true
-                    model.showingDriveCalibration = true
-                }
-                .controlSize(.small)
-            }
-
-            if !drive.isVirtual {
-                Button { model.ejectDisc(drive: drive) } label: {
-                    if model.isEjecting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Eject", systemImage: "eject.fill")
+            Text("Drive").font(.headline)
+            HStack(spacing: 8) {
+                Picker("Optical Drive", selection: Binding(
+                    get: { model.selectedDrive.isVirtual ? .virtualDrive(for: burnFormat) : model.selectedDrive },
+                    set: { model.selectDrive($0) }
+                )) {
+                    ForEach(model.drives.filter { !$0.isVirtual } + [.virtualDrive(for: burnFormat)]) { d in
+                        Text(d.displayName).tag(d)
                     }
                 }
-                .controlSize(.small)
-                .disabled(burning || model.isEjecting)
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+                .disabled(burning)
+
+                Button {
+                    model.refreshDrives(probe: true)
+                } label: {
+                    Label("Refresh drives", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                }
+                .help("Refresh drives")
+                .disabled(burning || model.isProbingDrive)
+
+                if !drive.isVirtual {
+                    Button { model.ejectDisc(drive: drive) } label: {
+                        if model.isEjecting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Eject", systemImage: "eject.fill")
+                        }
+                    }
+                    .disabled(burning || model.isEjecting)
+                }
+                if burnFormat == .bdr25 && !model.showingDriveCalibration {
+                    Button("Calibrate…") {
+                        enteredFromBurn = true
+                        model.showingDriveCalibration = true
+                    }
+                }
             }
-        }
+            .controlSize(.large)
         }
     }
 
@@ -750,11 +774,6 @@ struct BurnSheetView: View {
         return halves == halves.rounded() ? "~\(Int(halves)) min" : String(format: "~%.1f min", halves)
     }
 
-    static func quickRingCaption(_ map: DiscRadialMap, format: DiscFormat, speed: BurnSpeed, probe: DiscProbe? = nil) -> String {
-        String(format: "Fits the full disc design radially into a %.1f mm test ring (%@ to write). Choose \(format.fullCoverageLabel) for true 1:1 proportions.",
-               map.coveredWidthMm, durationText(map.estimatedBurnSeconds(speed: speed, probe: probe)))
-    }
-
     private func speedDisplayLabel(_ speed: BurnSpeed) -> String {
         if speed == .max, model.driveProbe?.detectedDiscFormat == burnFormat, let maxX = model.driveProbe?.maxWriteSpeedX {
             return "Max (\(maxX)×)"
@@ -799,40 +818,83 @@ struct BurnSheetView: View {
     }
 
     private func speedControls(probe: DiscProbe?) -> some View {
-        FieldGroup(
-            "Write Speed",
-            help: "Start at 2×. Compare the same design at higher speeds before saving a profile."
-        ) {
-            let speedOptions = writeSpeedOptions(probe: probe)
-            let speedBinding = Binding<BurnSpeed>(
+        let speeds = writeSpeedOptions(probe: probe)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Write speed").font(.headline)
+            Picker("Write speed", selection: Binding(
                 get: { speed },
                 set: {
                     model.requestedBurnSpeed = $0
                     model.burnSpeed = $0
                 }
-            )
-            SegmentedRow(title: "Write Speed", selection: speedBinding, options: speedOptions, equalWidth: true)
+            )) {
+                ForEach(speeds, id: \.0) { option in
+                    Text(option.1).tag(option.0)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.large)
             .disabled(burning)
+            .help("Start at 2×. Compare the same design at higher speeds before saving a profile.")
         }
     }
 
-    @ViewBuilder
-    private func coverageAndSpeedSection(map: DiscRadialMap, probe: DiscProbe?) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            FieldGroup("Coverage", help: "How wide a ring of the disc gets written. \(burnFormat.fullCoverageLabel) gives true 1:1 proportions.") {
-                SegmentedRow(
-                    title: "Coverage",
-                    selection: Binding(
-                        get: { model.project.discSpan },
-                        set: { model.setDiscSpan($0) }
-                    ),
-                    options: coverageOptions.map { ($0, Self.coverageLabel($0, format: burnFormat)) }
-                )
-                .disabled(burning)
+    // Draw the written band, including the current stock’s hub and any smart trim.
+    private func coverageChoice(_ span: DiscSpan, map: DiscRadialMap) -> some View {
+        let selected = model.project.discSpan == span
+        let label = Self.coverageLabel(span, format: burnFormat)
+        var candidate = burnProject
+        candidate.discSpan = span
+        let radii = selected ? map.coveredRadiusMm : candidate.radialMap(
+            activeOuterRadiusMm: candidate.trimUnusedOuterMargin ? model.cachedActiveOuterRadiusMm : nil
+        ).coveredRadiusMm
+        let scale = CGFloat(16.0 / BD.outerRadiusMm)
+        let inner = CGFloat(radii.lowerBound) * scale
+        let outer = CGFloat(radii.upperBound) * scale
+        return Button {
+            if !selected { model.setDiscSpan(span) }
+        } label: {
+            VStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(Color.secondary.opacity(0.12))
+                    Circle().strokeBorder(Color.secondary.opacity(0.3))
+                    Circle()
+                        .stroke(selected ? Theme.accent : Color.secondary, lineWidth: max(1, outer - inner))
+                        .frame(width: outer + inner, height: outer + inner)
+                    Circle().strokeBorder(Color.secondary).frame(width: 6, height: 6)
+                }
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+                Text(label)
+                    .font(.body.weight(selected ? .semibold : .regular))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(selected ? Theme.accent.opacity(0.1) : Theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(selected ? Theme.accent : Color.secondary.opacity(0.25), lineWidth: selected ? 2 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(burning)
+    }
 
+    private func coverageAndSpeedSection(map: DiscRadialMap, probe: DiscProbe?) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Coverage").font(.headline)
+                HStack(spacing: 10) {
+                    ForEach(coverageOptions) { span in
+                        coverageChoice(span, map: map)
+                    }
+                }
+                .help("How wide a ring of the disc gets written. \(burnFormat.fullCoverageLabel) gives true 1:1 proportions.")
                 if model.project.discSpan == .quickRing {
-                    Text(Self.quickRingCaption(map, format: burnFormat, speed: speed, probe: probe))
-                        .font(Theme.caption)
+                    Text("The design fits inside the test ring. Choose Full for true proportions.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -896,6 +958,14 @@ struct BurnSheetView: View {
 
         return QuietDisclosure("Advanced") {
             VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    historyButton
+                    Spacer()
+                    reviewButton
+                }
+                Text(viewingGuideText)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 imageDetails(map: map)
                 Divider()
                 Text("This Mac streams the image to the writer. Queued files need space for a local copy.")
@@ -1183,7 +1253,7 @@ struct BurnSheetView: View {
                     let tileTag = (model.project.tileGrid?.isActive == true)
                         ? " Tile \(TileWall.label(col: model.project.tileGrid!.activeCol, row: model.project.tileGrid!.activeRow))"
                         : ""
-                    Label(drive.isVirtual ? "Run Virtual Dry-Run\(tileTag)" : "Burn\(tileTag.isEmpty ? " Disc" : tileTag)",
+                    Label(drive.isVirtual ? "Simulate\(tileTag)" : "Burn\(tileTag.isEmpty ? " Disc" : tileTag)",
                           systemImage: drive.isVirtual ? "play.circle.fill" : "opticaldisc")
                 }
                 .buttonStyle(.borderedProminent)
@@ -1570,6 +1640,15 @@ private extension BurnSheetView {
         }
     }
 
+    private func reportButton(_ progress: BurnProgress, rings: Bool = false) -> some View {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        return BurnReportButton(
+            entry: model.burnHistory.entries.first { $0.id == model.activeHistoryID },
+            fallback: progress.compatibilityReport(version: version, speed: speed),
+            failed: progress.stage != .completed, rings: rings
+        )
+    }
+
     private func copyBurnDetailsButton(_ progress: BurnProgress) -> some View {
         Button(copiedDetails ? "Copied" : "Copy burn details") {
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
@@ -1623,11 +1702,9 @@ private extension BurnSheetView {
                 if inspection == .rings {
                     Text("Move the light to one side and tilt the same disc again. Still only circles? Keep this disc. Don’t save or burn again.")
                     if !drive.isVirtual {
-                        Text("Copy the details and paste them into the GitHub form. Reports are public. Remove personal information before posting.").font(.callout)
                         HStack(spacing: 12) {
+                            reportButton(progress, rings: true)
                             copyBurnDetailsButton(progress)
-                            Link("Open report form ↗", destination: URL(string: "https://github.com/blosmo/holodisc/issues/new?title=Drive%20report%20-%20")!)
-                                .buttonStyle(.bordered).controlSize(.large)
                         }
                     }
                 } else {
@@ -1699,6 +1776,13 @@ private extension BurnSheetView {
                     .padding(.vertical, 8)
             }
             Text(step.prompt).font(.headline)
+            if guidePage == "still" || guidePage == "failed" {
+                BurnReportButton(entry: nil, failed: guidePage == "failed", rings: guidePage == "still",
+                                 candidates: model.burnHistory.entries.filter { entry in
+                    guidePage == "failed" ? entry.summary.hasPrefix("Failed ·")
+                        : entry.format == .bdr25 && entry.summary.hasPrefix("Completed ·")
+                })
+            }
             ForEach(step.actions.filter { guidePage != "start" || $0.id != "check" }, id: \.id) { action in
                 Button(action.label) {
                     switch action.id {

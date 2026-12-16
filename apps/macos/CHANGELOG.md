@@ -2,7 +2,14 @@
 
 All notable changes to HoloDisc are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.2.5] - Unreleased
+## [2.2.6] - 2026-12-16
+
+- Choose **Blu-ray, DVD or CD** below your project name in Studio.
+- **Burn Disc** shows how much of the disc Quick, Half and Full each use. Compare them before you burn.
+- Open a private report from **Burn History**. Review the details in your browser and add a photo or short video before sending.
+- **Mac** · Install 2.2.6 the usual way. For future updates, finish the print queue and turn off Auto. Click the update icon to install in place and restart HoloDisc.
+
+## [2.2.5] - 2026-12-16
 
 - Drive Calibration guides you through Prepare, Burn, Inspect and Save. Start with a blank BD-R or check a disc you already burned.
 - Preview the five-ring test before you confirm the burn. Compare your disc with pictures of straight bars, curved bars and circles.

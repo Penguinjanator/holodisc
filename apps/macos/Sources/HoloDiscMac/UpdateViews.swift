@@ -19,16 +19,13 @@ struct UpdateMonitor: ViewModifier {
                 if paused { updater.cancel() }
             }
             .alert(updater.message ?? "", isPresented: $updater.showResult) {
-                if updater.saved != nil {
-                    Button("Open update") { updater.open(model: model, menu: true) }
-                        .disabled(model.updateAdvice(opening: true) != nil)
-                } else if updater.release != nil {
-                    Button("Download") { updater.download(model: model, menu: true) }
-                        .disabled(model.updatesPaused)
+                if updater.release != nil {
+                    Button("Update and restart") { updater.install(model: model, reportFailure: true) }
+                        .disabled(model.updateAdvice != nil)
                 }
                 Button("OK", role: .cancel) {}
             } message: {
-                if let advice = model.updateAdvice(opening: updater.saved != nil) { Text(advice) }
+                if let advice = model.updateAdvice { Text(advice) }
             }
     }
 }
@@ -39,20 +36,20 @@ struct UpdateButton: View {
 
     var body: some View {
         if updater.enabled, let release = updater.release {
-            let opening = updater.saved != nil
-            let advice = model.updateAdvice(opening: opening)
-            let help = advice ?? (updater.working || opening ? updater.title : "Download HoloDisc \(release.version)")
+            let advice = model.updateAdvice
+            let help = advice ?? (updater.working ? updater.title : "Update to HoloDisc \(release.version) and restart")
             Button {
-                if opening { updater.open(model: model, menu: true) }
-                else { updater.download(model: model, reportFailure: true) }
+                updater.install(model: model, reportFailure: true)
             } label: {
                 Group {
                     if let percent = updater.percent {
                         ProgressView(value: Double(percent), total: 100)
                             .progressViewStyle(.circular)
                             .controlSize(.mini)
+                    } else if updater.working {
+                        ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: opening ? "arrow.up.right.circle.fill" : "arrow.down.circle.fill")
+                        Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 17))
                     }
                 }
@@ -86,16 +83,13 @@ struct UpdateSettings: View {
                     } else if updater.working {
                         ProgressView().controlSize(.small)
                         Text(updater.verifying ? "Verifying…" : "Checking for updates…")
-                    } else if updater.saved != nil {
-                        Button("Open update") { updater.open(model: model) }
-                            .disabled(model.updateAdvice(opening: true) != nil)
-                        Button("Show in Finder") { updater.reveal(model: model) }
                     } else if updater.release != nil {
-                        Button("Download") { updater.download(model: model) }
+                        Button("Update and restart") { updater.install(model: model) }
+                            .disabled(model.updateAdvice != nil)
                     }
                 }
                 .disabled(updater.working || model.updatesPaused)
-                if let advice = model.updateAdvice(opening: updater.saved != nil) {
+                if let advice = model.updateAdvice {
                     Text(advice).foregroundStyle(.secondary)
                 } else if !updater.working, let message = updater.message {
                     Text(message).foregroundStyle(.secondary)

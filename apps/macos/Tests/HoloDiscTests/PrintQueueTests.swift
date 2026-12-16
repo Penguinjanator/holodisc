@@ -123,6 +123,13 @@ struct PrintQueueTests {
         #expect(restored.entries[1].id == first && restored.entries[1].feedback == .curved)
         #expect(restored.entries[1].report.contains("CMCMAG BA5") && restored.entries[1].report.contains("Curved"))
         #expect(restored.entries[1].report.contains("Stock:") && restored.entries[1].report.contains("Trim:"))
+        let failed = BurnReportDraft(entry: restored.entries[0])
+        let earlier = BurnReportDraft(entry: restored.entries[1], fallback: restored.entries[0].details)
+        #expect(failed.url(includingDetails: false).query == "result=failed")
+        #expect(failed.details.contains("Failed during: Finalize disc") && !failed.details.contains("family.iso"))
+        #expect(earlier.url(includingDetails: false).query == "result=distorted")
+        #expect(earlier.details.contains("Connection: USB") && earlier.details.contains("CMCMAG BA5"))
+        #expect(earlier.details.contains("Trim:") && !earlier.details.contains("Failed during:"))
         #expect(BurnHistory.Feedback.curved.guidance(for: .bdr25).contains("Drive Calibration"))
         #expect(BurnHistory(data: Data([1, 2])).entries.isEmpty)
     }

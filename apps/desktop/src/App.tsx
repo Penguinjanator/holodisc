@@ -428,6 +428,16 @@ export function App() {
   const commitDoc = useCallback((edit: (prev: StudioDocument) => StudioDocument) => {
     dispatchDoc({ type: "edit", edit });
   }, []);
+  const selectDiscFormat = (format: DiscFormat) => {
+    if (format === doc.format) return;
+    commitDoc((prev) =>
+      withStockShearTrim(prev, {
+        ...prev,
+        format,
+        mediaPreset: format === "cdr700" ? "cdR700" : format === "dvdr" ? "dvdR47" : "cmcmagBA5",
+      }),
+    );
+  };
   const handleUndo = useCallback(() => dispatchDoc({ type: "undo" }), []);
   const handleRedo = useCallback(() => dispatchDoc({ type: "redo" }), []);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(
@@ -3292,6 +3302,25 @@ export function App() {
             </div>
           </div>
 
+          <div className="mac-seg-track mac-seg-3 disc-format-picker" role="group" aria-label="Disc format">
+            {([
+              ["bdr", "Blu-ray", "BD-R 25 GB"],
+              ["dvdr", "DVD", "DVD-R / DVD+R 4.7 GB"],
+              ["cdr700", "CD", "CD-R / CD-RW 700 MB"],
+            ] as const).map(([format, label, title]) => (
+              <button
+                key={format}
+                type="button"
+                title={title}
+                aria-pressed={doc.format === format}
+                className={`mac-seg-btn ${doc.format === format ? "mac-seg-active" : ""}`}
+                onClick={() => selectDiscFormat(format)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           {/* Add Element 2x2 + Import File */}
           <div className="quick-add-section">
             <div className="sidebar-label">Add Element</div>
@@ -6091,48 +6120,6 @@ export function App() {
                     aria-label="Disc title"
                   />
 
-                  <div className="mac-seg-track">
-                    <button
-                      type="button"
-                      className={`mac-seg-btn ${doc.format === "bdr" ? "mac-seg-active" : ""}`}
-                      onClick={() =>
-                        commitDoc((prev) =>
-                          withStockShearTrim(prev, {
-                            ...prev,
-                            format: "bdr",
-                            mediaPreset:
-                              prev.mediaPreset === "dvdR47" || prev.mediaPreset === "cdR700"
-                                ? "cmcmagBA5"
-                                : prev.mediaPreset,
-                          }),
-                        )
-                      }
-                    >
-                      BD-R 25 GB
-                    </button>
-                    <button
-                      type="button"
-                      className={`mac-seg-btn ${doc.format === "dvdr" ? "mac-seg-active" : ""}`}
-                      onClick={() =>
-                        commitDoc((prev) =>
-                          withStockShearTrim(prev, { ...prev, format: "dvdr", mediaPreset: "dvdR47" }),
-                        )
-                      }
-                    >
-                      DVD-R 4.7 GB
-                    </button>
-                    <button
-                      type="button"
-                      className={`mac-seg-btn ${doc.format === "cdr700" ? "mac-seg-active" : ""}`}
-                      onClick={() =>
-                        commitDoc((prev) =>
-                          withStockShearTrim(prev, { ...prev, format: "cdr700", mediaPreset: "cdR700" }),
-                        )
-                      }
-                    >
-                      CD-R / CD-RW
-                    </button>
-                  </div>
                   {doc.format === "cdr700" && <p>{CD_EFFECT_LABEL}. {CD_EFFECT_DESCRIPTION}</p>}
                 </section>
 
@@ -6990,15 +6977,7 @@ export function App() {
           void navigator.clipboard?.writeText(text);
           setStatusNotice({ kind: "ok", text: `Copied MCP ${kind.toUpperCase()} config.` });
         }}
-        onDefaultFormatChange={(fmt: DiscFormat) =>
-          commitDoc((prev) =>
-            withStockShearTrim(prev, {
-              ...prev,
-              format: fmt,
-              mediaPreset: fmt === "cdr700" ? "cdR700" : fmt === "dvdr" ? "dvdR47" : "cmcmagBA5",
-            }),
-          )
-        }
+        onDefaultFormatChange={selectDiscFormat}
         onDefaultSpeedChange={setSpeed}
         onEjectAfterChange={setEjectAfter}
         onClose={() => setShowSettings(false)}

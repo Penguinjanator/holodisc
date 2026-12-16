@@ -24,7 +24,8 @@ test("the setup sheet and the disc plan use the same physical capacity and decim
     probe: null, busyMessage: null, burnProgress: null,
   } as unknown as Parameters<typeof BurnSheetModal>[0];
   const html = renderToStaticMarkup(createElement(BurnSheetModal, props));
-  expect(html).toContain("25.03 GB (~46 min to write at 2×)");
+  expect(html).toContain("25.03 GB");
+  expect(html).toMatch(/class="burn-estimate"[^>]*>~46 min · 2×</);
 });
 
 test("Max uses the reported kB/s for matching media and native fallbacks otherwise", () => {

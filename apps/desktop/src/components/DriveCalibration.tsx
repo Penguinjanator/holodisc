@@ -4,6 +4,7 @@ import { IconImage, IconDisc } from "./Icons";
 import { matchMediaId } from "@holodisc/optical/bdStock";
 import { expectedDrive, type DriveProfile, edgeCorrection, manualStock, readProfile, saveProfile, validSettings } from "../lib/driveProfiles";
 import { calibrationStep, type Observation } from "@holodisc/optical/calibrationAgent";
+import { BurnDetails } from "./BurnHistory";
 import { readHistory } from "../lib/burnHistory";
 import { inspectDrivePhoto } from "@holodisc/optical/photo";
 import type { OpticalImageTag } from "../tauriBridge";
@@ -189,14 +190,17 @@ function PhotoTrial({ apply, guide, hint, writer, manualSettings }: {
   const [degrees, setDegrees] = useState<number | null>(null);
   const [message, setMessage] = useState("");
   const [observation, setObservation] = useState<Observation | null>(null);
-  const receipt = useMemo(() => observation === "failed" || observation === "still"
-    ? readHistory().find(r => observation === "failed" ? /^Error: /m.test(r.report) : r.completed && r.format === "bdr")
-    : undefined, [observation]);
+  const [selectedId, setSelectedId] = useState("");
+  const candidates = useMemo(() => observation === "failed" || observation === "still"
+    ? readHistory().filter(r => observation === "failed" ? /^Error: /m.test(r.report) : r.completed && r.format === "bdr")
+    : [], [observation]);
+  const receipt = candidates.find(item => item.id === selectedId);
   const step = observation && calibrationStep(observation, receipt?.report);
   function guideTo(next: Observation | null) {
     setTesting(false);
     setDegrees(null);
     setMessage("");
+    setSelectedId("");
     setObservation(next);
   }
   async function inspect(file: File) {
@@ -226,14 +230,21 @@ function PhotoTrial({ apply, guide, hint, writer, manualSettings }: {
   return <>
     <CalibrationSteps current={degrees !== null ? 3 : step || reading ? 2 : 0} />
     {step ? <div className="burn-cal-guide burn-cal-assistant">
-      {receipt && <details>
-        <summary>{observation === "failed" ? "Last failed burn" : "Last completed BD-R"} · {new Date(receipt.when).toLocaleString()}</summary>
-        <pre style={{whiteSpace: "pre-wrap", userSelect: "text"}}>{receipt.report}</pre>
-      </details>}
       {observation === "start" && <span>Tilt the shiny side under one small white LED. Rotate the disc slowly.</span>}
       {(observation === "start" || observation === "rings") && <Examples />}
       {(observation === "spokes" || observation === "retake") && <div className="cal-crop"><FiveRingDiagram /></div>}
       <strong role="status">{step.prompt}</strong>
+      {step.showReport && <>
+        {candidates.length > 0 && <label className="burn-cal-btns">Choose the matching burn
+          <select value={selectedId} onChange={event => setSelectedId(event.target.value)}>
+            <option value="">No matching burn</option>
+            {candidates.map(item => <option key={item.id} value={item.id}>
+              {new Date(item.when).toLocaleString()} · {{ bdr: "BD-R", dvdr: "DVD", cdr700: "CD" }[item.format]}
+            </option>)}
+          </select>
+        </label>}
+        <BurnDetails key={selectedId} report={receipt?.report ?? ""} fixedResult={observation === "failed" ? "failed" : "rings"} />
+      </>}
       <div className="burn-cal-btns">
         {step.actions.filter(action => observation !== "start" || action.id !== "check").map(({ id, label }) => id === "photo"
           ? <PhotoPicker key={id} reading={reading} onPhoto={inspect} />
@@ -354,7 +365,7 @@ export function RecordDriveTest({ result, verificationTrim, reportActions }: { r
         {inspection === "rings" ?
           <span role="status">Move the light to one side and tilt the same disc again. Still only circles? Keep this disc. Don’t save or burn again.</span> :
           <span>Look for five groups of short bars, like spokes on a wheel.</span>}
-        {inspection === "rings" && <><span>Copy the details and paste them into the GitHub form. Reports are public. Remove personal information before posting.</span>{reportActions}</>}
+        {inspection === "rings" && reportActions}
         <div className="burn-cal-btns">
           <button type="button" className="btn btn-primary" onClick={() => setInspection("compare")}>I see the bars</button>
           {inspection === "look" && <button type="button" className="btn" onClick={() => setInspection("rings")}>I only see circles</button>}

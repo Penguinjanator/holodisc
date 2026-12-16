@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
 import type { DiscFormat } from "@holodisc/optical/dvd";
 import type { DiscProbe } from "../tauriBridge";
+import { BurnDetails } from "../components/BurnHistory";
 import { BurnSheetModal } from "../components/BurnSheetModal";
 import { driveAfterScan, driveReadiness } from "./driveReadiness";
 
@@ -90,7 +91,7 @@ test("Linux offers an actual setup link and a working virtual option without a p
   expect(html).toContain("Linux drive setup");
   expect(html).toContain("AppImage");
   expect(html).not.toContain("packaging/linux/install-udev-rules.sh");
-  expect(html).toContain("Run Virtual Dry-Run");
+  expect(html).toMatch(/btn-pill-cta[^>]*>.*?Simulate<\/span>/);
   expect(html).not.toMatch(disabled);
 });
 
@@ -110,7 +111,7 @@ test.each(["windows", "linux"])("%s makes photo analysis available before loadin
     expect(html).not.toContain("Use 3D Stereo");
     expect(html).not.toContain("Add to Queue");
     expect(html).not.toContain("<span>Coverage</span>");
-    expect(html).not.toContain("Run Virtual Dry-Run");
+    expect(html).not.toContain("btn-pill-cta");
     expect(html).toContain(">Done</button>");
     expect(html).toContain("Start with a blank disc");
     expect(html).toContain("I already burned a disc");
@@ -144,9 +145,13 @@ test("only physical failures offer a burn report and DVD close guidance", () => 
     totalBytes: 65536, usedWrite10Fallback: false } as const;
   const html = sheet(null, undefined, "linux", physical, "dvdr", { burnProgress: failure });
   expect(html).toContain("Copy burn details");
+  expect(html).toContain("Review burn report");
+  expect(html).not.toContain("What do you see?");
+  expect(html).not.toContain("github.com/blosmo/holodisc/issues/new");
   expect(html).toContain("finish the DVD");
   const dryRun = sheet(null, undefined, "linux", virtual("dvdr"), "dvdr", { burnProgress: failure });
   expect(dryRun).not.toContain("Copy burn details");
+  expect(dryRun).not.toContain("Review burn report");
   expect(dryRun).not.toContain("finish the DVD");
 });
 
@@ -184,7 +189,7 @@ test.each(["windows", "linux"])("%s first setup opens the guide without arming a
   expect(html).toContain("Start with a blank disc");
   expect(html).toContain("I already burned a disc");
   expect(html).not.toContain("Prepare five-ring test…");
-  expect(html).not.toContain("Run Virtual Dry-Run");
+  expect(html).not.toContain("btn-pill-cta");
 });
 
 test.each(["windows", "linux"])("%s shows one explicit burn action only after preparation", os => {
@@ -215,5 +220,25 @@ test.each(["windows", "linux"])("%s asks for visual evidence after a completed c
   expect(html).toMatch(/class="cal-comparison"[^>]*hidden[^>]*inert/);
   expect(html).not.toContain("Save profile");
   expect(html).not.toContain("laser-chamber");
-  expect(sheet(null, undefined, os, physical, "bdr", { burnProgress })).not.toContain("I see the bars");
+  const regular = sheet(null, undefined, os, physical, "bdr", { burnProgress });
+  expect(regular).not.toContain("I see the bars");
+  expect(regular).toContain("Rings only");
+  expect(regular).toContain("Review burn report");
+  expect(regular).not.toContain("github.com/blosmo/holodisc/issues/new");
+});
+
+test("the private draft has illustrated choices and keeps filtered diagnostics collapsed", () => {
+  const report = "Drive: LG WH14NS40 · Firmware: 1.03\nProject: /home/alex/main.iso";
+  const html = renderToStaticMarkup(createElement(BurnDetails, { report }));
+  expect(html.match(/aria-pressed="false"/g)).toHaveLength(5);
+  expect(html.match(/class="burn-result-disc"/g)).toHaveLength(5);
+  expect(html).not.toContain("<select");
+  expect(html).toContain('aria-expanded="false"');
+  expect(html).toMatch(/<pre[^>]*hidden[^>]*>Drive: LG WH14NS40/);
+  expect(html).not.toContain("/home/alex");
+  expect(html).toContain("Open report");
+  expect(html).toContain("Copy burn details");
+  const empty = renderToStaticMarkup(createElement(BurnDetails, { report: "" }));
+  expect(empty).toContain("Open report");
+  expect(empty).not.toMatch(/checkbox|aria-pressed|Copy burn details/);
 });

@@ -75,6 +75,8 @@ export type BurnSpeed = "x2" | "x4" | "x6" | "x8" | "max";
 
 export interface BurnProgress {
   historyId?: string | null;
+  /** In-memory receipt if local storage was full when the drive finished. */
+  unsavedReport?: string;
   /** Last native phase before the command rejected. */
   failedAt?: BurnProgress["stage"];
   /** The drive acknowledged ejection. A successful write alone is insufficient. */

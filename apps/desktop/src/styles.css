@@ -135,6 +135,16 @@ textarea {
   flex-shrink: 0;
 }
 
+:root .sidebar-top .disc-format-picker .mac-seg-btn {
+  height: 34px;
+  font-size: 12px;
+}
+
+:root .sidebar-top .disc-format-picker .mac-seg-active {
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 .disc-overview-card {
   display: flex;
   align-items: center;
@@ -1520,6 +1530,7 @@ select:focus-visible,
 .sidebar-footer-btn:focus-visible,
 .mode-tab:focus-visible,
 .mac-seg-btn:focus-visible,
+.burn-rings button:focus-visible,
 .sym-tile:focus-visible,
 .drive-pill:focus-visible,
 .burn-pill:focus-visible,
@@ -5451,4 +5462,200 @@ input[type="range"]::-webkit-slider-thumb {
 [data-calibration] .burn-drive-meta:has(.disclosure-btn:only-child) { padding-inline: 0; }
 @media (min-width: 601px) {
   [data-calibration] .burn-mac-setup-body { --burn-label: 136px; }
+}
+
+.burn-report {
+  container: report / inline-size;
+  min-width: 0;
+  width: 100%;
+  gap: 10px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.burn-cal-card > .burn-report { margin-top: 10px; }
+.burn-results { border: 0; min-width: 0; margin: 0; padding: 0; }
+.burn-results legend { font-weight: 600; font-size: 14px; padding: 0 0 9px; }
+.burn-result-options { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; }
+.burn-result-options button {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 4px 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.burn-result-options button > span:last-of-type {
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  min-height: 2.5em;
+  display: grid;
+  align-items: center;
+}
+.burn-result-options button > svg { position: absolute; top: 5px; right: 5px; color: var(--accent); }
+.burn-result-options button[aria-pressed=true] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.burn-report :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.burn-result-disc {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 50%;
+  color: #e5fcff;
+  background: repeating-radial-gradient(circle, #fff1 0 .4px, transparent .6px 1.65px),
+    conic-gradient(from 25deg, #161b27, #384261 10%, #9fb5cb 16%, #836597 20%, #2c3445 27%,
+      #131521 41%, #35415a 57%, #64b5be 65%, #555491 70%, #1f2836 85%, #161b27);
+  box-shadow: inset 0 0 0 1px #effaff55, 0 2px 6px #0003;
+}
+.burn-result-disc svg { display: block; position: absolute; inset: 0; width: 100%; height: 100%; stroke-width: 1.35; }
+.burn-result-disc::after {
+  content: "";
+  position: absolute;
+  inset: 37%;
+  border-radius: 50%;
+  background: radial-gradient(circle, #101421 38%, #b1b8c5 40%, #343946 48%, #151824 66%, #bbc1d3 69%);
+}
+
+.burn-report-options, .burn-report-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 10px;
+}
+.burn-report-options :is(label, button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  cursor: pointer;
+}
+.burn-report-options input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
+.burn-report-options button {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+}
+.burn-report-options [aria-expanded=true] svg { transform: rotate(180deg); }
+.burn-report pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 12em;
+  overflow: auto;
+  font: 12px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  border-radius: var(--radius-control);
+  background: var(--surface-input);
+}
+.burn-report-actions { row-gap: 8px; }
+.burn-report-actions .btn { flex: 1 1 140px; min-height: 42px; height: auto; font-size: 13px; white-space: normal; }
+.burn-report .burn-caption { font-size: 12px; }
+@container report (max-width: 389px) {
+  .burn-result-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container report (max-width: 249px) {
+  .burn-result-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (hover: hover) {
+  .burn-result-options button[aria-pressed=false]:hover { background: var(--surface-subtle-hover); }
+  .burn-report-options button:hover { text-decoration: underline; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .burn-result-options button { transition: transform 120ms var(--ease-out), background-color 140ms ease, border-color 140ms ease; }
+  .burn-result-options button:active:not(:focus-visible) { transform: scale(.97); }
+}
+
+/* Only the setup screen uses these controls. Keep the laser and calibration views independent. */
+.modal-burn-mac[data-preflight] {
+  width: min(620px, 94vw);
+  max-height: 94vh;
+}
+[data-preflight] :is(.burn-mac-header, .burn-mac-footer) { flex: none; padding: 16px 22px; }
+[data-preflight] .burn-mac-header-text h2 { font-size: 21px; }
+[data-preflight] .burn-mac-setup-body { padding: 18px 22px; gap: 14px; }
+[data-preflight] :is(.burn-mac-subtitle, .burn-caption, .banner-row, .notice, .disclosure-btn, .btn, .burn-estimate) {
+  font-size: 13px;
+  line-height: 1.4;
+}
+[data-preflight] :is(.btn, .icon-btn, .mac-seg-btn, select) { min-height: 38px; font-size: 14px; }
+[data-preflight] .icon-btn { min-width: 38px; }
+[data-preflight] .burn-writer .burn-drive-row { flex-wrap: wrap; }
+[data-preflight] .burn-writer .inline-label { width: 100%; }
+[data-preflight] :is(.burn-writer .inline-label, .burn-coverage > span, .field-label-group) {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 14px;
+}
+[data-preflight] .burn-drive-meta { padding: 0; gap: 4px 18px; font-size: 13px; }
+[data-preflight] .burn-drive-meta .disclosure-btn { min-height: 30px; }
+.burn-checks { display: grid; gap: 8px; }
+.burn-checks:empty { display: none; }
+[data-preflight] .burn-checks {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+:root .modal-burn-mac[data-preflight] .burn-checks :is(.notice, .banner-row) {
+  background: transparent;
+  border: none;
+  padding: 0;
+  flex-wrap: wrap;
+}
+.burn-coverage { display: grid; gap: 8px; }
+.burn-rings { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.burn-rings button {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  padding: 10px 4px;
+  gap: 8px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  border-radius: 10px;
+  cursor: pointer;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+}
+.burn-rings button:hover { border-color: var(--accent); }
+.burn-rings button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.burn-rings button[aria-pressed=true] svg { color: var(--accent); }
+[data-preflight] .burn-choice { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+[data-preflight] .mac-seg-btn[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--accent); }
+.burn-tools-row { display: flex; gap: 20px; flex-wrap: wrap; }
+[data-preflight] .burn-tools-row .disclosure-btn {
+  min-height: 36px;
+  font-size: 14px;
+  color: var(--text);
+}
+.burn-estimate { font-variant-numeric: tabular-nums; color: var(--muted); }
+@media (max-width: 540px) {
+  [data-preflight] :is(.burn-mac-header, .burn-mac-footer, .burn-mac-setup-body) { padding: 12px; }
+  .burn-rings button { flex-direction: column; font-size: 13px; }
 }

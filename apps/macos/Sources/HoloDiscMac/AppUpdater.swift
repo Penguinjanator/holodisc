@@ -1,5 +1,6 @@
 import AppKit
 import HoloDiscCore
+import HoloDiscInstallerSupport
 import SwiftUI
 
 extension StudioModel {
@@ -8,12 +9,12 @@ extension StudioModel {
         exportProgress != nil || AppInstallCoordinator.shared.isInstalling || AppInstallCoordinator.shared.showInstallSheet
     }
 
-    func updateAdvice(opening: Bool) -> String? {
-        if autoPrint || printCountdown != nil || (opening && !printQueue.isEmpty) {
-            return "Finish the print queue and turn off Auto before opening the update."
+    var updateAdvice: String? {
+        if autoPrint || printCountdown != nil || !printQueue.isEmpty {
+            return "Finish the print queue and turn off Auto before updating."
         }
-        if updatesPaused || (opening && isProbingDrive) { return "Finish the current task before updating." }
-        if opening && hasUnsavedChanges { return "Save your project before opening the update." }
+        if updatesPaused || isProbingDrive { return "Finish the current task before updating." }
+        if !UpdateInstall(destination: Bundle.main.bundleURL).supported { return "Install HoloDisc in Applications before updating." }
         return nil
     }
 }
@@ -32,7 +33,7 @@ final class AppUpdater {
     private(set) var release: StableUpdate? {
         didSet { UserDefaults.standard.set(release?.reminder, forKey: Self.reminderKey) }
     }
-    private(set) var saved: URL?
+    private var pending: UpdateInstall?
     private(set) var message: String?
     private(set) var failed = false
     private(set) var percent: Int?
@@ -64,7 +65,6 @@ final class AppUpdater {
     var title: String {
         if let percent { return "Downloading \(percent)%" }
         if verifying { return "Verifying…" }
-        if saved != nil { return "Open update" }
         return "Update available"
     }
 
@@ -88,12 +88,10 @@ final class AppUpdater {
             do {
                 let latest = try await StableUpdate.latest(current: current)
                 guard !Task.isCancelled, !model.updatesPaused else { return }
-                if latest != release { saved = nil }
                 release = latest
                 failed = false
                 if let latest {
-                    message = saved == nil ? "HoloDisc \(latest.version) is available."
-                        : "Saved HoloDisc \(latest.version) to Downloads."
+                    message = "HoloDisc \(latest.version) is available."
                 } else {
                     message = automatic ? nil : "HoloDisc is up to date."
                 }
@@ -101,15 +99,15 @@ final class AppUpdater {
                 guard !Task.isCancelled, !model.updatesPaused else { return }
                 if !automatic {
                     message = "Couldn’t check for updates. Try again later."
-                } else if saved == nil {
+                } else {
                     message = nil
                 }
             }
         }
     }
 
-    func download(model: StudioModel, menu: Bool = false, reportFailure: Bool = false) {
-        guard enabled, !working, let current, let release, saved == nil, !model.updatesPaused else { return }
+    func install(model: StudioModel, reportFailure: Bool = false) {
+        guard enabled, !working, let current, let release, model.updateAdvice == nil else { return }
         failed = false
         message = nil
         percent = 0
@@ -119,7 +117,7 @@ final class AppUpdater {
             defer {
                 operation = nil
                 percent = nil
-                if (menu || reportFailure && failed) && !model.updatesPaused && !Task.isCancelled {
+                if reportFailure && failed && !model.updatesPaused && !Task.isCancelled {
                     showResult = true
                 }
             }
@@ -135,56 +133,61 @@ final class AppUpdater {
                     if fresh == nil { showResult = true }
                     return
                 }
-                let url = try await fresh.download { [self] value in
+                let stage = UpdateInstall(destination: Bundle.main.bundleURL)
+                guard stage.supported, mkdir(stage.directory.path, 0o700) == 0 else {
+                    throw UpdateError.invalidPackage
+                }
+                defer {
+                    if pending == nil { try? FileManager.default.removeItem(at: stage.directory) }
+                    verifying = false
+                }
+                let url = try await fresh.download(in: stage.directory) { [self] value in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == token, let previous = self.percent, value > previous else { return }
                         self.percent = value
                     }
                 }
-                saved = url
-                message = "Saved HoloDisc \(release.version) to Downloads."
+                percent = nil
+                verifying = true
+                try await stage.prepare(fresh, at: url)
+                try Task.checkCancellation()
+                // No suspension between final preflight and AppKit's quit delegate.
+                pending = stage
+                NSApp.terminate(nil)
+                pending = nil // termination was vetoed
+                failed = true
             } catch {
                 guard !Task.isCancelled else { return }
                 failed = true
-                switch error {
-                case UpdateError.insufficientSpace: message = "Make more space in Downloads and try again."
-                case UpdateError.collision: message = "An item with this name already exists in Downloads."
-                default: message = "Couldn’t verify or save the download. Try again later."
+                if case UpdateError.insufficientSpace = error {
+                    message = "Make more space and try again."
+                } else {
+                    message = "Couldn’t install the update. HoloDisc has kept your current version."
                 }
             }
         }
     }
 
-    func open(model: StudioModel, menu: Bool = false) {
-        guard enabled, !working, let release, let saved, model.updateAdvice(opening: true) == nil else { return }
-        verifying = true
-        failed = false
-        operation = Task {
-            defer {
-                operation = nil
-                verifying = false
-                if menu && failed && !Task.isCancelled { showResult = true }
-            }
-            do {
-                try await release.withVerifiedDownload(at: saved) { url in
-                    guard model.updateAdvice(opening: true) == nil else { return }
-                    if !NSWorkspace.shared.open(url) {
-                        self.failed = true
-                        self.message = "Couldn’t open the update. Use Show in Finder in Settings."
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.saved = nil
-                failed = true
-                message = "The download changed or is missing. Download it again."
-            }
+    /// The update quit path cannot enter the regular “Cancel Burn & Quit”
+    /// confirmation, even when a new burn started during verification.
+    func approveRestart(model: StudioModel) -> Bool? {
+        guard let pending, let release else { return nil }
+        if let advice = model.updateAdvice { message = advice; return false }
+        guard !InstallGate.otherStudioIsOpen else {
+            message = "Close other copies of HoloDisc before updating."
+            return false
         }
-    }
-
-    func reveal(model: StudioModel) {
-        guard let saved, !working, !model.updatesPaused else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([saved])
+        guard model.saveNowSync(), !model.hasUnsavedChanges else {
+            message = "Couldn’t save your project. Save it before updating."
+            return false
+        }
+        do {
+            try UpdateRelaunch.start(stage: pending, release: release)
+            return true
+        } catch {
+            message = "Couldn’t install the update. HoloDisc has kept your current version."
+            return false
+        }
     }
 
     func cancel() { operation?.cancel() }

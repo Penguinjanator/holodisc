@@ -449,7 +449,12 @@ export function BurnSheetModal({
   const [camRotX, setCamRotX] = useState(26);
   const [camRotZ, setCamRotZ] = useState(0);
   const [webglFallback, setWebglFallback] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [tool, setTool] = useState<"advanced" | "spokes" | null>(null);
+  const toolPanel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) setTool(null);
+    else if (tool) toolPanel.current?.scrollIntoView({ block: "nearest" });
+  }, [open, tool]);
   const [localElapsedSecs, setLocalElapsedSecs] = useState(0);
   const dragRef = useRef<{
     x: number;
@@ -671,7 +676,8 @@ export function BurnSheetModal({
         if (!isActive && e.target === e.currentTarget) dismiss();
       }}
     >
-      <div className="modal-card modal-burn-mac" data-calibration={calibrationFlow || undefined}>
+      <div className="modal-card modal-burn-mac" data-calibration={calibrationFlow || undefined}
+        data-preflight={(!sessionActive && !calibrationFlow) || undefined}>
         {/* Header — clean left-aligned typography without redundant disc icon */}
         <div className="burn-mac-header hover-tools-container">
           <div className="burn-mac-header-text">
@@ -681,10 +687,9 @@ export function BurnSheetModal({
             )}
             {!calibrationFlow && <div className="burn-mac-subtitle">
               <span>
-                {image ? image.label : <>{title || "HOLODISC"} · {format === "dvdr" ? "DVD still" : RENDER_STYLE_LABELS[renderStyle]} · {estSize}</>}
-                {!sessionActive && isoPlan && ` (${estDuration} to write at ${effectiveSpeedLabel})`}
+                {image ? image.label : <>{title || "HOLODISC"} · {format === "dvdr" ? "DVD still" : format === "cdr700" ? "CD reflective etching" : `Blu-ray · ${RENDER_STYLE_LABELS[renderStyle]}`} · {estSize}</>}
               </span>
-              {(!sessionActive || !isVirtual) && <button
+              {sessionActive && !isVirtual && <button
                 type="button"
                 className="icon-ghost hover-only-tool"
                 title={viewingTip}
@@ -695,7 +700,7 @@ export function BurnSheetModal({
             </div>}
           </div>
           {!sessionActive && !calibrating && onOpenReview && (
-            <button type="button" className="btn btn-compact" onClick={onOpenReview}
+            <button type="button" className="btn" onClick={onOpenReview}
               title="Multi-angle preview, anaglyph &amp; optical checks">
               <IconListChecks size={14} /> Run Review…
             </button>
@@ -724,7 +729,7 @@ export function BurnSheetModal({
           <div className="burn-mac-active-body">
             <RecordDriveTest key={JSON.stringify([driveTest.key, driveTest.tag])}
               result={driveTest} verificationTrim={image?.verificationTrim}
-              reportActions={<BurnDetails historyId={burnProgress.historyId} report={burnReport(format, hostPlatform?.os, selectedDrive, probe, speed, burnProgress)} />} />
+              reportActions={<BurnDetails fixedResult="rings" historyId={burnProgress.historyId} report={burnProgress.unsavedReport ?? burnReport(format, hostPlatform?.os, selectedDrive, probe, speed, burnProgress)} />} />
           </div> :
           <div className="burn-mac-active-body">
             {driveTest && !image?.parallax && !image?.reference && <CalibrationSteps current={1} />}
@@ -930,7 +935,7 @@ export function BurnSheetModal({
             {!isVirtual && burnProgress && (isCompleted || isFailed) &&
               <>
                 {isCompleted && <div className="burn-caption">Tilt under one white LED to view.</div>}
-                <BurnDetails historyId={burnProgress.historyId} report={burnReport(format, hostPlatform?.os, selectedDrive, probe, speed, burnProgress)} />
+                <BurnDetails format={format} fixedResult={isFailed ? "failed" : undefined} historyId={burnProgress.historyId} report={burnProgress.unsavedReport ?? burnReport(format, hostPlatform?.os, selectedDrive, probe, speed, burnProgress)} />
               </>}
           </div>
         ) : (
@@ -957,12 +962,12 @@ export function BurnSheetModal({
                   title="Refresh optical drives"
                   aria-label="Refresh drives"
                 >
-                  <IconRefresh size={13} />
+                  <IconRefresh size={18} />
                 </button>
                 {selectedDrive && !isVirtual && (
                   <button type="button" className="icon-btn" onClick={onEjectDrive}
                     title="Eject disc tray" aria-label="Eject disc">
-                    <IconEject size={14} />
+                    <IconEject size={18} />
                   </button>
                 )}
               </div>
@@ -979,11 +984,12 @@ export function BurnSheetModal({
                 )}
                 <button type="button" className="disclosure-btn" aria-label="Drive compatibility" title={discAdvice[format]}
                   onClick={() => void openExternalUrl(compatibilityUrl)}>
-                  <IconHelp size={13} />
+                  {calibrating ? <IconHelp size={18} /> : <>Drive compatibility <IconArrowUpRight size={14} /></>}
                 </button>
               </div>
             </div>
 
+            <div className="burn-checks">
             {!isTauri ? (
               <div className="notice">
                 Browser preview mode — run HoloDisc Desktop (Windows or Linux) for direct SCSI optical burning.
@@ -1111,6 +1117,7 @@ export function BurnSheetModal({
                 );
               })()}
 
+            </div>
             {hostPlatform?.os === "linux" && isTauri && (isVirtual || !selectedDrive || probeError) && (
               <details className="burn-caption linux-drive-help">
                 <summary>Can’t see your burner?</summary>
@@ -1229,22 +1236,9 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {/* 4. Burn Coverage Segmented Row */}
-            <div className="burn-choice hover-tools-container">
-              <div className="field-header">
-                <span className="field-label-group">
-                  <span>Coverage</span>
-                  <button
-                    type="button"
-                    className="icon-ghost hover-only-tool"
-                    title={`How wide a ring of the disc gets written. ${fullCoverage} gives true 1:1 proportions.`}
-                    aria-label="Help: Burn Coverage"
-                  >
-                    <IconHelp size={12} />
-                  </button>
-                </span>
-              </div>
-              <div className="mac-seg-track mac-seg-3">
+            <div className="burn-coverage" role="group" aria-label="Coverage">
+              <span>Coverage</span>
+              <div className="burn-rings">
                 {(
                   [
                     ["quickRing", "Quick 7 mm"],
@@ -1255,17 +1249,23 @@ export function BurnSheetModal({
                   <button
                     key={opt}
                     type="button"
-                    className={`mac-seg-btn ${span === opt ? "mac-seg-active" : ""}`}
+                    aria-pressed={span === opt}
                     onClick={() => onSpanChange(opt)}
                   >
+                    <svg aria-hidden="true" viewBox="0 0 40 40" width="36" height="36">
+                      <circle cx="20" cy="20" r="18" fill="none" stroke="currentColor" opacity=".45" />
+                      <circle cx="20" cy="20" r="3" fill="none" stroke="currentColor" opacity=".65" />
+                      <circle cx="20" cy="20" r={opt === "quickRing" ? 9 : opt === "halfDisc" ? 11 : 13}
+                        strokeWidth={opt === "quickRing" ? 2 : opt === "halfDisc" ? 6 : 10}
+                        fill="none" stroke="currentColor" />
+                    </svg>
                     {label}
                   </button>
                 ))}
               </div>
               {span === "quickRing" && (
                 <div className="burn-caption">
-                  Fits the full disc design radially into a {coveredWidthMm.toFixed(1)} mm test ring
-                  ({estDuration} to write). Choose {fullCoverage} for true 1:1 proportions.
+                  The design fits inside the test ring. Choose Full for true proportions.
                 </div>
               )}
             </div>
@@ -1276,22 +1276,15 @@ export function BurnSheetModal({
               <div className="field-header">
                 <span className="field-label-group">
                   <span>Write Speed</span>
-                  <button
-                    type="button"
-                    className="icon-ghost hover-only-tool"
-                    title="Start at 2×. Compare the same design at higher speeds before saving a profile."
-                    aria-label="Help: Write Speed"
-                  >
-                    <IconHelp size={12} />
-                  </button>
                 </span>
               </div>
-              <div className={speedSegClass} style={speedSegStyle}>
+              <div className={speedSegClass} style={speedSegStyle} role="group" aria-label="Write Speed">
                 {speedOpts.map((sp) => (
                   <button
                     key={sp}
                     type="button"
                     className={`mac-seg-btn ${effectiveSpeed === sp ? "mac-seg-active" : ""}`}
+                    aria-pressed={effectiveSpeed === sp}
                     onClick={() => changeSpeed(sp)}
                   >
                     {speedLabel(sp, speedProbe?.maxWriteSpeedX)}
@@ -1311,19 +1304,81 @@ export function BurnSheetModal({
               </div>
             )}
 
-            {/* 6. Collapsible Advanced Options (macOS BurnSheetView parity) */}
-            <div>
-              <button
-                type="button"
-                className="disclosure-btn"
-                onClick={() => setShowAdvanced((v) => !v)}
-                aria-expanded={showAdvanced}
-              >
-                {showAdvanced ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
-                <span>Advanced</span>
-              </button>
-
-              {showAdvanced && (
+            <div className="burn-tools" ref={toolPanel}>
+              <div className="burn-tools-row">
+                {onSpiralShearChange && (
+                  <button type="button" className="disclosure-btn" aria-expanded={tool === "spokes"}
+                    onClick={() => setTool(tool === "spokes" ? null : "spokes")}>
+                    {tool === "spokes" ? <IconChevronDown size={16} /> : <IconChevronRight size={16} />}
+                    Test spokes
+                  </button>
+                )}
+                <button type="button" className="disclosure-btn" aria-expanded={tool === "advanced"}
+                  onClick={() => setTool(tool === "advanced" ? null : "advanced")}>
+                  {tool === "advanced" ? <IconChevronDown size={16} /> : <IconChevronRight size={16} />}
+                  Advanced
+                </button>
+              </div>
+              {tool === "spokes" && onSpiralShearChange && (
+                <div className="burn-advanced-box">
+                  <div className="burn-cal-block">
+                    <div className="field-header">
+                      <span>Spiral Straightness Trim</span>
+                      <strong style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {spiralShearTrimDeg >= 0 ? `+${spiralShearTrimDeg}°` : `${spiralShearTrimDeg}°`}
+                      </strong>
+                    </div>
+                    <input
+                      type="range"
+                      min={Math.min(-45, profile?.spiralShearTrimDeg ?? 0)}
+                      max={Math.max(45, profile?.spiralShearTrimDeg ?? 0)}
+                      step={1}
+                      value={spiralShearTrimDeg}
+                      aria-label="Spiral Straightness Trim"
+                      disabled={!!profile}
+                      onChange={(e) => onSpiralShearChange(Number(e.target.value))}
+                    />
+                  </div>
+                  {onBurnCalibrationRing && spokeProblem && <span className="burn-caption">{spokeProblem}</span>}
+                  {onBurnCalibrationRing && (
+                    <div className="burn-caption">
+                      {isVirtual ? "Simulate the calibration spokes without writing a disc."
+                        : `Burn calibration spokes only. This uses a blank disc. Your project and files are excluded. ${formatBytes(spokeBytes)} (${spokeTime} to write at ${effectiveSpeedLabel}).`}
+                    </div>
+                  )}
+                  <div className="burn-cal-btns">
+                    {!profile && spiralShearTrimDeg !== 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() => onSpiralShearChange(0)}
+                      >
+                        Reset 0°
+                      </button>
+                    )}
+                    {onPreviewCalibrationSpokes && (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={onPreviewCalibrationSpokes}
+                      >
+                        {format === "cdr700" ? CD_CALIBRATION_SPOKE : "Preview Spokes"}
+                      </button>
+                    )}
+                    {onBurnCalibrationRing && (
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() => onBurnCalibrationRing(effectiveSpeed, profile)}
+                        disabled={!isTauri || !readiness.canStart || !!spokeProblem}
+                      >
+                        {isVirtual ? "Simulate Spokes" : "Burn Spokes"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {tool === "advanced" && (
                 <div className="burn-advanced-box">
                   <div className="burn-drive-row">
                     <span className="burn-caption" style={{ flex: 1 }}>{discAdvice[format]}</span>
@@ -1331,6 +1386,7 @@ export function BurnSheetModal({
                       <IconImport size={13} /> Export .iso…
                     </button>
                   </div>
+                  <div className="burn-caption">{viewingTip}</div>
                   {parallax && !parallax.warning && <div className="burn-caption">{parallaxSummary(parallax)}</div>}
                   <div className="burn-map-card">
                     <div className="field-header" style={{ marginBottom: 6 }}>
@@ -1386,64 +1442,6 @@ export function BurnSheetModal({
                   {onMediaPresetChange && <MediaStock key={mediaPreset} value={mediaPreset}
                     disabled={!!profile} onChange={onMediaPresetChange} />}
 
-                  {onSpiralShearChange && (
-                    <div className="burn-cal-block">
-                      <div className="field-header">
-                        <span>Spiral Straightness Trim</span>
-                        <strong style={{ fontVariantNumeric: "tabular-nums" }}>
-                          {spiralShearTrimDeg >= 0 ? `+${spiralShearTrimDeg}°` : `${spiralShearTrimDeg}°`}
-                        </strong>
-                      </div>
-                      <input
-                        type="range"
-                        min={Math.min(-45, profile?.spiralShearTrimDeg ?? 0)}
-                        max={Math.max(45, profile?.spiralShearTrimDeg ?? 0)}
-                        step={1}
-                        value={spiralShearTrimDeg}
-                        aria-label="Spiral Straightness Trim"
-                        disabled={!!profile}
-                        onChange={(e) => onSpiralShearChange(Number(e.target.value))}
-                      />
-                      <div className="burn-cal-btns">
-                        {!profile && spiralShearTrimDeg !== 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-compact"
-                            onClick={() => onSpiralShearChange(0)}
-                          >
-                            Reset 0°
-                          </button>
-                        )}
-                        {onPreviewCalibrationSpokes && (
-                          <button
-                            type="button"
-                            className="btn btn-compact"
-                            onClick={onPreviewCalibrationSpokes}
-                          >
-                            {format === "cdr700" ? CD_CALIBRATION_SPOKE : "Preview Spokes"}
-                          </button>
-                        )}
-                        {onBurnCalibrationRing && (
-                          <button
-                            type="button"
-                            className="btn btn-compact"
-                            onClick={() => onBurnCalibrationRing(effectiveSpeed, profile)}
-                            disabled={!isTauri || !readiness.canStart || !!spokeProblem}
-                          >
-                            {isVirtual ? "Simulate Spokes" : "Burn Spokes"}
-                          </button>
-                        )}
-                      </div>
-                      {onBurnCalibrationRing && spokeProblem && <span className="burn-caption">{spokeProblem}</span>}
-                      {onBurnCalibrationRing && (
-                        <div className="burn-caption">
-                          {isVirtual ? "Simulate the calibration spokes without writing a disc."
-                            : `Burn calibration spokes only. This uses a blank disc. Your project and files are excluded. ${formatBytes(spokeBytes)} (${spokeTime} to write at ${effectiveSpeedLabel}).`}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
                   {(probe || hostPlatform) && (
                     <div className="scsi-chip-row">
                       {hostPlatform && <span className="scsi-chip">{hostPlatform.transportName}</span>}
@@ -1485,12 +1483,11 @@ export function BurnSheetModal({
                       <button
                         type="button"
                         className="btn btn-compact"
-                        style={{ height: 22, padding: "0 6px", fontSize: 10.5, gap: 4 }}
                         onClick={() => {
                           void navigator.clipboard?.writeText(cliCommand);
                         }}
                       >
-                        <IconCopy size={11} />
+                        <IconCopy size={15} />
                         <span>Copy</span>
                       </button>
                     </div>
@@ -1587,6 +1584,7 @@ export function BurnSheetModal({
               <button type="button" className="btn" onClick={onClose}>
                 Cancel
               </button>
+              {isoPlan && <span className="burn-estimate" role="status">{estDuration} · {effectiveSpeedLabel}</span>}
               <div className="burn-mac-footer-right">
                 <button
                   type="button"
@@ -1609,10 +1607,10 @@ export function BurnSheetModal({
                   <span>
                     {wallActive && activeTileLabel
                       ? isVirtual
-                        ? `Dry-Run Tile ${activeTileLabel}`
+                        ? `Simulate tile ${activeTileLabel}`
                         : `Burn Tile ${activeTileLabel}`
                       : isVirtual
-                        ? "Run Virtual Dry-Run"
+                        ? "Simulate"
                         : "Burn Disc"}
                   </span>
                 </button>

@@ -291,7 +291,7 @@ struct ConnectionsSettingsView: View {
 
     @ViewBuilder
     private var aboutSection: some View {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.5"
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.6"
         let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
         Section {
             HStack(alignment: .center, spacing: 14) {
@@ -560,7 +560,13 @@ struct BurnHistoryView: View {
             Text("Last 50 burns · Stored on this Mac")
                 .foregroundStyle(.secondary)
             if model.burnHistory.entries.isEmpty {
-                ContentUnavailableView("No burns yet", systemImage: "opticaldisc")
+                ContentUnavailableView {
+                    Label("No burns yet", systemImage: "opticaldisc")
+                } description: {
+                    EmptyView()
+                } actions: {
+                    BurnReportButton(entry: nil)
+                }
             } else {
                 List(model.burnHistory.entries) { entry in
                     DisclosureGroup(isExpanded: Binding(
@@ -580,7 +586,7 @@ struct BurnHistoryView: View {
                 }
                 .listStyle(.inset)
                 HStack {
-                    Link("Share a result", destination: HoloDiscLinks.compatibility)
+                    Link("Drive directory", destination: HoloDiscLinks.compatibility)
                     Spacer()
                     Button("Clear History…") { confirmClear = true }
                         .confirmationDialog("Clear burn history on this Mac?", isPresented: $confirmClear) {
@@ -611,7 +617,7 @@ struct BurnHistoryView: View {
             )) {
                 Text("Not checked").tag(nil as BurnHistory.Feedback?)
                 ForEach(BurnHistory.Feedback.allCases, id: \.self) { result in
-                    Text(result.rawValue).tag(Optional(result))
+                    Text(result.reportLabel).tag(Optional(result))
                 }
             }
             if let feedback = entry.feedback {
@@ -619,9 +625,12 @@ struct BurnHistoryView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.secondary)
             }
-            Button(copied == entry.id ? "Copied" : "Copy burn details") {
-                NSPasteboard.general.clearContents()
-                if NSPasteboard.general.setString(entry.report, forType: .string) { copied = entry.id }
+            HStack {
+                BurnReportButton(entry: entry)
+                Button(copied == entry.id ? "Copied" : "Copy burn details") {
+                    NSPasteboard.general.clearContents()
+                    if NSPasteboard.general.setString(entry.report, forType: .string) { copied = entry.id }
+                }.buttonStyle(.bordered)
             }
         }
         .padding(.vertical, 8)

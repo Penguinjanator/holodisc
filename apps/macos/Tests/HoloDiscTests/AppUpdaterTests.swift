@@ -4,7 +4,7 @@ import Testing
 @testable import HoloDiscCore
 
 struct AppUpdaterTests {
-    private let name = "HoloDisc-2.10.0-macOS-universal.dmg"
+    private let name = "HoloDisc-2.10.0-macOS-universal.zip"
     private var asset: String {
         """
         {"name":"\(name)","state":"uploaded","size":3,
@@ -33,7 +33,7 @@ struct AppUpdaterTests {
                 try select(json.replacingOccurrences(of: "v2.10.0", with: tag))
             }
         }
-        for bad in [release(""), release("\(asset),\(asset)"),
+        for bad in [release(""), release(asset.replacingOccurrences(of: ".zip", with: ".dmg")), release("\(asset),\(asset)"),
                     json.replacingOccurrences(of: "draft\":false", with: "draft\":true"),
                     json.replacingOccurrences(of: "prerelease\":false", with: "prerelease\":true"),
                     json.replacingOccurrences(of: "uploaded", with: "pending"),
@@ -74,6 +74,34 @@ struct AppUpdaterTests {
                     "XCTestConfigurationFilePath", "XCODE_RUNNING_FOR_PREVIEWS"] {
             #expect(!StableUpdate.allowsUpdates(bundleID: "org.holodisc.studio", environment: [key: "1"]))
         }
+    }
+
+    @Test func failedRelaunchRestoresTheInstalledApp() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let install = UpdateInstall(destination: root.appendingPathComponent("HoloDisc.app"))
+        #expect(!install.supported)
+        try manager.createDirectory(at: install.staged, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        try manager.createDirectory(at: install.destination, withIntermediateDirectories: false)
+        func marker(_ app: URL) -> URL { app.appendingPathComponent("version") }
+        try Data("old".utf8).write(to: marker(install.destination))
+        try Data("new".utf8).write(to: marker(install.staged))
+        #expect(throws: CancellationError.self) {
+            try install.replaceAndLaunch { app in
+                let installed = try Data(contentsOf: marker(app))
+                #expect(installed == Data("new".utf8))
+                throw CancellationError()
+            }
+        }
+        #expect(try Data(contentsOf: marker(install.destination)) == Data("old".utf8))
+        #expect(try Data(contentsOf: marker(install.staged)) == Data("new".utf8))
+        try install.replaceAndLaunch { app in
+            #expect(app == install.destination)
+            let installed = try Data(contentsOf: marker(app))
+            #expect(installed == Data("new".utf8))
+        }
+        #expect(try Data(contentsOf: marker(install.destination)) == Data("new".utf8))
     }
 
     @Test func offlineIsAnError() async {
@@ -121,7 +149,7 @@ struct AppUpdaterTests {
         let existing = dir.appendingPathComponent(name)
         try Data("keep".utf8).write(to: existing)
         let stem = existing.deletingPathExtension().lastPathComponent
-        let symlink = dir.appendingPathComponent("\(stem) (1).dmg")
+        let symlink = dir.appendingPathComponent("\(stem) (1).zip")
         try manager.createSymbolicLink(at: symlink, withDestinationURL: dir.appendingPathComponent("absent"))
         for bad in ["ab", "bad", "abcd"] {
             let partial = try UpdateFile(update: update, directory: dir)
@@ -140,7 +168,7 @@ struct AppUpdaterTests {
         try file.append(Data("bc".utf8))
         #expect(file.percent == 100)
         let saved = try file.publish()
-        #expect(saved.lastPathComponent == "\(stem) (2).dmg")
+        #expect(saved.lastPathComponent == "\(stem) (2).zip")
         #expect(try Data(contentsOf: existing) == Data("keep".utf8))
         #expect(try manager.destinationOfSymbolicLink(atPath: symlink.path) == dir.appendingPathComponent("absent").path)
         #expect(try Data(contentsOf: saved) == Data("abc".utf8))
@@ -161,9 +189,9 @@ struct AppUpdaterTests {
             #expect(url == saved)
         }
 
-        let link = dir.appendingPathComponent("redirect.dmg")
+        let link = dir.appendingPathComponent("redirect.zip")
         try manager.createSymbolicLink(at: link, withDestinationURL: saved)
-        for url in [link, dir.appendingPathComponent("missing.dmg")] {
+        for url in [link, dir.appendingPathComponent("missing.zip")] {
             await #expect(throws: UpdateError.self) {
                 try await update.withVerifiedDownload(at: url) { _ in Issue.record("Unexpected open") }
             }

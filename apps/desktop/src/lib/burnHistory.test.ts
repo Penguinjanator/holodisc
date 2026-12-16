@@ -59,5 +59,9 @@ test("persistent history retains 50 independent physical results without storing
 
 test("storage errors never turn a completed write into a failed burn", () => {
   vi.stubGlobal("localStorage", { setItem: () => { throw new Error("Quota exceeded"); } });
-  expect(recordBurn(progress, drive, probe, "linux", "x2", settings)).toMatchObject({ stage: "completed", historyId: null });
+  const result = recordBurn(progress, drive, probe, "linux", "x2", settings);
+  expect(result).toMatchObject({ stage: "completed", historyId: null });
+  expect(result.unsavedReport).toContain("CMCMAG BA5");
+  expect(result.unsavedReport).toContain("Trim -10°");
+  expect(result.unsavedReport).not.toContain("secret");
 });
