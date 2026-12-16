@@ -640,6 +640,9 @@ export function App() {
     return () => { active = false; };
   }, [showHome, showTemplatesPopover, templates.length]);
   const [burnProjectTitle, setBurnProjectTitle] = useState<string>("");
+  const [testReview, setTestReview] = useState<{
+    details: string; approve: () => void;
+  } | null>(null);
   const [testPreparation, setTestPreparation] = useState<number | null>(null);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [queueJobs, setQueueJobs] = useState<StudioQueueJob[]>([]);
@@ -1946,7 +1949,21 @@ export function App() {
         temporaryPath = await prepareTestImage(plan.stock, controller.signal, setTestPreparation);
         controller.signal.throwIfAborted();
       }
-      const chosen = await chooseDriveTest(drive.displayName, burnSpeed, key, temporaryPath);
+      const chosen = await chooseDriveTest(drive.displayName, burnSpeed, key, temporaryPath, () => {
+        controller.signal.throwIfAborted();
+        return new Promise<boolean>(resolve => {
+          const cancel = () => resolve(false);
+          controller.signal.addEventListener("abort", cancel, { once: true });
+          setTestReview({
+            details: [drive.displayName, probe.mediaId, burnSpeed.slice(1) + "×"].filter(Boolean).join(" · "),
+            approve: () => {
+              controller.signal.removeEventListener("abort", cancel);
+              resolve(true);
+            },
+          });
+        });
+      });
+      setTestReview(null);
       controller.signal.throwIfAborted();
       if (!chosen) return;
       if (plan && (chosen.path !== temporaryPath || chosen.tag !== plan.stock || chosen.clusters !== plan.clusters))
@@ -1979,6 +1996,7 @@ export function App() {
       };
       setBurnProgress(testSettings ? recordBurn(failed, drive, probe, hostPlatform?.os, burnSpeed, testSettings, true) : failed);
     } finally {
+      setTestReview(null);
       if (temporaryPath) {
         try { await discardTestImage(temporaryPath); }
         catch (error) { setStatusNotice({ kind: "error", text: String(error) }); }
@@ -6868,6 +6886,7 @@ export function App() {
         ejectAfter={submittedImage ? submittedImage.eject : ejectAfter}
         busyMessage={busyMessage}
         testPreparation={testPreparation}
+        testReview={testReview}
         burnProgress={burnProgress}
         viewingInstruction={viewingInstructionFor(sheetDoc, (sheetDoc.animation ?? defaultMotion).mode)}
         isTauri={isTauriRuntime()}

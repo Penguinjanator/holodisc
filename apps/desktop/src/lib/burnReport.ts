@@ -3,7 +3,7 @@ import { version } from "../../package.json";
 import type { BurnProgress, BurnSpeed, DiscProbe, OpticalDrive } from "../tauriBridge";
 import { formatDriveRates } from "./burnRates";
 
-export const compatibilityUrl = "https://www.holodisc.app/#compatibility";
+export const compatibilityUrl = "https://www.holodisc.app/drives/";
 
 export const discAdvice = {
   bdr: "For 3D, use a single-layer 25 GB HTL BD-R. Avoid LTH, BD-RE and dual-layer discs.",

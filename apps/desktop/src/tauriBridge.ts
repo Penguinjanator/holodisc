@@ -465,7 +465,7 @@ export function opticalImageInfo(tag: OpticalImageTag): {
   return { ...base, verificationTrim, label: `${base.label} · Six check bars at ${verificationTrim}°` };
 }
 
-export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: string | null, preparedPath?: string) {
+export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: string | null, preparedPath?: string, confirmPrepared?: () => Promise<boolean>) {
   if (!isTauriRuntime()) return null;
   const { open, confirm } = await import("@tauri-apps/plugin-dialog");
   const path = preparedPath ?? await open({ multiple: false, directory: false, filters: [{ name: "HoloDisc", extensions: ["iso"] }] });
@@ -477,12 +477,16 @@ export async function chooseDriveTest(drive: string, speed: BurnSpeed, key: stri
   }
   if (preparedPath && (image.parallax || image.mediaPreset !== matchMediaId(expectedDrive(key)?.[3] ?? "")))
     throw new Error("The test does not match the detected disc.");
+  if (preparedPath) {
+    if (!confirmPrepared || !await confirmPrepared()) return null;
+    return { path, tag, ...image };
+  }
   const approved = await confirm(
     `This permanently uses one blank BD-R.
 
-${preparedPath ? "Five-ring test · 8 GiB" : image.label + (image.viewing ? "\n" + image.viewing : "") + "\n" + path}
+${image.label + (image.viewing ? "\n" + image.viewing : "") + "\n" + path}
 ${drive} · ${speed} · ${image.mediaPreset === "sonyBD" ? "Standard" : image.mediaPreset}`,
-    { title: preparedPath ? "Burn test disc?" : "Burn ISO", kind: "warning", okLabel: "Burn disc", cancelLabel: "Cancel" },
+    { title: "Burn ISO", kind: "warning", okLabel: "Burn disc", cancelLabel: "Cancel" },
   );
   return approved ? { path, tag, ...image } : null;
 }

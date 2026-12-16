@@ -25,7 +25,7 @@ Use single-layer 25 GB BD-R HTL for sharp 3D, 4.7 GB DVD-R or DVD+R for softer r
 
 [Find a Blu-ray calibration](https://www.holodisc.app/#calibration-directory). Match the full hub code before selecting a batch in Media Stock. For [the Archgon report](https://github.com/blosmo/holodisc/issues/5), only use Verbatim IMe with `MK-BX6A031 S-0824`. Other `VERBAT-IMe-000` batches can have different radii.
 
-[Compare drive reports or share a result](https://www.holodisc.app/#compatibility). The [public data](docs/DRIVE_REPORTS.json) records individual tests. A successful write alone cannot confirm a visible image. To contribute, include the app version, OS, drive and firmware, enclosure, media ID, speed, write status and visible result. Remove personal details before posting. Maintainers check each public report against its source and leave missing fields null.
+[Compare drive reports or share a result](https://www.holodisc.app/drives/). The [public data](docs/DRIVE_REPORTS.json) records individual tests. A successful write alone cannot confirm a visible image. To contribute, include the app version, OS, drive and firmware, enclosure, media ID, speed, write status and visible result. Remove personal details before posting. Maintainers check each public report against its source and leave missing fields null.
 
 ## Repository Layout
 

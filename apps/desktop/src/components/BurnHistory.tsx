@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { guidance, outcomes, readHistory, saveHistory, type Receipt } from "../lib/burnHistory";
-import { compatibilityUrl } from "../lib/burnReport";
 import { openExternalUrl } from "../tauriBridge";
 import { IconArrowUpRight, IconCopy } from "./Icons";
 
@@ -47,8 +46,8 @@ function Details({ record, fallback }: { record?: Receipt; fallback: string }) {
       <button type="button" className="btn btn-compact" onClick={copy} aria-live="polite">
         <IconCopy size={12} />{status === "copied" ? "Details copied" : "Copy burn details"}
       </button>
-      <button type="button" className="btn btn-compact" onClick={() => void openExternalUrl(compatibilityUrl)}>
-        Drive reports <IconArrowUpRight size={11} />
+      <button type="button" className="btn btn-compact" onClick={() => void openExternalUrl("https://github.com/blosmo/holodisc/issues/new?title=Drive%20report%20-%20")}>
+        Open report form <IconArrowUpRight size={11} />
       </button>
     </div>
     {status === "manual" && <textarea readOnly aria-label="Burn details" style={{ width: "100%" }}

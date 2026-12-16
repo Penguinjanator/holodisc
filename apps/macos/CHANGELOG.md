@@ -2,7 +2,13 @@
 
 All notable changes to HoloDisc are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.2.4] - Unreleased
+## [2.2.5] - Unreleased
+
+- Drive Calibration guides you through Prepare, Burn, Inspect and Save. Start with a blank BD-R or check a disc you already burned.
+- Preview the five-ring test before you confirm the burn. Compare your disc with pictures of straight bars, curved bars and circles.
+- If you see only circles, copy the burn details and open the GitHub report form. You choose what to post.
+
+## [2.2.4] - 2026-12-15
 
 - On first launch, choose **Check my setup** or **Start designing**. You can calibrate later.
 - Open **Drive calibration → Guide me** on Mac, Windows or Linux. Start with a disc you already burned. If you see only circles, the guide walks you through lighting and checks before you use another blank.

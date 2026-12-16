@@ -6,7 +6,7 @@ import { blankForJob, effectiveWriteSpeed, writeSpeedOptions, type PrintQueueCon
 import { guidedTestPlan } from "../lib/guidedTest";
 import { profileKey, type DriveProfile } from "../lib/driveProfiles";
 import { driveReadiness } from "../lib/driveReadiness";
-import { ConfirmPhotoTrial, useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
+import { CalibrationSteps, FiveRingDiagram, ConfirmPhotoTrial, useDriveCalibration, RecordDriveTest, type DriveTestResult } from "./DriveCalibration";
 import { parallaxSummary, type ParallaxReport } from "../lib/parallax";
 import { batchHint, bdGeometry, matchMediaId } from "@holodisc/optical/bdStock";
 import { CD_CALIBRATION_SPOKE } from "@holodisc/optical/cd";
@@ -92,6 +92,7 @@ interface BurnSheetModalProps {
   ejectAfter: boolean;
   busyMessage: string | null;
   testPreparation?: number | null;
+  testReview?: { details: string; approve: () => void } | null;
   burnProgress: BurnProgress | null;
   viewingInstruction: string;
   isTauri: boolean;
@@ -410,6 +411,7 @@ export function BurnSheetModal({
   ejectAfter,
   busyMessage,
   testPreparation,
+  testReview,
   burnProgress,
   viewingInstruction,
   isTauri,
@@ -474,6 +476,7 @@ export function BurnSheetModal({
   const isBurning =
     burnProgress !== null && !["completed", "cancelled", "failed"].includes(burnProgress.stage);
   const preparingTest = testPreparation != null;
+  const review = preparingTest ? testReview : null;
   const isActive = isBurning || busyMessage !== null || preparingTest;
   const sessionActive = isActive || burnProgress !== null;
 
@@ -560,7 +563,6 @@ export function BurnSheetModal({
     allowCalibration && readiness.canStart ? profileKey(selectedDrive, probe, effectiveSpeed) : null,
     projectPreset, projectTrim, span === "full" && renderStyle === "stereoParallax3D",
     {
-      firstSetup: calibrationOrigin === "setup",
       testing, setTesting: openTest => setTestSpeed(openTest ? "x2" : null),
       chooseTest: manualTest,
       prepare: plan && !testIssue && onDriveTest ? () => onDriveTest(effectiveSpeed, plan.key, true) : undefined,
@@ -616,6 +618,8 @@ export function BurnSheetModal({
     selectedDrive,
   )} stream_recording=on -dao holodisc.iso`;
 
+  const calibrationFlow = calibrating || preparingTest ||
+    (sessionActive && !!driveTest && !image?.parallax && !image?.reference);
   const headerTitle = preparing ? "Preparing disc image" : sessionActive
     ? isCompleted
       ? isVirtual
@@ -662,17 +666,20 @@ export function BurnSheetModal({
       className={sessionActive && webglFallback ? "modal-backdrop burn-software" : "modal-backdrop"}
       role="dialog"
       aria-modal="true"
-      aria-label={calibrating ? "Drive calibration" : "Burn Disc"}
+      aria-label={calibrationFlow ? "Drive Calibration" : "Burn Disc"}
       onMouseDown={(e) => {
         if (!isActive && e.target === e.currentTarget) dismiss();
       }}
     >
-      <div className="modal-card modal-burn-mac">
+      <div className="modal-card modal-burn-mac" data-calibration={calibrationFlow || undefined}>
         {/* Header — clean left-aligned typography without redundant disc icon */}
         <div className="burn-mac-header hover-tools-container">
           <div className="burn-mac-header-text">
-            <h2>{preparingTest ? "Preparing five-ring test" : calibrating ? "Drive calibration" : headerTitle}</h2>
-            {!calibrating && !preparingTest && <div className="burn-mac-subtitle">
+            <h2>{calibrationFlow ? "Drive Calibration" : headerTitle}</h2>
+            {calibrationFlow && sessionActive && !preparingTest && (
+              <div className="burn-mac-subtitle" role="status">{headerTitle}</div>
+            )}
+            {!calibrationFlow && <div className="burn-mac-subtitle">
               <span>
                 {image ? image.label : <>{title || "HOLODISC"} · {format === "dvdr" ? "DVD still" : RENDER_STYLE_LABELS[renderStyle]} · {estSize}</>}
                 {!sessionActive && isoPlan && ` (${estDuration} to write at ${effectiveSpeedLabel})`}
@@ -700,11 +707,27 @@ export function BurnSheetModal({
         {/* Body swaps cleanly between Pre-Burn Setup and Full-Width Immersive Laser Chamber */}
         {preparingTest ? (
           <div className="burn-mac-setup-body">
+            <CalibrationSteps current={review ? 1 : 0} />
+            <strong>{review ? "Burn test disc?" : "Preparing five-ring test"}</strong>
+            <FiveRingDiagram />
+            {review ? <>
+              <strong>Five-ring test · 8 GiB</strong>
+              <span>{review.details}</span>
+              <span>This permanently uses one blank BD-R. Your project will not be burned.</span>
+            </> : <>
             <progress aria-label="Preparing five-ring test" value={testPreparation} max={1} style={{width: "100%"}} />
             <span>{Math.floor(testPreparation * 100)}% · Nothing has been written. You’ll confirm before burning.</span>
+            </>}
           </div>
         ) : sessionActive ? (
+          isCompleted && !isVirtual && driveTest && !image?.parallax && !image?.reference ?
           <div className="burn-mac-active-body">
+            <RecordDriveTest key={JSON.stringify([driveTest.key, driveTest.tag])}
+              result={driveTest} verificationTrim={image?.verificationTrim}
+              reportActions={<BurnDetails historyId={burnProgress.historyId} report={burnReport(format, hostPlatform?.os, selectedDrive, probe, speed, burnProgress)} />} />
+          </div> :
+          <div className="burn-mac-active-body">
+            {driveTest && !image?.parallax && !image?.reference && <CalibrationSteps current={1} />}
             <div
               ref={stageRef}
               className="laser-chamber"
@@ -761,7 +784,9 @@ export function BurnSheetModal({
                 setCamRotZ(0);
               }}
             >
-              {image ? <strong>{image.label} · {progressPct}%</strong> : !webglFallback ? (
+              {image && !image.parallax && !image.reference ? (
+                <FiveRingDiagram extraBars={image.verificationTrim != null} />
+              ) : image ? <strong>{image.label} · {progressPct}%</strong> : !webglFallback ? (
                 <BurnChamberWebGL
                   field={field}
                   format={format}
@@ -845,10 +870,7 @@ export function BurnSheetModal({
                   </div>
                   {!isVirtual && (
                     <div style={{ marginTop: 4 }}>
-                      {driveTest && !image?.parallax && !image?.reference
-                        ? <RecordDriveTest key={JSON.stringify([driveTest.key, driveTest.tag])}
-                            result={driveTest} verificationTrim={image?.verificationTrim} />
-                        : viewingTip}
+                      {viewingTip}
                       {completedPhotoTrial && <ConfirmPhotoTrial profile={completedPhotoTrial} />}
                     </div>
                   )}
@@ -1101,7 +1123,7 @@ export function BurnSheetModal({
               </details>
             )}
 
-            {calibrating ? calibration.panel : <>
+            {!calibrating && <>
             {calibration.temporary && <span className="burn-caption" role="status">This burn only · {spiralShearTrimDeg}°</span>}
             {wallActive && wallMetrics && activeTileLabel && (
               <div
@@ -1278,6 +1300,7 @@ export function BurnSheetModal({
               </div>
             </div>
 
+            {calibrating && calibration.panel}
             {!calibrating && <>
             {coveredWidthMm < 3.0 && !isVirtual && (
               <div className="banner-row banner-warn">
@@ -1485,10 +1508,13 @@ export function BurnSheetModal({
         {/* Footer Bar — exact macOS BurnSheetView.swift alignment (Export .iso left; Cancel + Primary CTA right) */}
         <div className="modal-footer burn-mac-footer">
           {preparingTest ? (
-            <button type="button" className="btn" style={{marginLeft: "auto"}} onClick={onCancelBurn}>Cancel</button>
+            <div className="burn-mac-footer-right" style={{marginLeft: "auto"}}>
+              <button type="button" className="btn" onClick={onCancelBurn}>Cancel</button>
+              {review && <button type="button" className="btn btn-primary" onClick={review.approve}>Burn test disc</button>}
+            </div>
           ) : calibrating ? (
             <div className="burn-mac-footer-right" style={{ marginLeft: "auto" }}>
-              <button type="button" className="btn btn-primary"
+              <button type="button" className={calibration.temporary ? "btn btn-primary" : "btn"}
                 onClick={backToBurn || calibration.temporary ? onReturnToBurn : onClose}>
                 {backToBurn ? "Back to Burn Disc" : calibration.temporary ? "Continue to Burn Disc" : "Done"}
               </button>
@@ -1598,3 +1624,5 @@ export function BurnSheetModal({
     </div>
   );
 }
+
+// Schematic of the generated test, independent of the project's artwork.

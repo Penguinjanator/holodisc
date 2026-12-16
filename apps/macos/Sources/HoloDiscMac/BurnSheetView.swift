@@ -56,6 +56,8 @@ struct BurnSheetView: View {
     @AppStorage("DriveCalibration.v1") private var calibrationData = Data()
     #endif
     @State private var manualKey: DriveCalibrationKey?
+    private enum Inspection { case look, rings, compare }
+    @State private var inspection: Inspection = .look
     @State private var selectedBars = 0
     @State private var photo: DrivePhoto?
     @State private var trial: DriveCalibration?
@@ -67,6 +69,7 @@ struct BurnSheetView: View {
         let progress = Progress(totalUnitCount: 0)
     }
     @State private var preparation: TestPreparation?
+    @State private var readyTest: PreparedDriveTest?
     @State private var showingTest = false
     @State private var guidance: DrivePhoto.Guidance?
     @State private var guidePage = "start"
@@ -107,14 +110,11 @@ struct BurnSheetView: View {
         VStack(spacing: 0) {
             if model.showingDriveCalibration && !sessionActive && burnFormat == .bdr25 {
                 driveCalibrationView
-                    .onAppear {
-                        if model.guideFirstDisc {
-                            model.guideFirstDisc = false
-                            guideTo("start")
-                        }
-                    }
+                    .controlSize(.large)
+                    .onAppear { model.guideFirstDisc = false }
             } else {
                 burnView
+                    .controlSize(sessionActive && model.burnedDriveTest?.kind == .calibration ? .large : .regular)
             }
         }
         .frame(minWidth: 560, idealWidth: 600, minHeight: 500, idealHeight: 580, maxHeight: 740)
@@ -153,6 +153,7 @@ struct BurnSheetView: View {
             }
         }
         .onChange(of: model.burnedDriveTest?.url) { _, _ in
+            inspection = .look
             selectedBars = 0
             photo = nil
             photoRequest = nil
@@ -175,14 +176,14 @@ struct BurnSheetView: View {
             // Clean typographic header (no redundant disc icon above the 3D laser chamber)
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(sessionActive ? (completed ? (drive.isVirtual ? "Virtual Dry-Run Complete" : "Burn Complete") : (drive.isVirtual ? "Virtual Laser Dry-Run" : "Burning Hologram Disc")) : "Burn Disc")
+                    Text(sessionActive && model.burnedDriveTest?.kind == .calibration ? "Drive Calibration" : sessionActive ? (completed ? (drive.isVirtual ? "Virtual Dry-Run Complete" : "Burn Complete") : (drive.isVirtual ? "Virtual Laser Dry-Run" : "Burning Hologram Disc")) : "Burn Disc")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.primary)
                     HStack(spacing: 5) {
                         let title = sessionActive && !model.burnProjectTitle.isEmpty ? model.burnProjectTitle : model.project.title
                         let style = (sessionActive ? model.burnedRenderStyle : nil) ?? model.project.renderStyle
                         let effect = isCD ? CD.effectLabel : style.creativeLabel
-                        let label = sessionActive && isDriveTest ? title : "\(title) · \(effect)"
+                        let label = sessionActive && model.burnedDriveTest?.kind == .calibration && completed ? "Burn Complete" : sessionActive && isDriveTest ? title : "\(title) · \(effect)"
                         Text("\(label) · \(estSize)" +
                              (sessionActive ? "" : " (\(estTime) to write at \(speedDisplayLabel(speed)))"))
                             .font(.system(size: 12).monospacedDigit())
@@ -199,7 +200,7 @@ struct BurnSheetView: View {
                 } label: {
                     Label("Burn History", systemImage: "clock.arrow.circlepath")
                 }
-                .controlSize(.small)
+                .controlSize(sessionActive && model.burnedDriveTest?.kind == .calibration ? .large : .small)
                 .labelStyle(.iconOnly)
                 .help("Burn History")
                 .sheet(isPresented: $showingHistory) { BurnHistoryView(model: model) }
@@ -210,7 +211,13 @@ struct BurnSheetView: View {
 
             Divider()
 
-            if sessionActive {
+            if completed, let progress, let test = model.burnedDriveTest, test.kind == .calibration {
+                ScrollView {
+                    inspectionView(test, progress: progress)
+                        .padding(20)
+                }
+            } else if sessionActive {
+                if model.burnedDriveTest?.kind == .calibration { CalibrationSteps(current: 1).padding(.horizontal, 20) }
                 activeBurnStage(map: map)
             } else {
                 ScrollView(.vertical) {
@@ -248,12 +255,16 @@ struct BurnSheetView: View {
         let versionToRender = model.burnField != nil ? model.burnFieldVersion : model.fieldVersion
         return VStack(alignment: .leading, spacing: 12) {
             ZStack {
-                if isDriveTest {
-                    Image(systemName: "opticaldisc")
-                        .font(.system(size: 74))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black)
+                if let test = model.burnedDriveTest {
+                    if test.kind == .calibration {
+                        FiveRingDiagram(extraBars: test.verificationTrim != nil)
+                            .padding(28)
+                            .background(Color.black)
+                    } else {
+                        Text(test.url.lastPathComponent)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black)
+                    }
                 } else {
                     LaserBurnMetalView(
                         field: fieldToRender,
@@ -345,15 +356,7 @@ struct BurnSheetView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    Button(copiedDetails ? "Copied" : "Copy burn details") {
-                        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-                        let report = model.burnHistory.entries.first(where: { $0.id == model.activeHistoryID })?.report
-                            ?? progress.compatibilityReport(version: version, speed: speed)
-                        NSPasteboard.general.clearContents()
-                        copiedDetails = NSPasteboard.general.setString(report, forType: .string)
-                    }
-                    .controlSize(.small)
-                    .help("Copies drive, disc, speed and status. No project names or file paths.")
+                    copyBurnDetailsButton(progress)
                     Spacer()
                     if let id = model.activeHistoryID, completed {
                         Button("Rate image…") { showingHistory = true }
@@ -1214,30 +1217,7 @@ struct BurnSheetView: View {
             if p.verifiedSectorCount > 0 {
                 Readout(label: "Verified sectors", value: String(p.verifiedSectorCount))
             }
-            if let test = model.burnedDriveTest, test.kind == .calibration {
-                if test.verificationTrim != nil {
-                    Text("Check the six extra bars between groups 1 and 2. Leave the profile unsaved if they curve.")
-                        .font(Theme.caption)
-                } else {
-                    photoPanel
-                }
-                Picker("Straightest group", selection: $selectedBars) {
-                    Text("No clear image").tag(0)
-                    if test.verificationTrim == nil, let photo {
-                        Text("Camera suggestion · \(photo.fittedTrimDegrees)°").tag(-1)
-                    }
-                    if let check = test.verificationTrim {
-                        Text("6 · \(check)°").tag(6)
-                    }
-                    ForEach(1...5, id: \.self) { bars in
-                        Text("\(bars) · \(DriveCalibration.groupTrims[bars - 1])°").tag(bars)
-                    }
-                }
-                if let result = test.result(after: p.stage, bars: selectedBars == -1 ? (photo?.bars ?? 0) : selectedBars,
-                                            photo: selectedBars == -1 ? photo : nil) {
-                    saveProfileButton(result, sixBars: selectedBars == 6)
-                }
-            } else if let result = model.burnedCalibration {
+            if let result = model.burnedCalibration {
                 saveProfileButton(result)
             }
         }
@@ -1344,45 +1324,63 @@ private extension BurnSheetView {
                 .font(.system(size: 17, weight: .semibold))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
+            CalibrationSteps(current: readyTest != nil ? 1 : (pendingFit != nil || activeTrial != nil ? 3 : (guidance != nil || photoRequest != nil ? 2 : 0)))
+                .padding(.horizontal, 20).padding(.bottom, 12)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Group {
-                        drivePickerRow
-                        if !drive.isVirtual { readinessBanner }
-                        speedControls(probe: model.driveProbe)
+            if let readyTest {
+                testConfirmation(readyTest)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if preparation == nil && (showingTest || pendingFit != nil || activeTrial != nil) {
+                            Text(showingTest ? "Prepare the five-ring test" : "Review the correction")
+                                .font(.headline)
+                            Text(showingTest
+                                 ? "Select your burner, insert a blank 25 GB HTL BD-R and choose a fixed speed."
+                                 : "Use the same drive, disc stock and speed as the test.")
+                            Group {
+                                drivePickerRow
+                                if !drive.isVirtual { readinessBanner }
+                                speedControls(probe: model.driveProbe)
+                            }
+                            .disabled(preparation != nil)
+                        }
+                        calibrationPanel
                     }
-                    .disabled(preparation != nil)
-                    calibrationPanel
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button(enteredFromBurn ? "Back to Burn Disc" : "Done") {
-                    preparation = nil
-                    if enteredFromBurn { model.showingDriveCalibration = false }
-                    else { dismiss() }
+                Divider()
+                if showingTest && preparation == nil {
+                    prepareTestAction
+                        .padding(.horizontal, 20)
+                        .padding(.top, 14)
                 }
-                .keyboardShortcut(.cancelAction)
+                HStack {
+                    Spacer()
+                    Button(enteredFromBurn ? "Back to Burn Disc" : "Done") {
+                        preparation = nil
+                        if enteredFromBurn { model.showingDriveCalibration = false }
+                        else { dismiss() }
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
         }
         .task(id: preparation?.id) {
             if let preparation { await prepareDriveTest(preparation) }
         }
-        .onChange(of: calibrationKey) { _, _ in preparation = nil }
-        .onChange(of: model.selectedDrive.id) { _, _ in preparation = nil }
-        .onDisappear { preparation = nil }
+        .onChange(of: calibrationKey) { _, _ in preparation = nil; readyTest = nil }
+        .onChange(of: model.selectedDrive.id) { _, _ in preparation = nil; readyTest = nil }
+        .onDisappear { preparation = nil; readyTest = nil }
     }
 
     @ViewBuilder
     var calibrationPanel: some View {
         if model.project.discFormat == .bdr25 {
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 12) {
                 if let activeTrial {
                     Text("This burn only · \(Int(activeTrial.trim))°").foregroundStyle(Theme.accent)
                     Text("Check the print before saving. Your project stays unchanged.")
@@ -1390,21 +1388,11 @@ private extension BurnSheetView {
                 } else {
                     if let guidance {
                         guidePanel(guidance)
-                    } else {
-                        HStack {
-                            Button("Guide me") { guideTo("start") }
-                                .buttonStyle(.borderedProminent)
-                            Button { chooseTrialPhoto() } label: {
-                                Label(photoRequest == nil ? "Import photo…" : "Reading photo…", systemImage: "photo")
-                            }
-                            Button { pendingFit = nil; showingTest.toggle() } label: {
-                                Label(showingTest ? "Hide test" : "New test", systemImage: "opticaldisc")
-                            }
-                        }
-                        .disabled(photoRequest != nil || preparation != nil)
-                    }
-                    if showingTest {
+                    } else if showingTest {
                         calibrationTestGuide
+                        if preparation == nil {
+                            Button("Back") { showingTest = false }.buttonStyle(.bordered)
+                        }
                     } else if let fit = pendingFit {
                         Text(fit.summary)
                         Text("Suggested correction · \(fit.degrees)°").font(Theme.labelMedium)
@@ -1421,18 +1409,34 @@ private extension BurnSheetView {
                         } else {
                             Text(setupHint)
                         }
-                    } else if photoRequest == nil && guidance == nil {
-                        Text("Look for five groups of spokes. Only rings? Stop and choose Guide me. The Spiral Calibration template uses a different pattern.")
+                        Button("Import another photo…") { chooseTrialPhoto() }
+                        Button("Back") { pendingFit = nil }.buttonStyle(.bordered)
+                    } else if photoRequest != nil {
+                        ProgressView("Reading photo…")
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Find the straightest bars").font(.title2.bold())
+                            Text("The test writes five groups of bars on one BD-R. The straightest group tells you which setting to use.")
+                        }
+                        FiveRingDiagram().frame(height: 172).padding(.vertical, 4)
+                        HStack(spacing: 12) {
+                            Button { showingTest = true } label: {
+                                Text("Start with a blank disc").frame(maxWidth: .infinity, minHeight: 28)
+                            }.buttonStyle(.borderedProminent)
+                            Button { guideTo("start") } label: {
+                                Text("I already burned a disc").frame(maxWidth: .infinity, minHeight: 28)
+                            }.buttonStyle(.bordered)
+                        }
                     }
                 }
-                if let key = trialKey, activeTrial == nil, !showingTest, guidance == nil { calibrationProfiles(key) }
+                if let key = trialKey, activeTrial == nil, !showingTest, guidance == nil, pendingFit == nil, photoRequest == nil {
+                    calibrationProfiles(key)
+                }
             }
-            .font(Theme.caption)
-            .controlSize(.small)
+            .font(.body)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(12)
-            .background(Theme.panelRaised, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.hairline, lineWidth: 1))
+            .padding(18)
+            .background(Theme.panelRaised, in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
@@ -1467,23 +1471,44 @@ private extension BurnSheetView {
         }
     }
 
+    private var prepareTestAction: some View {
+        let key = trialKey
+        let stock = key.flatMap { BluRayMediaPreset.matching(mediaID: $0.mediaID) }
+        return VStack(spacing: 8) {
+            if let key, let stock {
+                Text("\(stock.label) · \(key.speedX)× · 9 GiB free space required")
+            } else if let key {
+                Text(BluRayMediaPreset.batchHint(mediaID: key.mediaID) ?? "No verified preset for this disc.")
+            } else {
+                Text(setupHint)
+            }
+            Button {
+                guard let key, key == trialKey, stock != nil, preparation == nil else { return }
+                preparation = TestPreparation(key: key, driveID: model.selectedDrive.id)
+            } label: {
+                Label("Prepare five-ring test…", systemImage: "opticaldisc")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(stock == nil)
+            Text("Preparation won’t write to the disc. You’ll confirm before burning.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
     @ViewBuilder
     var calibrationTestGuide: some View {
         if let preparation {
+            FiveRingDiagram().frame(height: 190)
             HStack {
                 ProgressView(preparation.progress)
                 Button("Cancel") { self.preparation = nil }
             }
             Text("Preparing the five-ring test. Your disc is untouched.")
         } else if let key = trialKey {
-            if let stock = BluRayMediaPreset.matching(mediaID: key.mediaID) {
-                Text("\(stock.label) · \(key.speedX)× · 9 GiB free space required")
-                Button("Prepare five-ring test…") {
-                    preparation = TestPreparation(key: key, driveID: model.selectedDrive.id)
-                }
-            } else {
-                Text(BluRayMediaPreset.batchHint(mediaID: key.mediaID) ?? "No verified preset for this disc.")
-            }
+            Text("After the burn, tilt the disc under one white LED. Look for five groups of spokes.")
             QuietDisclosure("Advanced") {
                 VStack(alignment: .leading, spacing: 8) {
                     Button("Choose test ISO…") { chooseDriveTest(key) }
@@ -1521,8 +1546,6 @@ private extension BurnSheetView {
                     }
                 }
             }
-        } else {
-            Text(setupHint)
         }
     }
 
@@ -1538,11 +1561,98 @@ private extension BurnSheetView {
                 worker.cancel()
             }
             guard !Task.isCancelled, preparation?.id == request.id else { return }
-            confirmDriveTest(prepared.image, prepared: prepared)
+            guard model.showingDriveCalibration, !sessionActive,
+                  request.key == trialKey, request.driveID == model.selectedDrive.id else { return }
+            readyTest = prepared
         } catch {
             guard !Task.isCancelled, preparation?.id == request.id else { return }
             NSAlert(error: error).runModal()
         }
+    }
+
+    private func copyBurnDetailsButton(_ progress: BurnProgress) -> some View {
+        Button(copiedDetails ? "Copied" : "Copy burn details") {
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+            let report = model.burnHistory.entries.first(where: { $0.id == model.activeHistoryID })?.report
+                ?? progress.compatibilityReport(version: version, speed: speed)
+            NSPasteboard.general.clearContents()
+            copiedDetails = NSPasteboard.general.setString(report, forType: .string)
+        }
+        .controlSize(.large)
+        .help("Copies drive, disc, speed and status. No project names or file paths.")
+    }
+
+    private func inspectionView(_ test: DriveTestImage, progress: BurnProgress) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            CalibrationSteps(current: selectedBars == 0 ? 2 : 3)
+            if inspection == .compare {
+                Text("Choose the straightest group").font(.title2.bold())
+                InspectionExamples(compare: true)
+                Text("Count the bars in that group, not the rings. If every group bends, leave the profile unsaved.")
+                if test.verificationTrim != nil {
+                    Text("Check the six extra bars between groups 1 and 2. Leave the profile unsaved if they curve.")
+                }
+                HStack(spacing: 8) {
+                    ForEach(1...(test.verificationTrim == nil ? 5 : 6), id: \.self) { count in
+                        Button {
+                            selectedBars = count
+                        } label: {
+                            VStack {
+                                CalibrationBars(count: count, bent: false).frame(width: 42, height: 32)
+                                Text(count == 1 ? "1 bar" : "\(count) bars")
+                            }.frame(maxWidth: .infinity).padding(.vertical, 5)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(selectedBars == count ? Theme.accent : Color.secondary)
+                        .accessibilityAddTraits(selectedBars == count ? .isSelected : [])
+                    }
+                }.disabled(photoRequest != nil)
+                if test.verificationTrim == nil {
+                    DisclosureGroup("Or import a photo") { photoPanel.padding(.top, 6) }
+                }
+                if let result = test.result(after: progress.stage, bars: selectedBars == -1 ? (photo?.bars ?? 0) : selectedBars,
+                                            photo: selectedBars == -1 ? photo : nil) {
+                    Divider()
+                    Text("Group \(selectedBars == -1 ? (photo?.bars ?? 0) : selectedBars) · \(Int(result.trim))°").font(.headline)
+                    saveProfileButton(result, sixBars: selectedBars == 6)
+                }
+            } else {
+                Text("Check the shiny side").font(.title2.bold())
+                Text("Take the disc out. Tilt it under one small white LED and rotate it slowly.")
+                InspectionExamples(extraBars: test.verificationTrim != nil)
+                if inspection == .rings {
+                    Text("Move the light to one side and tilt the same disc again. Still only circles? Keep this disc. Don’t save or burn again.")
+                    if !drive.isVirtual {
+                        Text("Copy the details and paste them into the GitHub form. Reports are public. Remove personal information before posting.").font(.callout)
+                        HStack(spacing: 12) {
+                            copyBurnDetailsButton(progress)
+                            Link("Open report form ↗", destination: URL(string: "https://github.com/blosmo/holodisc/issues/new?title=Drive%20report%20-%20")!)
+                                .buttonStyle(.bordered).controlSize(.large)
+                        }
+                    }
+                } else {
+                    Text("Look for five groups of short bars, like spokes on a wheel.")
+                }
+                HStack(spacing: 12) {
+                    Button { inspection = .compare } label: {
+                        Text("I see the bars").frame(maxWidth: .infinity, minHeight: 28)
+                    }.buttonStyle(.borderedProminent)
+                    if inspection == .look {
+                        Button { inspection = .rings } label: {
+                            Text("I only see circles").frame(maxWidth: .infinity, minHeight: 28)
+                        }.buttonStyle(.bordered)
+                    }
+                }.controlSize(.large)
+            }
+            if inspection != .look {
+                Button("Back") {
+                    photoRequest = nil
+                    photo = nil
+                    selectedBars = 0
+                    inspection = .look
+                }.buttonStyle(.bordered)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -1580,8 +1690,16 @@ private extension BurnSheetView {
                 }
             }
             if let photoIssue { Text(photoIssue) }
-            Text(step.prompt).font(Theme.labelMedium)
-            ForEach(step.actions, id: \.id) { action in
+            if guidePage == "start" || guidePage == "rings" {
+                InspectionExamples()
+                if guidePage == "start" { Text("Tilt the shiny side under one small white LED. Rotate the disc slowly.") }
+            } else if guidePage == "spokes" || guidePage == "retake" {
+                FiveRingDiagram().frame(height: 155)
+                    .overlay { Image(systemName: "viewfinder").resizable().frame(width: 165, height: 165).foregroundStyle(Theme.accent) }
+                    .padding(.vertical, 8)
+            }
+            Text(step.prompt).font(.headline)
+            ForEach(step.actions.filter { guidePage != "start" || $0.id != "check" }, id: \.id) { action in
                 Button(action.label) {
                     switch action.id {
                     case "photo": chooseTrialPhoto()
@@ -1590,9 +1708,9 @@ private extension BurnSheetView {
                     }
                 }
             }
-            Button(guidePage == "start" ? "Close guide" : "Start over") {
+            Button("Back") {
                 if guidePage == "start" { guidance = nil } else { guideTo("start") }
-            }.buttonStyle(.link)
+            }.buttonStyle(.bordered)
         }
     }
 
@@ -1664,7 +1782,35 @@ private extension BurnSheetView {
         }
     }
 
-    func confirmDriveTest(_ image: DriveTestImage, prepared: PreparedDriveTest? = nil) {
+    private func testConfirmation(_ prepared: PreparedDriveTest) -> some View {
+        let image = prepared.image
+        let key = image.key
+        return VStack(spacing: 14) {
+            FiveRingDiagram().frame(maxHeight: 230)
+            Text("Burn calibration disc?").font(.title2.bold())
+            Text("Five-ring test · 8 GiB · \(image.stock.label)")
+            Text("\(key.vendor) \(key.product) · \(key.revision) · \(key.mediaID) · \(key.speedX)×")
+            Text("This permanently uses one blank BD-R. Your project will not be burned.")
+            Button {
+                guard readyTest === prepared, model.showingDriveCalibration, !sessionActive,
+                      key == trialKey, image.driveID == model.selectedDrive.id else { return }
+                readyTest = nil
+                model.startDriveTest(image, prepared: prepared)
+            } label: {
+                Label("Burn test disc", systemImage: "opticaldisc")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(key != trialKey || image.driveID != model.selectedDrive.id)
+            Button("Cancel") { readyTest = nil }.keyboardShortcut(.cancelAction)
+        }
+        .multilineTextAlignment(.center)
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    func confirmDriveTest(_ image: DriveTestImage) {
         let key = image.key
         let url = image.url
         guard model.showingDriveCalibration, !sessionActive, key == trialKey,
@@ -1695,17 +1841,18 @@ private extension BurnSheetView {
         if let tip = image.kind.viewingInstruction { alert.informativeText += "\n\n" + tip }
         #endif
         alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: prepared == nil ? "Burn ISO" : "Burn test disc")
+        alert.addButton(withTitle: "Burn ISO")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         guard !Task.isCancelled, model.showingDriveCalibration, !sessionActive,
               key == trialKey, image.driveID == model.selectedDrive.id else { return }
-        model.startDriveTest(image, prepared: prepared)
+        model.startDriveTest(image, prepared: nil)
     }
 
     @ViewBuilder
     func saveProfileButton(_ profile: DriveCalibration, sixBars: Bool = false) -> some View {
         if profile == DriveCalibration.lookup(profile.key, in: calibrationData) {
-            Text("Saved on this device for this drive, firmware, media and speed.").font(Theme.caption)
+            Label("Saved for this drive, firmware, disc stock and speed.", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.ok)
+            Text("Use a fresh matching disc for your artwork.")
         } else {
             Button("Save profile") {
                 let alert = NSAlert()
@@ -1716,6 +1863,100 @@ private extension BurnSheetView {
                 guard alert.runModal() == .alertSecondButtonReturn else { return }
                 calibrationData = profile.updating(calibrationData, confirmedVisible: true)
                 manualKey = nil
+            }
+        }
+    }
+}
+
+
+// Diagram of the expected test layout, independent of the user's artwork.
+private struct FiveRingDiagram: View {
+    var extraBars = false
+    var ringsOnly = false
+
+    var body: some View {
+        Canvas { context, size in
+            let radius = min(size.width, size.height) * 0.49
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.scaleBy(x: radius / 60, y: radius / 60)
+            func circle(_ r: CGFloat) -> Path {
+                Path(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
+            }
+            let surface = Gradient(colors: [.cyan, .indigo, .pink, .orange, .cyan])
+            context.stroke(circle(34), with: .conicGradient(surface, center: .zero), lineWidth: 51)
+            context.stroke(circle(34), with: .color(.black.opacity(0.79)), lineWidth: 50)
+            context.stroke(circle(8), with: .color(.white.opacity(0.6)), lineWidth: 0.7)
+            for i in 0..<5 {
+                context.stroke(circle(24.4 + CGFloat(i) * 0.8), with: .color(.white.opacity(0.85)), lineWidth: 0.45)
+            }
+            guard !ringsOnly else { return }
+            for group in 0..<(extraBars ? 6 : 5) {
+                let center = (group == 5 ? 0.5 : Double(group)) * 2 * Double.pi / 5
+                for bar in 0...group {
+                    var beam = context
+                    beam.rotate(by: .radians(center + (Double(bar) - Double(group) / 2) * 0.075))
+                    var path = Path()
+                    path.move(to: CGPoint(x: 0, y: -30.4))
+                    path.addLine(to: CGPoint(x: 0, y: -39.5))
+                    beam.stroke(path, with: .color(.white), lineWidth: 1.15)
+                }
+            }
+        }
+        .accessibilityLabel(ringsOnly ? "Only circles" : "Five-ring BD-R test")
+    }
+}
+
+private struct CalibrationSteps: View {
+    let current: Int
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(0..<4, id: \.self) { i in
+                VStack(spacing: 6) {
+                    Text(["Prepare", "Burn", "Inspect", "Save"][i])
+                        .fontWeight(current == i ? .bold : .regular)
+                    Capsule().fill(current == i ? Theme.accent : Color.secondary.opacity(0.2)).frame(height: 3)
+                }.frame(maxWidth: .infinity)
+                    .accessibilityAddTraits(current == i ? .isSelected : [])
+            }
+        }
+    }
+}
+
+private struct CalibrationBars: View {
+    let count: Int
+    let bent: Bool
+    var body: some View {
+        Canvas { context, size in
+            let unit = min(size.width / 7, size.height / 6)
+            for i in 0..<count {
+                let x = size.width / 2 + (CGFloat(i) - CGFloat(count - 1) / 2) * unit
+                var line = Path()
+                line.move(to: CGPoint(x: x, y: size.height * 0.9))
+                line.addQuadCurve(to: CGPoint(x: x, y: size.height * 0.1),
+                                  control: CGPoint(x: x + (bent ? unit * 2.7 : 0), y: size.height / 2))
+                context.stroke(line, with: .foreground, lineWidth: unit * 0.42)
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
+private struct InspectionExamples: View {
+    var compare = false
+    var extraBars = false
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach([false, true], id: \.self) { second in
+                VStack(spacing: 6) {
+                    if compare {
+                        CalibrationBars(count: 3, bent: second).frame(height: 78)
+                    } else {
+                        FiveRingDiagram(extraBars: extraBars, ringsOnly: second).frame(height: 135)
+                    }
+                    Text(compare ? (second ? "Curved" : "Straight") : (second ? "Only circles" : "Bars visible"))
+                        .font(.headline)
+                }.padding(10).frame(maxWidth: .infinity)
+                    .foregroundStyle(.white)
+                    .background(Color(red: 0.055, green: 0.075, blue: 0.13), in: RoundedRectangle(cornerRadius: 12))
             }
         }
     }

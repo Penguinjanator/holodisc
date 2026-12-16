@@ -104,7 +104,7 @@ test.each(["windows", "linux"])("%s makes photo analysis available before loadin
     const html = sheet(null, undefined, os, drive, "bdr", {
       calibrationOrigin: "drive", renderStyle: "crispHologram", has3DModel: true,
     });
-    expect(html).toContain("<h2>Drive calibration</h2>");
+    expect(html).toContain("<h2>Drive Calibration</h2>");
     expect(html).toContain("Write Speed");
     expect(html).toContain("Optical Drive");
     expect(html).not.toContain("Use 3D Stereo");
@@ -112,12 +112,10 @@ test.each(["windows", "linux"])("%s makes photo analysis available before loadin
     expect(html).not.toContain("<span>Coverage</span>");
     expect(html).not.toContain("Run Virtual Dry-Run");
     expect(html).toContain(">Done</button>");
-    expect(html).toContain("Import photo…");
-    expect(html).toContain("New test");
-    expect(html).toContain("five groups of spokes");
-    expect(html).toContain("Only rings? Stop");
-    expect(html).toContain(">Guide me</button>");
-    expect(html).toContain("Spiral Calibration template");
+    expect(html).toContain("Start with a blank disc");
+    expect(html).toContain("I already burned a disc");
+    expect(html).not.toContain("Hide test");
+    expect(html).not.toContain("Prepare five-ring test…");
     expect(html).not.toContain("Choose test or parallax ISO");
     expect(html).not.toContain("drive-test --stock");
     expect(html).not.toContain("for this burn");
@@ -171,7 +169,8 @@ test.each(["windows", "linux"])("%s distinguishes cancellable test preparation f
   const html = sheet(ready, undefined, os, physical, "bdr", {
     calibrationOrigin: "drive", testPreparation: 0.38, busyMessage: "Preparing five-ring test…",
   });
-  expect(html).toContain("<h2>Preparing five-ring test</h2>");
+  expect(html).toContain("<h2>Drive Calibration</h2>");
+  expect(html).toContain("<strong>Preparing five-ring test</strong>");
   expect(html).toContain('value="0.38"');
   expect(html).toContain("38% · Nothing has been written");
   expect(html).toContain(">Cancel</button>");
@@ -182,8 +181,39 @@ test.each(["windows", "linux"])("%s distinguishes cancellable test preparation f
 
 test.each(["windows", "linux"])("%s first setup opens the guide without arming a write", os => {
   const html = sheet(null, undefined, os, virtual("bdr"), "bdr", { calibrationOrigin: "setup" });
-  expect(html).toContain("What do you see?");
-  expect(html).toContain("Only circles");
-  expect(html).not.toContain("Prepare test…");
+  expect(html).toContain("Start with a blank disc");
+  expect(html).toContain("I already burned a disc");
+  expect(html).not.toContain("Prepare five-ring test…");
   expect(html).not.toContain("Run Virtual Dry-Run");
+});
+
+test.each(["windows", "linux"])("%s shows one explicit burn action only after preparation", os => {
+  const options = { calibrationOrigin: "drive" as const, testPreparation: 1, busyMessage: "Preparing five-ring test…" };
+  const working = sheet(ready, undefined, os, physical, "bdr", options);
+  expect(working).toContain('aria-label="Five-ring BD-R test"');
+  expect(working).not.toContain(">Burn test disc</button>");
+  const review = sheet(ready, undefined, os, physical, "bdr", {
+    ...options, testReview: { details: "Writer · CMCMAG BA5 · 2×", approve: () => { throw Error("automatic write"); } },
+  });
+  expect(review).toContain("<h2>Drive Calibration</h2>");
+  expect(review).toContain("Writer · CMCMAG BA5 · 2×");
+  expect(review.match(/>Burn test disc<\/button>/g)).toHaveLength(1);
+  expect(review).toContain(">Cancel</button>");
+  expect(review).not.toContain("<progress");
+});
+
+test.each(["windows", "linux"])("%s asks for visual evidence after a completed calibration write", os => {
+  const burnProgress = { stage: "completed", message: "Done", bytesWritten: 65536, totalClusters: 1,
+    clustersWritten: 1, radiusMm: 24, elapsedSecs: 1, speedMbS: 0, totalBytes: 65536, usedWrite10Fallback: false } as const;
+  const html = sheet(null, undefined, os, physical, "bdr", {
+    burnProgress, driveTest: { key: "test", mediaPreset: "cmcmagBA5" },
+  });
+  expect(html).toContain('aria-current="step">Inspect');
+  expect(html).toContain("<h2>Drive Calibration</h2>");
+  expect(html).toContain("I see the bars");
+  expect(html).toContain("I only see circles");
+  expect(html).toMatch(/class="cal-comparison"[^>]*hidden[^>]*inert/);
+  expect(html).not.toContain("Save profile");
+  expect(html).not.toContain("laser-chamber");
+  expect(sheet(null, undefined, os, physical, "bdr", { burnProgress })).not.toContain("I see the bars");
 });
