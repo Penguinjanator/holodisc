@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { AppUpdates, type UpdateNotice } from "../lib/appUpdates";
 import { isTauriRuntime, updateBridge } from "../tauriBridge";
-import { IconDownload, IconArrowUpRight, IconFolderOpen } from "./Icons";
+import { IconDownload } from "./Icons";
 
 type Options = {
   paused: () => boolean;
   openBlocker: () => string | null;
+  dirty: () => boolean;
+  saveCopy: () => Promise<void>;
   notify: (notice: UpdateNotice) => void;
 };
 
@@ -20,6 +22,8 @@ export function useAppUpdates(options: Options) {
     now: Date.now,
     paused: () => !mounted.current || current.current.paused(),
     openBlocker: () => current.current.openBlocker(),
+    dirty: () => current.current.dirty(),
+    saveCopy: () => current.current.saveCopy(),
     changed: () => { if (mounted.current) refresh(); },
     notify: notice => current.current.notify(notice),
   }));
@@ -43,7 +47,7 @@ export function useAppUpdates(options: Options) {
       window.removeEventListener("focus", run);
     };
   }, [updates, checkDaily]);
-  return { controller: updates, blocked, advice: updates.saved && !updates.appImage ? options.openBlocker() : null };
+  return { controller: updates, blocked, advice: updates.available ? options.openBlocker() : null };
 }
 
 export type UpdateState = ReturnType<typeof useAppUpdates>;
@@ -55,9 +59,8 @@ export function UpdateButton({ updates: { controller: updates, blocked, advice }
   onActivate: () => void;
 }) {
   if (!updates.showButton) return null;
-  const Icon = updates.saved ? updates.appImage ? IconFolderOpen : IconArrowUpRight : IconDownload;
-  const help = blocked ? paused : advice ??
-    (updates.busy || updates.saved ? updates.label : "Download HoloDisc " + updates.available!.version);
+  const help = advice ?? (blocked ? paused : updates.busy ? updates.label
+    : "Save changes to the Projects Library, install HoloDisc " + updates.available!.version + " and restart.");
   return (
     <button
       type="button" className="sidebar-footer-btn update-button"
@@ -71,7 +74,7 @@ export function UpdateButton({ updates: { controller: updates, blocked, advice }
           <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
             transform="rotate(-90 8 8)" pathLength="100" strokeDasharray={updates.percent + " 100"} />
         </svg>
-      ) : <Icon size={20} aria-hidden="true" />}
+      ) : <IconDownload size={20} aria-hidden="true" />}
     </button>
   );
 }
@@ -79,7 +82,7 @@ export function UpdateButton({ updates: { controller: updates, blocked, advice }
 export function UpdateSettings({ updates: { controller: updates, blocked, advice } }: { updates: UpdateState }) {
   if (!updates.enabled) return null;
   const busy = updates.busy || blocked;
-  const message = blocked ? paused : updates.busy ? updates.label : advice ?? updates.notice?.text;
+  const message = advice ?? (blocked ? paused : updates.busy ? updates.label : updates.notice?.text);
   return (
     <div className="update-settings">
       <div className="update-actions">
@@ -90,10 +93,10 @@ export function UpdateSettings({ updates: { controller: updates, blocked, advice
           <button type="button" className="btn btn-primary btn-compact"
             disabled={busy || !!advice}
             onClick={() => void updates.run("download")}>
-            {updates.saved ? updates.label : "Download " + updates.available.version}
+            {updates.label}
           </button>
         )}
-        {updates.saved && !updates.appImage && (
+        {updates.saved && (
           <button type="button" className="btn btn-compact" disabled={busy}
             onClick={() => void updates.run("reveal")}>{updates.revealLabel}</button>
         )}

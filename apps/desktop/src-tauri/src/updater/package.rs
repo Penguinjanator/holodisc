@@ -133,7 +133,7 @@ pub(crate) struct Saved {
     #[serde(skip)]
     size: u64,
     #[serde(skip)]
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 
 #[cfg(windows)]

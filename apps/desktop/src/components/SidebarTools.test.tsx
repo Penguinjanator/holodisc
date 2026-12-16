@@ -37,16 +37,16 @@ test("the icon between Library and Help announces updates and progress without e
   const noop = () => {};
   const updates = new AppUpdates({
     native: updateBridge, read: () => null, write: noop, now: Date.now,
-    changed: noop, notify: noop, paused: () => false, openBlocker: () => null,
+    changed: noop, notify: noop, paused: () => false, openBlocker: () => null, dirty: () => false, saveCopy: async () => {},
   });
   updates.installation = { version: "2.2.2", package: "msi" };
   expect(render(null, updates)).toBe(render(null));
   updates.available = { version: "2.2.3", package: "msi" };
   const html = render(null, updates);
   expect(html.match(/<button /g)).toHaveLength(4);
-  expect(html).toMatch(/Library.*aria-label="Update available".*aria-label="Help".*aria-label="Settings"/);
-  expect(html).toContain('title="Download HoloDisc 2.2.3"');
-  expect(html).not.toContain(">Update available");
+  expect(html).toMatch(/Library.*aria-label="Update to 2.2.3 and restart".*aria-label="Help".*aria-label="Settings"/);
+  expect(html).toContain('title="Save changes to the Projects Library, install HoloDisc 2.2.3 and restart."');
+  expect(html).not.toContain(">Update to 2.2.3");
   updates.phase = "downloading";
   updates.percent = 42;
   const progress = render(null, updates);

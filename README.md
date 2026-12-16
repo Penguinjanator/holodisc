@@ -54,10 +54,13 @@ holodisc/
 
 ## Update HoloDisc
 
-When an update is available, click the download icon next to **Help** in the sidebar.
+After installing 2.2.6, finish the print queue and turn off **Auto** before updating. Click the download icon next to **Help** in the sidebar. HoloDisc verifies the update, checks for active burns, saves your work and restarts. Your system may ask for permission.
 
-- **Mac** — Run HoloDisc from Applications. Finish your print queue and turn off **Auto** first. HoloDisc downloads and verifies the update, checks for active burns, saves your project and restarts automatically.
-- **Windows and Linux** — Save your work and finish your print queue before you open the verified package in Downloads. On Linux, an AppImage opens in its folder. [Make it executable](docs/LINUX.md) before you run it.
+- **Mac** · Run HoloDisc from Applications.
+- **Windows** · HoloDisc uses the installer that matches your current installation (MSI or EXE).
+- **Linux** · Use a writable AppImage or the system package tools for DEB or RPM. Package updates require `pkexec` and either `apt-get` or `dnf`.
+
+On Windows and Linux, if automatic installation is unavailable, open **Settings → About** to find the verified download. [Make an AppImage executable](docs/LINUX.md) before opening it.
 
 You can check for updates manually or turn off daily checks in **Settings → About**. On Mac, you can also use **HoloDisc → Check for Updates…**.
 

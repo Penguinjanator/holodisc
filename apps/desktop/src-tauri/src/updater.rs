@@ -1,4 +1,6 @@
 //! Checking, downloading and handing off to the OS are separate commands.
+#[cfg(target_os = "linux")]
+mod linux;
 mod package;
 #[cfg(windows)]
 mod windows;
@@ -239,6 +241,7 @@ pub(crate) fn resolve_update_open(state: State<'_, AppState>, token: String, all
 
 #[tauri::command]
 pub(crate) async fn open_downloaded_update(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     approval: tauri::ipc::Channel<String>,
     reveal_only: bool,
@@ -256,25 +259,27 @@ pub(crate) async fn open_downloaded_update(
             gate.request(|token| approval.send(token).is_ok())?;
             idle(&drive)
         };
-        if reveal_only || package == Package::AppImage {
+        if reveal_only {
             confirm()?;
             saved.verify_path(&_verified_file)?;
             return crate::project::reveal_path_in_file_manager(path).map_err(|_| "save_failed");
         }
+        // A final idle check alone would leave a race between approval and quit.
+        // Reserve the drive until Tauri destroys the app, even if exit is deferred.
+        let permit = drive.command().map_err(|_| "busy")?;
+        saved.verify_path(&_verified_file)?;
         match package {
             #[cfg(windows)]
-            Package::Msi | Package::Exe => windows::open(path, &drive, confirm),
+            Package::Msi | Package::Exe => windows::install(&saved, package, confirm),
             #[cfg(target_os = "linux")]
-            Package::Deb | Package::Rpm => {
-                use gio::prelude::*;
-                confirm()?;
-                saved.verify_path(&_verified_file)?;
-                let uri = gio::File::for_path(path).uri();
-                gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-                    .map_err(|_| "save_failed")
+            Package::Deb | Package::Rpm | Package::AppImage => {
+                linux::install(&saved, package, &_verified_file, confirm)
             }
             _ => Err("unsupported"),
-        }
+        }?;
+        app.manage(permit);
+        app.exit(0);
+        Ok(())
     })
     .await
     .map_err(|_| "verification_failed")?

@@ -7,7 +7,7 @@ All notable changes to HoloDisc are documented in this file. Format follows [Kee
 - Choose **Blu-ray, DVD or CD** below your project name in Studio.
 - **Burn Disc** shows how much of the disc Quick, Half and Full each use. Compare them before you burn.
 - Open a private report from **Burn History**. Review the details in your browser and add a photo or short video before sending.
-- **Mac** · Install 2.2.6 the usual way. For future updates, finish the print queue and turn off Auto. Click the update icon to install in place and restart HoloDisc.
+- Install 2.2.6 the usual way. For future updates on **Mac, Windows and Linux**, finish the print queue, turn off Auto and click the update icon. HoloDisc checks for active burns, installs the update and restarts. Your system may ask for permission. If automatic installation is unavailable, open the verified download to finish.
 
 ## [2.2.5] - 2026-12-16
 

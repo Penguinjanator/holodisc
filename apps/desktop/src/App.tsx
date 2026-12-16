@@ -2191,11 +2191,20 @@ export function App() {
     paused: () => !!activeBurn.current || busyMessage !== null || isBurning || ejecting ||
       showBurnSheet || printQueue.auto || printQueue.activeId !== null,
     openBlocker: () => {
-      if (printQueue.jobs.length) return "Finish the print queue and turn off Auto before opening the update.";
-      if (savedDocument.current !== activeDocument.current || mediaFiles.length || diskMixtapeFiles.length) {
-        return "Save your project and finish working with attached files before opening the update.";
+      if (printQueue.auto || printQueue.jobs.length) return "Finish the print queue and turn off Auto before updating.";
+      if (mediaFiles.length || diskMixtapeFiles.length) return "Finish working with attached files before updating.";
+      if (queueJobs.some(job => job.status === "running" || job.status === "queued")) {
+        return "Updates are paused while HoloDisc is busy.";
       }
       return null;
+    },
+    dirty: () => savedDocument.current !== activeDocument.current,
+    saveCopy: async () => {
+      // No filename means a fresh library entry, never an overwrite.
+      const current = activeDocument.current;
+      await saveProjectToLibrary(serializeDocument(current));
+      if (activeDocument.current === current) savedDocument.current = current;
+      void refreshSavedProjects();
     },
     notify: setStatusNotice,
   });
@@ -2326,7 +2335,7 @@ export function App() {
   // Global keyboard shortcuts matching full macOS Studio ergonomics (⌘ → Ctrl on Windows / Linux)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (firstDisc) return;
+      if (firstDisc || updates.controller.restarting) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const editing =
@@ -2558,6 +2567,7 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    updates.controller,
     closePopovers,
     activeGroup,
     changeGroup,
@@ -2738,7 +2748,7 @@ export function App() {
       thumbnailDataUrl: p.thumbnailDataUrl ?? undefined,
     }));
     return (
-      <div className="home-fullscreen-wrap">
+      <div className="home-fullscreen-wrap" inert={updates.controller.restarting}>
         <HomeView
           templates={templates}
           projects={homeEntries}
@@ -2780,6 +2790,7 @@ export function App() {
 
   return (
     <div
+      inert={updates.controller.restarting}
       className={`studio-shell ${!showSidebar ? "studio-shell-no-sidebar" : ""} ${!showInspector ? "studio-shell-no-inspector" : ""}`}
       onClick={() => {
         if (

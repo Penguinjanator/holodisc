@@ -20,6 +20,8 @@ export type UpdateIO = {
   now: () => number;
   paused: () => boolean;
   openBlocker: () => string | null;
+  dirty: () => boolean;
+  saveCopy: () => Promise<void>;
   changed: () => void;
   notify: (notice: UpdateNotice) => void;
 };
@@ -28,7 +30,7 @@ export class AppUpdates {
   installation: UpdateInstallation | null = null;
   available: Pick<AvailableUpdate, "version" | "package"> | null = null;
   saved: SavedUpdate | null = null;
-  phase: "idle" | "checking" | "downloading" | "opening" | "revealing" = "idle";
+  phase: "idle" | "checking" | "downloading" | "preparing" | "restarting" | "revealing" = "idle";
   percent = 0;
   notice: UpdateNotice | null = null;
   daily: boolean;
@@ -41,9 +43,12 @@ export class AppUpdates {
 
   get enabled() { return !!this.installation?.package; }
   get busy() { return this.phase !== "idle"; }
+  get restarting() { return this.phase === "restarting"; }
+  private get handingOff() { return this.phase === "preparing" || this.restarting || this.phase === "revealing"; }
   get paused() { return this.io.paused(); }
-  get openBlocker() { return this.saved && !this.appImage ? this.io.openBlocker() : null; }
-  get appImage() { return this.installation?.package === "appimage"; }
+  get installBlocker() {
+    return this.io.openBlocker() ?? (this.io.dirty() ? "Your project changed. Try the update again." : null);
+  }
   get revealLabel() {
     const pkg = this.installation?.package;
     return pkg === "msi" || pkg === "exe" ? "Show in File Explorer" : "Show in Folder";
@@ -52,9 +57,10 @@ export class AppUpdates {
   get label() {
     if (this.phase === "checking") return "Checking…";
     if (this.phase === "downloading") return this.percent ? "Downloading " + this.percent + "%" : "Downloading…";
-    if (this.phase === "opening") return "Verifying…";
-    if (this.saved) return this.appImage ? this.revealLabel : "Open update";
-    return this.available ? "Update available" : "Check for Updates";
+    if (this.phase === "preparing") return "Preparing update…";
+    if (this.phase === "restarting") return "Installing and restarting…";
+    if (this.phase === "revealing") return this.revealLabel;
+    return this.available ? "Update to " + this.available.version + " and restart" : "Check for Updates";
   }
 
   async detect() {
@@ -86,6 +92,36 @@ export class AppUpdates {
     this.io.changed();
   }
 
+  private async install(show: (kind: UpdateNotice["kind"], text: string) => void) {
+    if (this.paused) return;
+    const reason = this.io.openBlocker();
+    if (reason) return show("info", reason);
+    this.phase = "preparing";
+    this.io.changed();
+    if (this.io.dirty()) {
+      try {
+        await this.io.saveCopy();
+      } catch {
+        return show("error", "Couldn’t save your project. Save it before updating.");
+      }
+    }
+    if (this.paused) return;
+    const blocker = this.installBlocker;
+    if (blocker) return show("info", blocker);
+    let pending = true;
+    try {
+      await this.io.native.open(() => {
+        // A delayed IPC response from a failed attempt must not lock the editor.
+        if (!pending || this.paused || this.installBlocker) return false;
+        this.phase = "restarting";
+        this.io.changed();
+        return true;
+      }, false);
+    } finally {
+      pending = false;
+    }
+  }
+
   async run(action: UpdateAction) {
     const installed = this.installation;
     if (!installed?.package || this.busy || this.paused) return;
@@ -102,19 +138,20 @@ export class AppUpdates {
       this.notice = { kind, text };
       if (action === "sidebar") this.io.notify(this.notice);
     };
-    const saved = action !== "check" && this.saved;
+    if (!automatic) this.notice = null;
     try {
-      if (saved) {
-        const reveal = action === "reveal";
-        const reason = this.openBlocker;
-        if (!reveal && reason) return show("info", reason);
-        this.phase = reveal ? "revealing" : "opening";
+      if (action === "reveal") {
+        if (!this.saved) return;
+        this.phase = "revealing";
         this.io.changed();
-        await this.io.native.open(() => !this.paused && (reveal || !this.openBlocker), reveal);
+        await this.io.native.open(() => !this.paused, true);
         return;
       }
-      if (action === "reveal") return;
-      if (!automatic) this.notice = null;
+      if (!automatic && action !== "check") {
+        const reason = this.io.openBlocker();
+        if (reason) return show("info", reason);
+        if (this.saved) return await this.install(show);
+      }
       let next = this.available;
       if (!next || automatic || action === "check") {
         this.phase = "checking";
@@ -142,16 +179,18 @@ export class AppUpdates {
         this.percent = value;
         this.io.changed();
       });
-      show("ok", installed.package === "appimage"
-        ? "The AppImage is in Downloads. Make it executable before opening it."
-        : "Saved HoloDisc " + next.version + " to Downloads.");
+      await this.install(show);
     } catch (error) {
-      if (saved) {
+      if (this.handingOff) {
+        const reveal = this.phase === "revealing";
+        this.phase = "idle";
         if (error === "verification_failed") {
           this.saved = null;
           show("error", "The download changed or is missing. Download it again.");
         } else {
-          show("error", error === "busy" ? this.openBlocker ?? failures.busy : "Couldn’t open the update. Check your Downloads folder.");
+          show("error", error === "busy" ? this.installBlocker ?? failures.busy
+            : reveal ? "Couldn’t open the folder. Check Downloads."
+            : "Couldn’t start the update. Check your Downloads folder.");
         }
       } else {
         const code = String(error);
@@ -166,7 +205,7 @@ export class AppUpdates {
           : this.phase === "checking" ? failures.check_failed : failures.download_failed);
       }
     } finally {
-      this.phase = "idle";
+      if (!this.restarting) this.phase = "idle";
       this.io.changed();
     }
   }
