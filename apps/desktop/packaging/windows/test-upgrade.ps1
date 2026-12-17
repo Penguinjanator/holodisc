@@ -4,6 +4,8 @@ if ($env:HOLODISC_RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a di
 Set-Location "$PSScriptRoot/../../src-tauri/target/release/bundle"
 $msi = (Get-Item msi/*.msi).FullName
 $exe = (Get-Item nsis/*.exe).FullName
+pwsh -NoProfile -File "$PSScriptRoot/test-folder.ps1" -Msi $msi
+if ($LASTEXITCODE) { throw "MSI folder checks failed" }
 $result = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
 if ($result.ExitCode -ne 0) { throw "MSI installation failed: $($result.ExitCode)" }
 $app = "$env:ProgramFiles\HoloDisc\holodisc-desktop.exe"

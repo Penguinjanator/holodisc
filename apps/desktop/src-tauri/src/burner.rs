@@ -392,6 +392,31 @@ impl<'a> BurnSession<'a> {
         Ok(got)
     }
 
+    fn sector_matches(
+        &mut self,
+        lba: u32,
+        expected: &[u8; BYTES_PER_SECTOR],
+        force_media: bool,
+    ) -> Result<bool, String> {
+        // READ(10) uses the same address and block count as WRITE(10).
+        let mut cdb = write10(lba, 1);
+        cdb[0] = 0x28;
+        if force_media {
+            cdb[1] = 0x08; // Force Unit Access
+        }
+        // A transport that reports success without copying data must fail,
+        // even for an all-zero sector or after a successful previous read.
+        let mut data = expected.map(|byte| !byte);
+        self.exec_read(
+            &format!("READ(10) LBA {lba}"),
+            &cdb,
+            &mut data,
+            30_000,
+            BYTES_PER_SECTOR,
+        )?;
+        Ok(&data == expected)
+    }
+
     /// Re-reads track 1 before a write at `lba` is replayed (smaller batch) or re-issued with
     /// another command (WRITE(12) -> WRITE(10)), and requires a valid Next Writable Address equal
     /// to `lba`. Any doubt aborts: a disc whose NWA moved was already (partly) written, and
@@ -1349,27 +1374,35 @@ impl<'a> BurnSession<'a> {
             return Err(with_close_history(message, &close_history));
         }
 
-        // The disc is burned and verified; a tray that does not open is reported, not a failure.
+        let mut rechecked = false;
         if verify {
             for (lba, sector) in samples.into_iter().zip(expected) {
-                let mut cdb = write10(lba, 1);
-                cdb[0] = 0x28; // READ(10), same LBA and transfer-length fields as WRITE(10).
-                let mut data = [0; BYTES_PER_SECTOR];
-                self.exec_read(
-                    &format!("READ(10) LBA {lba}"),
-                    &cdb,
-                    &mut data,
-                    30_000,
-                    BYTES_PER_SECTOR,
-                )?;
-                if data != sector {
-                    return Err(format!(
-                        "The disc failed verification at sector {lba}. The drive will stay closed."
-                    ));
+                if self.sector_matches(lba, &sector, false)? {
+                    continue;
                 }
+
+                // A stale drive cache can look like corruption. Require two complete
+                // media reads (MMC READ(10) FUA) before accepting a disputed sector.
+                // Never fall back to cached reads or retry a write on finalized media.
+                let failure = format!(
+                    "The disc was finalized but failed verification at sector {lba}. The drive will stay closed. Do not write to this disc again."
+                );
+                for _ in 0..2 {
+                    thread::sleep(self.poll_interval);
+                    if !self.sector_matches(lba, &sector, true)
+                        .map_err(|error| format!("{failure} {error}"))?
+                    {
+                        return Err(failure);
+                    }
+                }
+                rechecked = true;
             }
         }
-        let mut completion_message = "Burn completed successfully.".to_string();
+        let mut completion_message = if rechecked {
+            "The disc verified after two matching rechecks."
+        } else {
+            "Burn completed successfully."
+        }.to_string();
         if eject_after {
             emit(
                 BurnStage::Ejecting,
@@ -1380,7 +1413,7 @@ impl<'a> BurnSession<'a> {
                 &mut on_progress,
             );
             if let Err(e) = self.eject() {
-                completion_message = format!("Burn completed successfully, but the disc did not eject: {e}");
+                completion_message.push_str(&format!(" The disc did not eject: {e}"));
             } else {
                 ejected.set(true);
             }
@@ -1479,7 +1512,10 @@ mod tests {
 
     #[test]
     fn bdr_readback_checks_first_middle_and_last_before_eject() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Fault { Persistent, Stale, Unstable, Short, Unsupported, NoData }
         struct Drive {
+            fault: Fault,
             inner: VirtualBurnerTransport,
             reads: Vec<u32>,
             corrupt: Option<u32>,
@@ -1508,20 +1544,36 @@ mod tests {
                 }
                 assert!(self.inner.finalized && !self.inner.ejected);
                 let lba = u32::from_be_bytes(cdb[2..6].try_into().unwrap());
+                let attempt = self.reads.iter().filter(|&&previous| previous == lba).count();
+                assert_eq!(cdb[1], if attempt == 0 { 0 } else { 0x08 });
+                assert_eq!(&cdb[7..9], &[0, 1]);
                 self.reads.push(lba);
                 let data = buf.unwrap();
+                if self.corrupt == Some(lba) && self.fault == Fault::NoData {
+                    return ScsiResult::success(data.len());
+                }
                 data.fill(lba as u8);
                 if self.corrupt == Some(lba) {
-                    data[0] ^= 1;
+                    match (attempt, self.fault) {
+                        (0, _) | (_, Fault::Persistent) | (2, Fault::Unstable) => data[0] ^= 1,
+                        (_, Fault::Short) => return ScsiResult::success(data.len() - 1),
+                        (_, Fault::Unsupported) => return ScsiResult::transport_err("FUA unsupported"),
+                        _ => {}
+                    }
                 }
                 ScsiResult::success(data.len())
             }
         }
-        for corrupt in [None, Some(0), Some(80), Some(159)] {
+        use Fault::*;
+        for (corrupt, fault) in [
+            (None, Persistent), (Some(0), NoData), (Some(80), Stale), (Some(80), Unstable),
+            (Some(80), Short), (Some(80), Unsupported), (Some(0), Persistent),
+            (Some(80), Persistent), (Some(159), Persistent),
+        ] {
             let mut drive = Drive {
                 inner: VirtualBurnerTransport::new(PROFILE_BD_R_SRM),
                 reads: vec![],
-                corrupt,
+                corrupt, fault,
             };
             drive.inner.max_write_speed_kbs = 17_980;
             let mut image = vec![0; 5 * PAYLOAD_BYTES_PER_CLUSTER];
@@ -1545,9 +1597,21 @@ mod tests {
                         }
                     },
                 );
-            assert_eq!(drive.inner.ejected, corrupt.is_none());
+            assert_eq!(drive.inner.bytes_written, size);
+            assert_eq!(drive.inner.ejected, corrupt.is_none() || fault == Stale);
+            if fault == Stale {
+                let complete = result.unwrap();
+                assert_eq!(complete.stage, BurnStage::Completed);
+                assert!(complete.message.contains("rechecks"));
+                assert_eq!(drive.reads, [0, 80, 80, 80, 159]);
+                continue;
+            }
             if let Some(bad) = corrupt {
-                assert!(result.unwrap_err().contains(&format!("sector {bad}")));
+                let error = result.unwrap_err();
+                assert!(error.contains(&format!("sector {bad}")), "{error}");
+                assert_eq!(drive.reads.last(), Some(&bad));
+                assert_eq!(drive.reads.iter().filter(|&&lba| lba == bad).count(),
+                           if fault == Unstable { 3 } else { 2 });
             } else {
                 assert_eq!(result.unwrap().stage, BurnStage::Completed);
                 assert_eq!(drive.reads, [0, 80, 159]);

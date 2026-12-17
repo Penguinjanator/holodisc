@@ -1,6 +1,10 @@
 {
   "bundle": {
     "windows": {
+      "wix": {
+        "fragmentPaths": ["../packaging/windows/install-folder.wxs"],
+        "componentGroupRefs": ["HoloDiscInstallFolder"]
+      },
       "nsis": {
         "installerHooks": "../packaging/windows/upgrade.nsh"
       }

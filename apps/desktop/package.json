@@ -1,6 +1,6 @@
 {
   "name": "holodisc-desktop",
-  "version": "2.2.6",
+  "version": "2.2.7",
   "private": true,
   "type": "module",
   "description": "HoloDisc Desktop Studio (Windows & Linux) — Tauri v2 + native Win32 SPTI & Linux SG_IO optical hologram burner",

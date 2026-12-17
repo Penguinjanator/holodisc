@@ -2,6 +2,12 @@
 
 All notable changes to HoloDisc are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.7] - 2026-12-17
+
+- **Windows** — The MSI installer now accepts the default HoloDisc folder if Windows Installer returns no drive check result. Custom folders still have to pass the check.
+- **Windows and Linux** — If a Blu-ray sector doesn’t match after burning, HoloDisc reads it again directly from the disc. Two consecutive reads must match the original data. Otherwise, verification fails and the tray stays closed. This checks the data. You’ll still need to look at the disc to check the artwork.
+- **Mac** — No change to how HoloDisc burns discs.
+
 ## [2.2.6] - 2026-12-16
 
 - Choose **Blu-ray, DVD or CD** below your project name in Studio.

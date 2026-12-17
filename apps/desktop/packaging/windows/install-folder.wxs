@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Link these UI events into Tauri's generated MSI without forking its template. -->
+    <ComponentGroup Id="HoloDiscInstallFolder" />
+    <!-- INSTALLDIR may come from a previous installation. Derive the default
+         independently using the same parent and folder as the x64 bundle. -->
+    <SetProperty Id="HoloDiscDefaultDir" Value="[ProgramFiles64Folder]HoloDisc\"
+                 After="CostFinalize" Sequence="ui" />
+
+    <UI>
+      <!-- WixUIValidatePath runs at order 2 with Continue on error. If Windows
+           blocks the DLL, only the standard folder can proceed. A real result
+           from WiX always wins, including an explicit rejection. -->
+      <Publish Dialog="InstallDirDlg" Control="Next" Order="1"
+               Property="WIXUI_INSTALLDIR_VALID" Value="1">HoloDiscDefaultDir AND INSTALLDIR ~= HoloDiscDefaultDir</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Order="1"
+               Property="WIXUI_INSTALLDIR_VALID" Value="0">NOT (HoloDiscDefaultDir AND INSTALLDIR ~= HoloDiscDefaultDir)</Publish>
+      <!-- Never carry a previous success into the folder browser. -->
+      <Publish Dialog="BrowseDlg" Control="OK" Order="2"
+               Property="WIXUI_INSTALLDIR_VALID" Value="0">1</Publish>
+    </UI>
+  </Fragment>
+</Wix>
