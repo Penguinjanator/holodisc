@@ -1,0 +1,20 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "HoloDisc",
+  "colors": { "primary": "#7250A0", "light": "#CBA4F4", "dark": "#50317C" },
+  "background": { "decoration": "gradient", "color": { "light": "#F8F8FC", "dark": "#050611" } },
+  "appearance": { "default": "dark" },
+  "favicon": "/icon.png",
+  "navigation": {
+    "groups": [
+      { "group": "Get started", "pages": ["index", "install", "quickstart"] },
+      { "group": "Make a disc", "pages": ["media", "view", "troubleshooting"] }
+    ]
+  },
+  "navbar": {
+    "links": [{"label": "Drive directory", "href": "https://www.holodisc.app/drives/"}],
+    "primary": { "type": "button", "label": "Download", "href": "https://www.holodisc.app/" }
+  },
+  "footer": {"socials": {"github": "https://github.com/blosmo/holodisc"}}
+}

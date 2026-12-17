@@ -11,7 +11,7 @@
 
 Every bright pixel on a HoloDisc is a physical diffraction grating etched directly into the disc's spiral data track (`0.32 µm` ISO/IEC 30190 `1-7PP` on BD-R, or `0.74 µm` ECMA-267 `EFMPlus` on DVD-R), splitting white LED light into full-spectrum optical patterns and 3D stereo depth—no lasers or optical tables required.
 
-Website: [holodisc.app](https://www.holodisc.app) · [Recommended Hardware Kit](https://www.holodisc.app/#hardware) · [Architecture](docs/ARCHITECTURE.md) · [Optical tests](docs/OPTICAL_TESTS.md) · [Linux Guide](docs/LINUX.md) · [Windows Guide](docs/WINDOWS.md)
+Website: [holodisc.app](https://www.holodisc.app) · [Recommended Hardware Kit](https://www.holodisc.app/#hardware) · [Architecture](docs/ARCHITECTURE.md) · [Optical tests](docs/OPTICAL_TESTS.md) · [Linux Guide](docs/LINUX.md) · [Windows Guide](docs/WINDOWS.md) · [User guide](https://holodisc.mintlify.site)
 
 <p align="center">
   <img src="apps/macos/docs/media/holodisc-studio.png" width="900" alt="HoloDisc macOS Metal Studio showing a real-time 3D Blu-ray hologram preview, layer stack, and optical inspector" />
